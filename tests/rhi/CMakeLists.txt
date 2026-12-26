@@ -137,7 +137,7 @@ endif()
 # rhi_ui_renderer 批处理 × 裁剪 / 圆角填充 回归测试（反哺：缺陷 A 深色带、缺陷 B 圆角缺墨）
 #
 # test_ui_rhi_batch    —— 纯逻辑（记录期裁剪语义 + 圆角瓦片几何），无图形依赖，
-#                         与生产路径共用 src/ui_rhi/ui_rhi_draw_state.h 的实现。
+#                         与生产路径共用 src/UI/rhi/ui_rhi_draw_state.h 的实现。
 # test_ui_rhi_batch_gl —— 出图像素回归（GLFW 隐藏窗口 + FBO 离屏读回），需要
 #                         mylib_ui_rhi 与 OpenGL/GLEW；无 GL 上下文时真空跑 PASS
 #                         并打印自描述汇总行（口径同 test_gl_bind_state）。
@@ -167,6 +167,26 @@ if(TARGET mylib_ui_rhi AND OpenGL_FOUND AND GLEW_FOUND)
     add_test(NAME test_ui_rhi_batch_gl COMMAND test_ui_rhi_batch_gl)
     list(APPEND _RHI_ALL_TEST_TARGETS test_ui_rhi_batch_gl)
 endif()
+
+# T4 反哺：RHI 抽象缺口跨后端验收（float/vec4 uniform、动态状态/拓扑、
+# uniform location 与编译日志、sampler 绑定、附件化 framebuffer）
+mylib_add_executable(
+    NAME test_rhi_graphics_state
+    SOURCES test_rhi_graphics_state.cpp
+    DEPENDS rhi ui_rhi ui_core debug_test message
+)
+target_compile_definitions(test_rhi_graphics_state PRIVATE USE_GLFW)
+if(TARGET OpenGL::GL)
+    target_link_libraries(test_rhi_graphics_state PRIVATE OpenGL::GL)
+endif()
+if(TARGET GLEW::GLEW)
+    target_link_libraries(test_rhi_graphics_state PRIVATE GLEW::GLEW)
+endif()
+add_test(NAME test_rhi_graphics_state_gl COMMAND test_rhi_graphics_state)
+if(WIN32)
+    add_test(NAME test_rhi_graphics_state_dx12 COMMAND test_rhi_graphics_state)
+endif()
+list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_graphics_state)
 
 # RHI OpenGL 后端
 if(OpenGL_FOUND AND glfw3_FOUND)
@@ -202,9 +222,14 @@ if(OpenGL_FOUND AND glfw3_FOUND)
     mylib_add_simple_test(test_gl_submit_executor rhi_opengl debug_test)
     target_compile_definitions(test_gl_submit_executor PRIVATE USE_GLFW)
 
+    # T5 修复轮：GL 命令缓冲段末 scissor/深度状态归还与 view_renderer uniform 回归
+    mylib_add_simple_test(test_gl_frame_state rhi_opengl debug_test)
+    target_compile_definitions(test_gl_frame_state PRIVATE USE_GLFW)
+
     list(APPEND _RHI_ALL_TEST_TARGETS
         test_gl_bind_state test_rhi_fp16_ext_probe test_gl_buffer_pool_overflow
-        test_gl_device_lds test_rhi_int_format test_gl_submit_executor)
+        test_gl_device_lds test_rhi_int_format test_gl_submit_executor
+        test_gl_frame_state)
 endif()
 # 说明：原 else() 分支只创建一个 OpenGL 后端冒烟目标（纯 print、无断言），已按
 # STANDARDS §4.2/§4.6 于 2026-12-01 摘除（源文件与目标一并删除，见方案 §7.6）。

@@ -64,8 +64,10 @@ HTML 到 DOM 到统一控件树的解析不在本文件内，使用时需链接 
 | 签名 | 说明 |
 |---|---|
 | `void update(int delta_ms)` | 转发根控件 `update` |
-| `void render(canvas& cvs) const` | 根可见时转发根控件 `render` |
+| `void render(canvas& cvs)` | 根可见时转发根控件 `render`，最后叠加悬浮气泡 |
 | `bool handle_key(int key_code)` | Tab 换焦点、Esc 清焦点（均返回 `true`），其余转给焦点控件 |
+| `void handle_mouse(const terminal_mouse_event&)` | T6：驱动 tooltip_manager 悬浮目标查找与控件悬浮态 |
+| `void set_window_bounds(int w, int h)` | T6：设置气泡避让的窗口边界 |
 | `void next_focus(bool backward)` | 焦点移到下一个 / 上一个可聚焦控件，循环绕回 |
 | `void focus_first()` | 聚焦第一个可聚焦控件 |
 | `void clear_focus()` | 清除全部焦点 |
@@ -122,6 +124,7 @@ inline std::vector<std::string> detail::parse_items(const widget_node& node);
 | `text-input` | `terminal_text_input` | `value`、`placeholder`、`password`、`text`（`value` 为空时兜底） |
 | `list-view` | `terminal_list_view` | `items` 或 `<item>` 子元素，id 自动编为 1、2、3… |
 | `tree-view` | `terminal_tree_view` | 嵌套 `<item>` / `<node>` 子元素展平为节点表，id 自动编号 |
+| `tooltip` | `terminal::Tooltip` | `text`、`tooltip-delay`、`window-width`、`window-height`；通用省略号与气泡属性由 apply_common 统一应用 |
 | `status-bar` | `terminal_status_bar` | `text`、内联文本兜底 |
 | `panel` / `container` / `window` / `terminal` / `split-panel` | `terminal_panel` | `title` 或 `text`、`layout`（`vertical` / `horizontal`）、`border`、`border-style`（`single` / `double` / `rounded` / `thick` / `ascii`，`double` 映射 `border_style::double_line`） |
 

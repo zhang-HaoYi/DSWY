@@ -8,6 +8,7 @@
  * 提供统一的 CJK 宽度计算、编码转换、截断功能。
  */
 
+#include "../Widget/text_policy.h"
 #include <string>
 #include <string_view>
 
@@ -159,6 +160,20 @@ inline std::u32string truncate_utf32(std::u32string_view text, int max_width) {
         current_width += cw;
     }
     return result;
+}
+
+/**
+ * @brief 按显示宽度截断 UTF-8 并追加省略号，保证不切坏多字节字符
+ */
+inline std::string truncate_utf8_with_ellipsis(
+    std::string_view text, int max_width,
+    const ui::widget::TextPolicy& policy = ui::widget::TextPolicy{})
+{
+    const auto width_of = [](const std::string& s) {
+        return string_width(s);
+    };
+    return ui::widget::truncate_with_ellipsis(std::string(text), max_width,
+                                              policy, width_of);
 }
 
 /**

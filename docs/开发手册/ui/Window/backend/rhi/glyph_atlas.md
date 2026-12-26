@@ -1,7 +1,7 @@
 # glyph_atlas 模块手册
 
 > 模块文件：include/UI/Window/backend/rhi/glyph_atlas.h
-> 实现文件：src/ui_rhi/glyph_atlas.cpp
+> 实现文件：src/UI/rhi/glyph_atlas.cpp
 > 职责：字形图集管理器，shelf packing 打包字形并维护 CPU 像素缓冲与 GPU 纹理
 > 交叉链接：[rhi_ui_font_impl.md §5](rhi_ui_font_impl.md)、[rhi_ui_texture_impl.md §4](rhi_ui_texture_impl.md)、[shaders/ui_sdf_text_shader.md §5](shaders/ui_sdf_text_shader.md)
 

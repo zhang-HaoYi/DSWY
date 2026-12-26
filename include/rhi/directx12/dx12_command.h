@@ -337,9 +337,21 @@ namespace directx12 {
                                                   depth, static_cast<UINT8>(stencil), 0, nullptr);
         }
 
-        void begin_render_pass([[maybe_unused]] const render_pass& render_pass, 
-                              [[maybe_unused]] const framebuffer& framebuffer) override {
+        void begin_render_pass([[maybe_unused]] const render_pass& render_pass,
+                               const framebuffer& framebuffer) override {
             flush_uav_barriers();  // V6
+            // T4 反哺：按附件化帧缓冲区绑定 RTV/DSV
+            if (auto* dx_fb = dynamic_cast<const dx12_framebuffer*>(&framebuffer)) {
+                if (dx_fb->color_attachment_count() > 0) {
+                    D3D12_CPU_DESCRIPTOR_HANDLE rtv = dx_fb->get_rtv_handle(0);
+                    if (dx_fb->has_dsv()) {
+                        D3D12_CPU_DESCRIPTOR_HANDLE dsv = dx_fb->get_dsv_handle();
+                        set_render_targets(1, &rtv, FALSE, &dsv);
+                    } else {
+                        set_render_targets(1, &rtv, FALSE, nullptr);
+                    }
+                }
+            }
             RHI_TRACE(info, "<DX12_Command_Buffer> 开始渲染通道");
         }
 
@@ -687,16 +699,19 @@ namespace directx12 {
             auto* dx12_pipeline = dynamic_cast<dx12_graphics_pipeline*>(pipeline);
             auto* dx12_layout = dynamic_cast<dx12_pipeline_layout*>(layout);
             m_current_pipeline = dx12_pipeline;
+            m_dynamic_state = dynamic_graphics_state{};  // 新管线重置动态状态覆盖
             if (dx12_pipeline) {
                 m_command_list->SetPipelineState(dx12_pipeline->get_pipeline_state());
                 if (dx12_layout && dx12_layout->get_root_signature()) {
                     m_command_list->SetGraphicsRootSignature(dx12_layout->get_root_signature());
-                    // 同步 SRV 描述符表根参数索引（反射式根签名布局）
+                    // 同步 SRV / 采样器描述符表根参数索引（反射式根签名布局）
                     m_srv_table_root_index = dx12_layout->get_srv_table_root_index();
+                    m_sampler_table_root_index = dx12_layout->get_sampler_table_root_index();
                 }
-                D3D12_PRIMITIVE_TOPOLOGY topology = dx12_utils::to_dx12_primitive(
-                    dx12_pipeline->get_create_info().input_assembly.topology);
-                m_command_list->IASetPrimitiveTopology(topology);
+                const primitive_topology topo = m_primitive_topology
+                    ? *m_primitive_topology
+                    : dx12_pipeline->get_create_info().input_assembly.topology;
+                m_command_list->IASetPrimitiveTopology(dx12_utils::to_dx12_primitive(topo));
             }
         }
 
@@ -748,27 +763,42 @@ namespace directx12 {
 
         // ===== UI 渲染所需方法（跨后端统一接口）=====
 
+        // T4 反哺：location = 根参数 0（b0 根常量块）内的 32 位浮点偏移
         void set_graphics_uniform_matrix4f(
             uint32_t location, const float* matrix
         ) override {
-            // DX12: 通过根常量传递矩阵数据
-            m_command_list->SetGraphicsRoot32BitConstants(
-                location, 16, matrix, 0);
+            if (matrix) {
+                m_command_list->SetGraphicsRoot32BitConstants(
+                    k_graphics_root_constant_param, 16, matrix, location);
+            }
         }
 
         void set_graphics_uniform_int(
             uint32_t location, int value
         ) override {
-            // DX12 空操作：UI 图形根签名没有对应的 int uniform 参数（纹理槽由
-            // SRV 描述符表固定），若按 location=0 写入会覆写根常量参数0（投影矩阵）。
-            (void)location;
-            (void)value;
+            m_command_list->SetGraphicsRoot32BitConstants(
+                k_graphics_root_constant_param, 1, &value, location);
+        }
+
+        void set_graphics_uniform_float(
+            uint32_t location, float value
+        ) override {
+            m_command_list->SetGraphicsRoot32BitConstants(
+                k_graphics_root_constant_param, 1, &value, location);
+        }
+
+        void set_graphics_uniform_vec4(
+            uint32_t location, const float* values
+        ) override {
+            if (values) {
+                m_command_list->SetGraphicsRoot32BitConstants(
+                    k_graphics_root_constant_param, 4, values, location);
+            }
         }
 
         void bind_graphics_texture(
             uint32_t slot, texture* tex
         ) override {
-            // DX12: 通过 SRV 描述符表绑定纹理（根参数索引由布局反射确定，默认1）
             (void)slot;
             auto* dx12_tex = dynamic_cast<dx12_texture*>(tex);
             if (!dx12_tex) return;
@@ -777,8 +807,23 @@ namespace directx12 {
             if (!heap) return;
             D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle = dx12_tex->get_srv_gpu_handle();
 
-            m_command_list->SetDescriptorHeaps(1, &heap);
+            // 采样前状态转换（COMMON/COPY_DEST → SHADER_RESOURCE），幂等
+            const D3D12_RESOURCE_STATES sr_state =
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (dx12_tex->get_state() != sr_state) {
+                transition_resource(dx12_tex->get_resource(), dx12_tex->get_state(), sr_state);
+                dx12_tex->set_state(sr_state);
+            }
+
+            ID3D12DescriptorHeap* sampler_heap = m_context ? m_context->get_sampler_table_heap() : nullptr;
+            ID3D12DescriptorHeap* heaps[2] = {heap, sampler_heap};
+            m_command_list->SetDescriptorHeaps(sampler_heap ? 2 : 1, heaps);
             m_command_list->SetGraphicsRootDescriptorTable(m_srv_table_root_index, gpu_handle);
+            if (sampler_heap) {
+                m_command_list->SetGraphicsRootDescriptorTable(
+                    m_sampler_table_root_index, m_context->get_sampler_table_gpu_handle(0));
+            }
         }
 
         // ===== T2b：多贴图绑定（三槽 t0/t1/t2）=====
@@ -906,9 +951,15 @@ namespace directx12 {
             gpu_handle.ptr += static_cast<UINT64>(base) *
                               m_context->get_srv_table_descriptor_size();
 
-            m_command_list->SetDescriptorHeaps(1, &heap);
+            ID3D12DescriptorHeap* sampler_heap = m_context ? m_context->get_sampler_table_heap() : nullptr;
+            ID3D12DescriptorHeap* heaps[2] = {heap, sampler_heap};
+            m_command_list->SetDescriptorHeaps(sampler_heap ? 2 : 1, heaps);
             m_command_list->SetGraphicsRootDescriptorTable(
                 m_srv_table_root_index, gpu_handle);
+            if (sampler_heap) {
+                m_command_list->SetGraphicsRootDescriptorTable(
+                    m_sampler_table_root_index, m_context->get_sampler_table_gpu_handle(0));
+            }
         }
 
         // ===== UI 出图链路便捷封装（里程碑A）=====
@@ -1017,6 +1068,71 @@ namespace directx12 {
             m_command_list->OMSetBlendFactor(blend_factor);
         }
 
+        // ===== T4 反哺：动态状态 / 拓扑 / 采样器 / 默认帧边界 =====
+
+        void set_primitive_topology(primitive_topology topology) override {
+            m_primitive_topology = topology;
+            m_current_primitive_topology = dx12_utils::to_dx12_primitive(topology);
+            m_command_list->IASetPrimitiveTopology(m_current_primitive_topology);
+        }
+
+        void set_dynamic_graphics_state(const dynamic_graphics_state& state) override {
+            if (state.depth_stencil) m_dynamic_state.depth_stencil = state.depth_stencil;
+            if (state.cull_mode_) m_dynamic_state.cull_mode_ = state.cull_mode_;
+            if (state.front_face_) m_dynamic_state.front_face_ = state.front_face_;
+            if (state.polygon_mode_) m_dynamic_state.polygon_mode_ = state.polygon_mode_;
+            if (state.line_width) m_dynamic_state.line_width = state.line_width;
+            if (state.point_size) m_dynamic_state.point_size = state.point_size;
+            if (m_dynamic_state.empty() || !m_current_pipeline) return;
+            // DX12 深度/剔除/模板/光栅化状态固化在 PSO 中：按合并后的状态切换 PSO
+            m_command_list->SetPipelineState(
+                m_current_pipeline->get_pipeline_state_for(m_dynamic_state));
+            m_command_list->IASetPrimitiveTopology(m_current_primitive_topology);
+        }
+
+        void bind_graphics_sampler(uint32_t slot, sampler* samp) override {
+            if (!m_context) return;
+            auto* dx12_samp = dynamic_cast<dx12_sampler*>(samp);
+            const UINT table_slot = 1u + (slot % (m_context->sampler_table_capacity() - 1));
+            if (dx12_samp) {
+                m_context->set_sampler_desc(table_slot, dx12_samp->get_desc());
+            }
+            ID3D12DescriptorHeap* srv_heap = m_context->get_srv_table_heap();
+            ID3D12DescriptorHeap* sampler_heap = m_context->get_sampler_table_heap();
+            if (!srv_heap || !sampler_heap) return;
+            ID3D12DescriptorHeap* heaps[2] = {srv_heap, sampler_heap};
+            m_command_list->SetDescriptorHeaps(2, heaps);
+            m_command_list->SetGraphicsRootDescriptorTable(
+                m_sampler_table_root_index, m_context->get_sampler_table_gpu_handle(table_slot));
+        }
+
+        bool begin_default_render_pass(const float* clear_color, bool clear,
+                                       bool use_depth) override {
+            if (!m_context) return false;
+            ID3D12Resource* backbuffer = m_context->get_current_render_target();
+            if (!backbuffer) return false;
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv = m_context->get_current_rtv_handle();
+            begin_ui_render_pass(backbuffer, rtv, clear ? clear_color : nullptr, use_depth);
+            return true;
+        }
+
+        void clear_framebuffer_attachment(const framebuffer& fb, uint32_t attachment,
+                                          const clear_value& value) override {
+            auto* dx_fb = dynamic_cast<const dx12_framebuffer*>(&fb);
+            if (!dx_fb) return;
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv = dx_fb->get_rtv_handle(attachment);
+            if (rtv.ptr != 0) {
+                clear_render_target_view(rtv, value.value.color);
+            }
+        }
+
+        bool end_default_render_pass() override {
+            if (!m_context) return false;
+            ID3D12Resource* backbuffer = m_context->get_current_render_target();
+            if (backbuffer) end_ui_render_pass(backbuffer);
+            return true;
+        }
+
     private:
         ID3D12Device* m_device;
         ComPtr<ID3D12CommandAllocator> m_allocator;
@@ -1028,6 +1144,9 @@ namespace directx12 {
         dx12_graphics_pipeline* m_current_pipeline;
         D3D12_PRIMITIVE_TOPOLOGY m_current_primitive_topology;
         uint32_t m_srv_table_root_index = 1;  // 当前根签名中 SRV 描述符表参数索引（绑定管线时同步）
+        uint32_t m_sampler_table_root_index = 2; // 采样器描述符表参数索引
+        std::optional<primitive_topology> m_primitive_topology; // 动态拓扑覆盖
+        dynamic_graphics_state m_dynamic_state; // 动态图形状态累计覆盖（绑定新管线时重置）
         // T2b：共享 SRV 表堆的环形分配游标（每次表绑定占一段连续槽，begin() 复位）
         uint32_t m_srv_table_cursor = 0;
         // T2c-a：三元组缓存表槽（同一录制段内 (first_slot, n, 纹理指针序列) → 表堆基槽）。

@@ -146,10 +146,10 @@ T4 补充（A2/A3/A4 UI、引擎、CV 侧收口；C8 裁定：UI 侧保持调用
 
 | 段 | 处理 | 理由 |
 |---|---|---|
-| `src/ui_rhi/rhi_ui_texture_impl.cpp` 的 upload/bind/unbind/set_filter/destroy/create_from_pixels | 入口断言 + 自证注释，裸 GL 保持原样 | 窗口线程即 GL owner，同线程（F1/C8） |
-| `src/ui_rhi/rhi_ui_font_impl.cpp` 的 legacy 字形纹理创建/删除 | 同上 | 同上 |
-| `src/ui_rhi/rhi_ui_renderer.cpp` 的初始化/帧边界/着色器编译/缓冲创建/flush_batch | 同上；错误取走 `glGetError` 留在 `end_frame` 同线程 | 同上 |
-| `src/ui_rhi/rhi_ui_context.cpp::present` | 降级 glFlush 改走 submit-and-wait 语义（`gl_post` 投递 owner 并阻塞等待），关闭态/无 owner 原地 glFlush | 可见语义不变（C5）；无「无 owner 时闭包不执行」缺口 |
+| `src/UI/rhi/rhi_ui_texture_impl.cpp` 的 upload/bind/unbind/set_filter/destroy/create_from_pixels | 入口断言 + 自证注释，裸 GL 保持原样 | 窗口线程即 GL owner，同线程（F1/C8） |
+| `src/UI/rhi/rhi_ui_font_impl.cpp` 的 legacy 字形纹理创建/删除 | 同上 | 同上 |
+| `src/UI/rhi/rhi_ui_renderer.cpp` 的初始化/帧边界/着色器编译/缓冲创建/flush_batch | 同上；错误取走 `glGetError` 留在 `end_frame` 同线程 | 同上 |
+| `src/UI/rhi/rhi_ui_context.cpp::present` | 降级 glFlush 改走 submit-and-wait 语义（`gl_post` 投递 owner 并阻塞等待），关闭态/无 owner 原地 glFlush | 可见语义不变（C5）；无「无 owner 时闭包不执行」缺口 |
 | `include/UI/Window/render/view_renderer.h`、`adapter/opengl_window_adapter.h` | 入口断言 + 自证注释 | 3D 段 / 帧边界均在 owner 线程，调用结构不变 |
 | `src/engine/ui_canvas_bridge.cpp::capture_backbuffer` | READ FBO / glReadBuffer / glReadPixels 走 `gl_post` 三件套，像素回填调用线程 | 截图读回与发射同闭包；关闭态/无 owner 原地执行 |
 | `src/engine/ui_canvas_bridge.cpp` 的 VAO 属性配置裸 glBindBuffer | 自证注释，不投递 | 初始化期由 GL owner 调用 |
@@ -188,8 +188,8 @@ T4 补充（A2/A3/A4 UI、引擎、CV 侧收口；C8 裁定：UI 侧保持调用
 | present / readback / download | `include/rhi/opengl/gl_device.h` | present 归执行线程；readback 与 download 就绪等待投递；设备信息查询回填 |
 | compute_pipeline_enhanced / 适配器查询 | `include/rhi/opengl/gl_multi_gpu.h` | 查询段初始化期投递，dispatch 段投递，结果回填 |
 | present 前整帧回读 hook | `src/rhi/hook/rhi_hook_gl.cpp` | 由 assume_ownership 抢权改 post 投递；glGetError 与发射同线程 |
-| UI present 提交 | `src/ui_rhi/rhi_ui_context.cpp` | 降级 glFlush 走 submit-and-wait 语义（gl_post 投递 owner + 阻塞），保持可见语义 |
-| UI 纹理/字形/渲染器/窗口适配器 | `src/ui_rhi/*.cpp`、`include/UI/Window/render/view_renderer.h`、`adapter/opengl_window_adapter.h` | F1 同线程：入口 is_owner_thread 断言 + 自证注释，调用结构不变 |
+| UI present 提交 | `src/UI/rhi/rhi_ui_context.cpp` | 降级 glFlush 走 submit-and-wait 语义（gl_post 投递 owner + 阻塞），保持可见语义 |
+| UI 纹理/字形/渲染器/窗口适配器 | `src/UI/rhi/*.cpp`、`include/UI/Window/render/view_renderer.h`、`adapter/opengl_window_adapter.h` | F1 同线程：入口 is_owner_thread 断言 + 自证注释，调用结构不变 |
 | 引擎画布截图读回 | `src/engine/ui_canvas_bridge.cpp` | gl_post 三件套读回，像素与尺寸回填调用线程 |
 | CV 图像写→读屏障 | `src/CV/gpu/gpu_backend.cpp`、`src/CV/camera/stereo_camera.cpp` | 并入 dispatcher 已投递发射闭包，不新增独立投递 |
 | 探测回调持锁 | `include/rhi/opengl/gl_submit_executor.h` | poll_fences 持 mutex_ 调用 probe，消除 UAF 窗口 |

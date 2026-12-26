@@ -8,6 +8,20 @@
 # ------------------------------------------------------------------------------
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/ui")
 
+# T6: 双侧自动省略号截断与独立悬浮气泡 tooltip 测试
+mylib_add_simple_test(test_window_tooltip ui_core debug_test message)
+# 经 scene -> window_manager 引用 SDL_image / SDL_ttf 符号，且需禁用 SDL_main 改写
+if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_compile_definitions(test_window_tooltip PRIVATE SDL_MAIN_HANDLED)
+    target_link_libraries(test_window_tooltip PRIVATE
+        SDL2::SDL2
+        $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,>
+        $<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf>,SDL2_ttf::SDL2_ttf,>
+    )
+endif()
+mylib_add_simple_test(test_terminal_tooltip ui_core ui_terminal debug_test message)
+mylib_add_simple_test(test_ui_tooltip_symmetry ui_core ui_terminal debug_test message parser)
+
 # 终端 UI 测试
 mylib_add_simple_test(test_terminal_ui ui_terminal debug_test message)
 
@@ -44,9 +58,9 @@ mylib_add_executable(
 add_test(NAME test_ansi_optimizer COMMAND test_ansi_optimizer)
 
 # 终端 UI 控件测试（重构后使用 debug::test 框架）
-mylib_add_simple_test(test_terminal_spinner  debug_test message)
-mylib_add_simple_test(test_terminal_list_view  debug_test message)
-mylib_add_simple_test(test_terminal_tree_view  debug_test message)
+mylib_add_simple_test(test_terminal_spinner  ui_terminal debug_test message)
+mylib_add_simple_test(test_terminal_list_view  ui_terminal debug_test message)
+mylib_add_simple_test(test_terminal_tree_view  ui_terminal debug_test message)
 
 # 新控件单元测试（container, split_panel, scroll_view, popup_menu, text_editor,
 # code_renderer, markdown_renderer, console_output, i18n_label）
@@ -125,6 +139,15 @@ mylib_add_simple_test(test_theme_tokens ui_core debug_test message)
 
 # 声明式地基测试（S1）：ui_node IR / DSL / 数据绑定 / 声明式编译器
 mylib_add_simple_test(test_declarative_basic ui_core debug_test message)
+# 经 scene 联动 window_manager 的 SDL_image / SDL_ttf 符号
+if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_compile_definitions(test_declarative_basic PRIVATE SDL_MAIN_HANDLED)
+    target_link_libraries(test_declarative_basic PRIVATE
+        SDL2::SDL2
+        $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,>
+        $<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf>,SDL2_ttf::SDL2_ttf,>
+    )
+endif()
 
 # 声明式布局引擎测试（S2）：box_solver 两趟求解 + 编译器写回 bounds
 mylib_add_simple_test(test_declarative_layout ui_core debug_test message)
@@ -137,6 +160,7 @@ mylib_add_simple_test(test_window_ui_declarative ui_core debug_test message)
 # 测试经 scene::init_titlebar 引用 window_titlebar，其 obj 可能联动 window_manager，
 # 后者依赖 SDL_image / SDL_ttf 符号，需补链（与 test_frameless_window 相同处理）。
 if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_compile_definitions(test_window_ui_declarative PRIVATE SDL_MAIN_HANDLED)
     target_link_libraries(test_window_ui_declarative PRIVATE
         SDL2::SDL2
         $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,>
@@ -151,6 +175,14 @@ mylib_add_executable(
     DEPENDS ui_core debug_test message parser
 )
 add_test(NAME test_html_semantic COMMAND test_html_semantic)
+if(SDL2_FOUND OR TARGET SDL2::SDL2)
+    target_compile_definitions(test_html_semantic PRIVATE SDL_MAIN_HANDLED)
+    target_link_libraries(test_html_semantic PRIVATE
+        SDL2::SDL2
+        $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,>
+        $<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf>,SDL2_ttf::SDL2_ttf,>
+    )
+endif()
 
 # 声明式无边框窗口外壳 + RHI 窗口属性测试（S4.5）
 mylib_add_simple_test(test_frameless_window ui_core debug_test message)
@@ -307,3 +339,19 @@ mylib_add_simple_test(test_property_grid ui_core debug_test message)
 # 覆盖：mouse_motion 拖动真实更新 offset、滑块/轨道命中判定、clamp 边界、
 #       指针移出控件仍继续拖动、内容不足一屏不命中滚条
 mylib_add_simple_test(test_scroll_list_scrollbar ui_core debug_test message)
+
+# ==============================================================================
+# test_ui 聚合构建目标（STANDARDS §4.6）：库代码变更后一键回归本目录全部测试
+# ==============================================================================
+add_custom_target(test_ui DEPENDS
+    test_terminal_ui test_terminal_input_utf8 test_terminal_ctrl_keys
+    test_terminal_mouse test_terminal_layout test_terminal_control_mouse
+    test_console_writer test_ansi_optimizer test_terminal_spinner
+    test_terminal_list_view test_terminal_tree_view test_terminal_new_controls
+    test_canvas_diff test_ui_widget_tree test_terminal_html test_terminal_html_visual
+    test_theme_animation test_window_ui test_theme_tokens test_declarative_basic
+    test_declarative_layout test_declarative_async test_window_ui_declarative
+    test_html_semantic test_frameless_window test_sdl2_destructor_safety
+    test_dock_system test_property_grid test_scroll_list_scrollbar
+    test_window_tooltip test_terminal_tooltip test_ui_tooltip_symmetry
+)

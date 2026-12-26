@@ -1,28 +1,28 @@
 // ==============================================================================
 // test_gl_bind_state.cpp —— GL 绑定状态镜像 ↔ GL 实际状态 一致性探针（P5）
 //
-// 背景（计划台账 `### P5`）：
-//   镜像 `g_gl_bind_state`（`include/rhi/opengl/gl_bind_state.h`）自述的不变式是
-//   「所有经由本后端发出的绑定都登记到镜像」（`:22-23`），而若干**不经 `gl_bind_cached`**
-//   的隐式绑定路径（`gl_texture` 构造函数 / `upload_data`）会直接 `glBindTexture` 改掉
+// 背景（计划台账 ### P5）：
+//   镜像 g_gl_bind_state（include/rhi/opengl/gl_bind_state.h）自述的不变式是
+//   「所有经由本后端发出的绑定都登记到镜像」（:22-23），而若干不经 gl_bind_cached
+//   的隐式绑定路径（gl_texture 构造函数 / upload_data）会直接 glBindTexture 改掉
 //   「当前活跃纹理单元」上的实际绑定却不登记镜像 ⇒ 镜像与实际脱节 ⇒ 后继
-//   `gl_bind_cached` 对该单元**误判命中而跳过 bind** ⇒ 着色器读空绑定点且全程 success。
+//   gl_bind_cached 对该单元误判命中而跳过 bind ⇒ 着色器读空绑定点且全程 success。
 //
-// 本文件是**探针**：真值（ground truth）一律取自 GL 查询
-// （`glGetIntegerv(GL_ACTIVE_TEXTURE)` / `GL_TEXTURE_BINDING_2D` / `GL_SAMPLER_BINDING`），
+// 本文件是探针：真值（ground truth）一律取自 GL 查询
+// （glGetIntegerv(GL_ACTIVE_TEXTURE) / GL_TEXTURE_BINDING_2D / GL_SAMPLER_BINDING），
 // 绝不取自镜像自身；断言形式为「镜像值 vs GL 真值」+ 布尔签名
-// （镜像空/非空、`gl_bind_cached` 是否误判命中）。
+// （镜像空/非空、gl_bind_cached 是否误判命中）。
 //
-// ⚠️ 口径（不得误读）：
-//   1. 用例 ①② 覆盖**活路径**（构造函数 `gl_resources.h` 的隐式绑定；`upload_data`
-//      的活调用点见 `src/ui_rhi/glyph_atlas.cpp:145`、`src/ui_rhi/rhi_ui_renderer.cpp:1140`）。
-//   2. 用例 ③④ 覆盖 `gl_texture::unbind` / `gl_sampler::unbind` —— 这两个方法是
-//      **预防性**登记（全仓零生产调用者），不是修复一个已发生的事故；本文件的这两条
+//  口径（不得误读）：
+//   1. 用例 ①② 覆盖活路径（构造函数 gl_resources.h 的隐式绑定；upload_data
+//      的活调用点见 src/UI/rhi/glyph_atlas.cpp:145、src/UI/rhi/rhi_ui_renderer.cpp:1140）。
+//   2. 用例 ③④ 覆盖 gl_texture::unbind / gl_sampler::unbind —— 这两个方法是
+//      预防性登记（全仓零生产调用者），不是修复一个已发生的事故；本文件的这两条
 //      用例只证明「登记后镜像与 GL 真值一致」，不得据此宣称曾发生错值事故。
-//   3. 行号引用均为「符号式 + 带时点」：本文件写作时点 HEAD = `0b6d0ade`。
-//   4. **报计数前必读**：无 GL 可用上下文时 4 条用例是「真空跑 PASS」（`debug::test` 无
-//      SKIP 状态）⇒ 只抄 `[  PASSED  ] 4` 会**高估覆盖度**。`main` 末尾追加一行自描述
-//      汇总 `[镜像探针] 真空跑 N/4（…）`（N = 未就绪而提前返回的用例数），判覆盖须连它
+//   3. 行号引用均为「符号式 + 带时点」：本文件写作时点 HEAD = 0b6d0ade。
+//   4. 报计数前必读：无 GL 可用上下文时 4 条用例是「真空跑 PASS」（debug::test 无
+//      SKIP 状态）⇒ 只抄 [  PASSED  ] 4 会高估覆盖度。main 末尾追加一行自描述
+//      汇总 [镜像探针] 真空跑 N/4（…）（N = 未就绪而提前返回的用例数），判覆盖须连它
 //      一起读：N=0 才是真跑。
 // ==============================================================================
 
@@ -47,8 +47,8 @@ namespace {
 
     // ── 真空跑计数（Important-1）──
     // 无可用 GL 上下文时，每条用例经 gl_ready() 提前返回 ⇒ debug::test 仍把它记为 PASSED，
-    // 但这些 PASSED **不构成任何覆盖**。这里按**累积计数**记录「提前返回」的用例数，并在
-    // main 末尾打印一行自描述汇总 —— 只抄 `[  PASSED  ]` 计数的人会先读到该行。
+    // 但这些 PASSED 不构成任何覆盖。这里按累积计数记录「提前返回」的用例数，并在
+    // main 末尾打印一行自描述汇总 —— 只抄 [  PASSED  ] 计数的人会先读到该行。
     constexpr int k_case_total = 4;   // 本文件用例总数（①②③④）
     int g_vacuous_case_count = 0;     // 因环境未就绪而提前返回的用例数（累积）
 
@@ -70,8 +70,8 @@ namespace {
         GLuint gl         = 0;      // GL 真值（由 glGetIntegerv 查得）
         bool   gl_query_ok = false; // 真值查询本身是否有效（未覆盖的目标 ⇒ false）
 
-        // 判别口径：镜像**无条目** ⇒ 后继 gl_bind_cached 必然未命中 ⇒ 仍会真 bind
-        // （安全方向，不构成脱节）；有**条目**时其值必须逐位等于 GL 真值。
+        // 判别口径：镜像无条目 ⇒ 后继 gl_bind_cached 必然未命中 ⇒ 仍会真 bind
+        // （安全方向，不构成脱节）；有条目时其值必须逐位等于 GL 真值。
         bool ok() const { return gl_query_ok && (!mirror_has || mirror == gl); }
     };
 
@@ -108,7 +108,7 @@ namespace {
         return static_cast<uint32_t>(active - static_cast<GLint>(GL_TEXTURE0));
     }
 
-    // 某纹理单元上某目标的**实际**绑定（真值来源 = GL 查询，非镜像）
+    // 某纹理单元上某目标的实际绑定（真值来源 = GL 查询，非镜像）
     // 返回值 k_invalid_binding 表示该目标未被本探针覆盖 ⇒ 断言必须失败而非静默 0
     constexpr GLuint k_invalid_binding = 0xFFFFFFFFu;
 

@@ -52,7 +52,7 @@ namespace opengl {
     //      （gl_multi_gpu.h）/ include/rhi/postprocess/ 下的 bloom（extract_bright /
     //      blur_bright / composite）、color_correction（apply）、fullscreen_quad
     //      （render_with_texture）、render_target（create）、tone_mapping（apply）——
-    //      它们仍是裸绑未登记（后端外的 TU，如 src/CV/gpu/ 与 src/ui_rhi/，亦有同类裸绑，
+    //      它们仍是裸绑未登记（后端外的 TU，如 src/CV/gpu/ 与 src/UI/rhi/，亦有同类裸绑，
     //      本清单不保证穷举）。上述路径当前全仓零生产调用者 ⇒ **潜伏项**：一旦其 key 空间
     //      与 compute 链交叉即同族静默错值。
     //      ⚠️ **同族反向缺口（本规则正文亦不涵盖）—— 反向：登记早于可能抛异常的实参求值**：

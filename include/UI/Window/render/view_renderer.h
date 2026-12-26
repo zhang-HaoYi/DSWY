@@ -1,49 +1,35 @@
-#pragma once
-
 // ==============================================================================
-// ui/render/view_renderer.h —— 3D 视图图层渲染件族（GL 绘制面）
+// ui/render/view_renderer.h —— 3D 视图图层渲染件族（RHI 绘制面）
 //
 // 定位（方案 §4.3「地图/激光/路径/TF/点云/深度图/costmap/机器人渲染件族 → ui」）：
-//       本头是该族的**绘制实现**：按 layer_state 的开关，把 view_scene_data
+//       本头是该族的绘制实现：按 layer_state 的开关，把 view_scene_data
 //       里的图层画成 网格地面 / 地图伪彩 quad / costmap / 深度图 / 路径折线 /
 //       激光点 / 点云 / TF 坐标轴 / 机器人网格。
 //
-// 依赖与边界：
-//   · **需要 OpenGL 4.6 Core + GLEW**（header-only，只有链接了 OpenGL/GLEW 的
-//     目标才应包含本头；ui_core 本体不引入本头，故不影响其它消费者链接面）。
-//   · 必须在 opengl_window_adapter 的 begin_3d_scene() … end_3d_scene() 段内调用
-//     （上下文已 make_current、深度测试已开）。
-//   · 只吃 mvp（列主序 16 float）与纯数据；相机状态由调用方持有
-//     （engine/core/orbit_camera.h），本头不依赖 engine，也不依赖任何控件。
-//   · 本族不产生 UI 批顶点，与 uiCanvasBridge 模式 A 契约互不干扰。
+// T4 反哺：彻底走 rhi::device / rhi::command_buffer 抽象路径，不暴露 GL；
+//       GL 与 DX12 两后端共用同一份绘制逻辑，按拓扑预建 PSO（三角/线/点），
+//       通过 set_graphics_uniform_matrix4f / set_graphics_uniform_float 与
+//       set_dynamic_graphics_state 完成矩阵、点大小与深度状态设置。
+//       调用方负责视口与帧边界（begin_3d_scene … end_3d_scene）。
 // ==============================================================================
 
-#include <GL/glew.h>
-#include "../../../rhi/opengl/gl_submit_executor.h"
-
-#include <cassert>
+#pragma once
 
 #include "layer_state.h"
 #include "view_scene_data.h"
+#include "UI/Window/backend/rhi/shaders/ui_view_shader.h"
+#include "rhi/active_device.h"
+#include "rhi/device.h"
+#include "rhi/resources.h"
 
 #include <cmath>
 #include <cstddef>
+#include <cstring>
+#include <memory>
 #include <vector>
 
 namespace ui {
 namespace render {
-
-// T4/F1 同线程自证（C8）：3D 视图渲染件族只在 opengl_window_adapter 的
-// begin_3d_scene ... end_3d_scene 段内由窗口线程（GL context owner）调用；下列裸 GL
-// 调用与 owner 同线程，调用结构保持不变。只在开启执行器且有 owner 时断言；关闭态
-// （RHI_GL_SUBMIT_EXECUTOR=0）或无 owner 时不断言，保持旧路径逐位一致（C3）。
-inline void assert_ui_gl_owner_thread() {
-    auto& ex = rhi::opengl::gl_submit_executor::instance();
-    if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
-        print(MES::_err, "<UI_RHI> F1 契约破坏：3D 视图渲染不在 GL owner 线程");
-        assert(false && "UI GL 入口必须运行在 GL owner 线程");
-    }
-}
 
 class view_renderer {
 public:
@@ -52,63 +38,72 @@ public:
     view_renderer& operator=(const view_renderer&) = delete;
     ~view_renderer() { destroy(); }
 
-    /// 惰性初始化（首次进入 3D 段时调用，此时 GL 上下文已 current）
+    /// 惰性初始化（首次进入 3D 段时调用，此时 RHI 设备已就绪）
     bool init() {
-        assert_ui_gl_owner_thread();  // F1：着色器/VAO 初始化的裸 GL 调用与 owner 同线程
         if (ready_) return true;
+        auto* dev = rhi::get_active_device();
+        if (!dev) return false;
+        device_ = dev;
 
-        static const char* k_vs = R"(#version 460 core
-layout(location = 0) in vec3 a_pos;
-layout(location = 1) in vec4 a_col;
-uniform mat4 u_mvp;
-uniform float u_point;
-out vec4 v_col;
-void main() {
-    gl_Position = u_mvp * vec4(a_pos, 1.0);
-    gl_PointSize = u_point;
-    v_col = a_col;
-}
-)";
-        static const char* k_fs = R"(#version 460 core
-in vec4 v_col;
-out vec4 frag_color;
-void main() { frag_color = v_col; }
-)";
+        try {
+            const bool is_dx = dev->get_backend_type() == rhi::backend_type::directx12;
+            if (is_dx) {
+                vs_ = dev->create_shader(rhi_shaders::k_ui_view_vs_hlsl, "main");
+                fs_ = dev->create_shader(rhi_shaders::k_ui_view_fs_hlsl, "main");
+            } else {
+                vs_ = dev->create_shader(rhi_shaders::ui_view_combined_glsl(), "main");
+            }
+            if (!vs_ || (is_dx && !fs_)) {
+                return false;
+            }
 
-        const GLuint vs = compile(GL_VERTEX_SHADER, k_vs);
-        const GLuint fs = compile(GL_FRAGMENT_SHADER, k_fs);
-        if (!vs || !fs) return false;
-        prog_ = glCreateProgram();
-        glAttachShader(prog_, vs);
-        glAttachShader(prog_, fs);
-        glLinkProgram(prog_);
-        glDeleteShader(vs);
-        glDeleteShader(fs);
-        GLint ok = GL_FALSE;
-        glGetProgramiv(prog_, GL_LINK_STATUS, &ok);
-        if (ok != GL_TRUE) { prog_ = 0; return false; }
-        u_mvp_ = glGetUniformLocation(prog_, "u_mvp");
-        u_point_ = glGetUniformLocation(prog_, "u_point");
+            // T5 修复轮 P1：uniform 地址按抽象 device::get_uniform_location 查询，
+            // 不再把 DX12 根常量偏移直接当 GL uniform location 使用（0x1282）。
+            m_mvp_location_ = dev->get_uniform_location(*vs_, "u_mvp");
+            m_point_location_ = dev->get_uniform_location(*vs_, "u_point");
+            if (m_mvp_location_ < 0 || m_point_location_ < 0) return false;
 
-        glGenVertexArrays(1, &vao_);
-        glGenBuffers(1, &vbo_);
-        glBindVertexArray(vao_);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(vtx), nullptr);
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(vtx),
-                              reinterpret_cast<const void*>(3 * sizeof(float)));
-        glBindVertexArray(0);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
+            layout_ = dev->create_pipeline_layout();
+            rhi::render_pass_create_info rp_info;
+            rp_info.attachments.push_back({});
+            rp_info.attachments[0].format = rhi::texture_format::r8g8b8a8_unorm;
+            rp_info.attachments[0].color_load_op = rhi::load_op::load;
+            rp_info.attachments[0].color_store_op = rhi::store_op::store;
+            render_pass_ = dev->create_render_pass(rp_info);
 
-        ready_ = (prog_ != 0 && vao_ != 0 && vbo_ != 0);
+            const rhi::primitive_topology topologies[3] = {
+                rhi::primitive_topology::triangle_list,
+                rhi::primitive_topology::line_list,
+                rhi::primitive_topology::point_list
+            };
+            for (int i = 0; i < 3; ++i) {
+                pipelines_[i] = dev->create_graphics_pipeline(
+                    make_pipeline_info(topologies[i]),
+                    vs_.get(), is_dx ? fs_.get() : nullptr,
+                    layout_.get(), render_pass_.get());
+                if (!pipelines_[i]) {
+                    return false;
+                }
+            }
+
+            vbuf_ = dev->create_buffer(65536 * sizeof(vtx), rhi::buffer_type::vertex,
+                                       rhi::buffer_usage::vertex_buffer,
+                                       rhi::memory_property::host_visible);
+            pool_ = dev->create_command_pool();
+            if (!vbuf_ || !pool_) {
+                return false;
+            }
+            cmd_ = pool_->create_command_buffer();
+            ready_ = cmd_ != nullptr;
+        } catch (const std::exception&) {
+            destroy();
+            return false;
+        }
         return ready_;
     }
 
-    /// 画一帧（mvp = 列主序 proj · view；调用方负责 glViewport 与深度测试）
+    /// 画一帧（mvp = 列主序 proj · view；调用方负责视口与深度清除）
     void render(const view_scene_data& d, const layer_state& ls, const float mvp[16]) {
-        assert_ui_gl_owner_thread();  // F1：本函数及其 draw() 内裸 GL 调用与 owner 同线程
         if (!ready_ || !mvp) return;
 
         std::vector<vtx> lines;
@@ -119,38 +114,34 @@ void main() { frag_color = v_col; }
         if (ls.is(view_layer::grid))      build_grid(d, lines);
         if (ls.is(view_layer::map))       build_raster(d.map, 0.00f, 1.0f, tris);
         if (ls.is(view_layer::costmap))   build_raster(d.costmap, 0.02f, d.costmap.alpha, tris);
-        if (ls.is(view_layer::depth))     build_raster(d.depth, 0.04f, d.depth.alpha, tris);
+        // T5：深度图不再平铺 3D 视图，改由深度单视图经 RHI 纹理路径独立显示
         if (ls.is(view_layer::path))      build_path(d.path, lines);
         if (ls.is(view_layer::laser))     build_points(d.laser, pts_laser);
         if (ls.is(view_layer::pointcloud))build_points(d.cloud, pts_cloud);
         if (ls.is(view_layer::tf))        build_tf(d, lines);
         if (ls.is(view_layer::robot))     build_robot(d, tris);
-        const bool blend_was = glIsEnabled(GL_BLEND);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-        glUseProgram(prog_);
-        glUniformMatrix4fv(u_mvp_, 1, GL_FALSE, mvp);
-
-        draw(tris, GL_TRIANGLES, 1.0f);
-        draw(lines, GL_LINES, 1.0f);
-        if (!pts_laser.empty()) draw(pts_laser, GL_POINTS, d.laser.size);
-        if (!pts_cloud.empty()) draw(pts_cloud, GL_POINTS, d.cloud.size);
-
-        glUseProgram(0);
-        if (!blend_was) glDisable(GL_BLEND);
+        draw_group(tris, 0, 1.0f, mvp);
+        draw_group(lines, 1, 1.0f, mvp);
+        if (!pts_laser.empty()) draw_group(pts_laser, 2, d.laser.size, mvp);
+        if (!pts_cloud.empty()) draw_group(pts_cloud, 2, d.cloud.size, mvp);
     }
 
     void destroy() {
-        assert_ui_gl_owner_thread();  // F1：GL 对象删除与 owner 同线程
-        if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
-        if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
-        if (prog_) { glDeleteProgram(prog_); prog_ = 0; }
+        cmd_.reset();
+        pool_.reset();
+        vbuf_.reset();
+        for (auto& p : pipelines_) p.reset();
+        render_pass_.reset();
+        layout_.reset();
+        fs_.reset();
+        vs_.reset();
+        device_ = nullptr;
         ready_ = false;
     }
 
-    /// 上下文已随窗口销毁：只丢句柄、不碰 GL
-    void abandon() { vbo_ = vao_ = prog_ = 0; u_mvp_ = u_point_ = -1; ready_ = false; }
+    /// 上下文已随窗口销毁：只丢句柄、不碰后端
+    void abandon() { destroy(); }
 
     bool ready() const { return ready_; }
 
@@ -159,16 +150,6 @@ private:
         float x, y, z;
         float r, g, b, a;
     };
-
-    static GLuint compile(GLenum type, const char* src) {
-        const GLuint sh = glCreateShader(type);
-        glShaderSource(sh, 1, &src, nullptr);
-        glCompileShader(sh);
-        GLint ok = GL_FALSE;
-        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
-        if (ok != GL_TRUE) { glDeleteShader(sh); return 0; }
-        return sh;
-    }
 
     static void push(std::vector<vtx>& v, float x, float y, float z, const rgba& c) {
         v.push_back(vtx{x, y, z, c.r, c.g, c.b, c.a});
@@ -287,25 +268,79 @@ private:
         }
     }
 
-    // ---------------- 提交 ----------------
-    void draw(const std::vector<vtx>& v, GLenum mode, float point_size) {
-        if (v.empty()) return;
-        glBindVertexArray(vao_);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-        glBufferData(GL_ARRAY_BUFFER,
-                     static_cast<GLsizeiptr>(v.size() * sizeof(vtx)),
-                     v.data(), GL_STREAM_DRAW);
-        glUniform1f(u_point_, point_size);
-        glDrawArrays(mode, 0, static_cast<GLsizei>(v.size()));
-        glBindVertexArray(0);
+    // ---------------- 提交（RHI 抽象路径） ----------------
+    void draw_group(const std::vector<vtx>& v, int pipeline_index, float point_size,
+                    const float mvp[16]) {
+        if (v.empty() || !ready_) return;
+        const size_t bytes = v.size() * sizeof(vtx);
+        if (bytes > vbuf_->get_size()) return;
+        void* mapped = vbuf_->map();
+        if (!mapped) return;
+        std::memcpy(mapped, v.data(), bytes);
+        vbuf_->unmap();
+
+        const rhi::primitive_topology topologies[3] = {
+            rhi::primitive_topology::triangle_list,
+            rhi::primitive_topology::line_list,
+            rhi::primitive_topology::point_list
+        };
+        cmd_->begin();
+        cmd_->begin_default_render_pass(nullptr, false, true);
+        cmd_->bind_graphics_pipeline(pipelines_[pipeline_index].get(), layout_.get());
+        cmd_->set_graphics_uniform_matrix4f(static_cast<uint32_t>(m_mvp_location_), mvp);
+        cmd_->set_graphics_uniform_float(static_cast<uint32_t>(m_point_location_), point_size);
+        rhi::dynamic_graphics_state state;
+        state.depth_stencil = rhi::depth_stencil_state{};
+        state.depth_stencil->depth_test_enable = true;
+        state.depth_stencil->depth_write_enable = true;
+        state.depth_stencil->depth_compare_op = rhi::compare_op::less;
+        state.cull_mode_ = rhi::cull_mode::none;
+        state.point_size = point_size;
+        cmd_->set_dynamic_graphics_state(state);
+        cmd_->set_primitive_topology(topologies[pipeline_index]);
+        cmd_->set_blend_state(true);
+        cmd_->bind_vertex_buffer(0, *vbuf_, 0, sizeof(vtx));
+        cmd_->draw(static_cast<uint32_t>(v.size()));
+        cmd_->end_default_render_pass();
+        cmd_->end();
+        cmd_->submit_and_wait();
     }
 
-    GLuint prog_ = 0;
-    GLuint vao_ = 0;
-    GLuint vbo_ = 0;
-    GLint u_mvp_ = -1;
-    GLint u_point_ = -1;
+    static rhi::graphics_pipeline_create_info make_pipeline_info(rhi::primitive_topology topo) {
+        rhi::graphics_pipeline_create_info info;
+        info.name = "ui_view_renderer";
+        info.input_assembly.topology = topo;
+        info.vertex_input.bindings.push_back({0, sizeof(vtx), false});
+        info.vertex_input.attributes.push_back({0, 0, rhi::vertex_format::float32x3, 0});
+        info.vertex_input.attributes.push_back({1, 0, rhi::vertex_format::float32x4, 3 * sizeof(float)});
+        info.rasterization.cull_mode_ = rhi::cull_mode::none;
+        info.depth_stencil.depth_test_enable = true;
+        info.depth_stencil.depth_write_enable = true;
+        info.depth_stencil.depth_compare_op = rhi::compare_op::less;
+        info.rendering.color_attachment_formats.push_back(rhi::texture_format::r8g8b8a8_unorm);
+        info.rendering.depth_attachment_format = rhi::texture_format::d32_float;
+        rhi::color_blend_attachment_state blend;
+        blend.blend_enable = true;
+        blend.src_color_blend_factor = rhi::blend_factor::src_alpha;
+        blend.dst_color_blend_factor = rhi::blend_factor::one_minus_src_alpha;
+        blend.src_alpha_blend_factor = rhi::blend_factor::one;
+        blend.dst_alpha_blend_factor = rhi::blend_factor::one_minus_src_alpha;
+        info.color_blend.attachments.push_back(blend);
+        return info;
+    }
+
+    rhi::device* device_ = nullptr;
+    std::unique_ptr<rhi::shader> vs_;
+    std::unique_ptr<rhi::shader> fs_;
+    std::unique_ptr<rhi::pipeline_layout> layout_;
+    std::unique_ptr<rhi::render_pass> render_pass_;
+    std::unique_ptr<rhi::graphics_pipeline> pipelines_[3];
+    std::unique_ptr<rhi::buffer> vbuf_;
+    std::unique_ptr<rhi::command_pool> pool_;
+    std::unique_ptr<rhi::command_buffer> cmd_;
     bool ready_ = false;
+    int m_mvp_location_ = -1;
+    int m_point_location_ = -1;
 };
 
 } // namespace render

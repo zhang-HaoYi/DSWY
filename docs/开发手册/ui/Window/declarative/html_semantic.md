@@ -1,6 +1,6 @@
 # html_semantic 开发手册（declarative）
 
-> 模块文件：`src/ui_core/declarative/html_semantic.cpp`（实现），接口见 `include/UI/declarative/html_semantic.h`
+> 模块文件：`src/UI/core/declarative/html_semantic.cpp`（实现），接口见 `include/UI/declarative/html_semantic.h`
 > 职责：HTML 语义声明 → ui_node 声明树。经 `ui::widget::parse_html`（parser::html 宽容解析器）得到 widget_node 树，再转换为声明式 IR；并提供 build/mount/mount_async 组合入口。
 > 交叉链接：[ui_node.md](./ui_node.md)、[compiler.md](./compiler.md)、[../control/model/button.md](../control/model/button.md)
 
@@ -35,7 +35,7 @@
 
 完整映射表（含别名与对应 control_type）见 [ui_node.md §2.1](./ui_node.md)。要点：
 
-1. 新增可解析标签：checkbox(check)/slider/progress_bar(progress)/scroll_list(list)/popup/toolbar/status_bar(statusbar)/context_menu(menu)/split_panel/color_picker(colorpicker)/image_popup/text_display/text_editor(editor)/i18n_label/i18n_button/sidebar/markdown_renderer(markdown)/code_renderer(code)/console_output/tree_view/property_grid/canvas；
+1. 新增可解析标签：checkbox(check)/slider/progress_bar(progress)/scroll_list(list)/popup/toolbar/status_bar(statusbar)/context_menu(menu)/split_panel/color_picker(colorpicker)/image_popup/text_display/text_editor(editor)/i18n_label/i18n_button/sidebar/markdown_renderer(markdown)/code_renderer(code)/console_output/tree_view/property_grid/tooltip/canvas；T6 的 tooltip 与 Terminal 侧同名同义，双侧共用 ellipsis / ellipsis-text / tooltip / tooltip-enabled / tooltip-delay 属性（见 [../../Widget/text_policy.md](../../Widget/text_policy.md)）；
 2. **排除标签**：`<image>`/`<dropdown>`（工厂注册被注释，scene.h:76-77）解析为 undefined——不提供「可解析但编译必失败」的路径；`<dock_system>`/`<dock_layout>`/`<custom>`/`<scroll_view>` 同样无工厂注册，保持 undefined；
 3. 未识别标签行为不变：根 → load 报 error + undefined 空节点；子级 → 保留原名不崩溃。
 

@@ -53,6 +53,7 @@ struct tree_view_config {
     terminal_color line_color = colors::opencode::dim;
     terminal_color arrow_color = colors::opencode::dim;
     terminal_color icon_color = colors::opencode::dim;
+    ui::widget::TextPolicy text_policy;       ///< 省略号与悬浮气泡策略
 };
 
 /**
@@ -571,7 +572,8 @@ private:
 
         // 文本
         int max_width = area.x + area.width - x - 1;
-        std::string display_text = text_utils::truncate_utf8(vi.text, max_width);
+        std::string display_text = text_utils::truncate_utf8_with_ellipsis(
+            vi.text, max_width, config_.text_policy);
         cvs.draw_text(x, y, display_text, fg, bg);
     }
 

@@ -399,6 +399,8 @@ namespace directx12 {
             // T2b：共享 SRV 表堆随上下文释放（命令侧不得持有该堆的裸指针跨 shutdown）
             m_srv_table_heap.Reset();
             m_srv_table_descriptor_size = 0;
+            m_sampler_table_heap.Reset();
+            m_sampler_table_descriptor_size = 0;
             m_swap_chain.Reset();
             for (auto& buffer : m_render_targets) {
                 buffer.Reset();
@@ -539,6 +541,64 @@ namespace directx12 {
         /// 表堆描述符步长（CBV_SRV_UAV；未建堆时为 0）
         UINT get_srv_table_descriptor_size() const { return m_srv_table_descriptor_size; }
 
+        // T4 反哺：共享 shader-visible 采样器表堆（4 槽，slot 0 = 默认线性+CLAMP）
+        static const UINT k_sampler_table_capacity = 4;
+
+        bool ensure_sampler_table_heap() {
+            if (m_sampler_table_heap) return true;
+            if (!m_device) return false;
+            D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
+            heap_desc.NumDescriptors = k_sampler_table_capacity;
+            heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+            heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            heap_desc.NodeMask = 0;
+            HRESULT hr = m_device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&m_sampler_table_heap));
+            if (FAILED(hr)) {
+                m_sampler_table_heap.Reset();
+                return false;
+            }
+            m_sampler_table_descriptor_size = m_device->GetDescriptorHandleIncrementSize(
+                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+            D3D12_SAMPLER_DESC desc = {};
+            desc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            desc.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            desc.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+            desc.MinLOD = -D3D12_FLOAT32_MAX;
+            desc.MaxLOD = D3D12_FLOAT32_MAX;
+            m_device->CreateSampler(&desc, m_sampler_table_heap->GetCPUDescriptorHandleForHeapStart());
+            return true;
+        }
+
+        ID3D12DescriptorHeap* get_sampler_table_heap() {
+            if (!m_sampler_table_heap) ensure_sampler_table_heap();
+            return m_sampler_table_heap.Get();
+        }
+
+        D3D12_CPU_DESCRIPTOR_HANDLE get_sampler_table_cpu_handle(UINT slot) {
+            if (!get_sampler_table_heap() || slot >= k_sampler_table_capacity) {
+                return D3D12_CPU_DESCRIPTOR_HANDLE{};
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE h = m_sampler_table_heap->GetCPUDescriptorHandleForHeapStart();
+            h.ptr += static_cast<SIZE_T>(slot) * m_sampler_table_descriptor_size;
+            return h;
+        }
+
+        D3D12_GPU_DESCRIPTOR_HANDLE get_sampler_table_gpu_handle(UINT slot = 0) {
+            if (!get_sampler_table_heap()) return D3D12_GPU_DESCRIPTOR_HANDLE{};
+            D3D12_GPU_DESCRIPTOR_HANDLE h = m_sampler_table_heap->GetGPUDescriptorHandleForHeapStart();
+            h.ptr += static_cast<UINT64>(slot) * m_sampler_table_descriptor_size;
+            return h;
+        }
+
+        void set_sampler_desc(UINT slot, const D3D12_SAMPLER_DESC& desc) {
+            if (slot == 0 || slot >= k_sampler_table_capacity || !get_sampler_table_heap()) return;
+            m_device->CreateSampler(&desc, get_sampler_table_cpu_handle(slot));
+        }
+
+        UINT sampler_table_capacity() const { return k_sampler_table_capacity; }
+
         // 诊断：从当前 back buffer 读回 (0,0) 像素，确认渲染是否真的写入 swapchain
         uint32_t readback_pixel_debug() {
             if (!m_device || !m_swap_chain) return 0xFFFFFFFF;
@@ -673,6 +733,9 @@ namespace directx12 {
         }
 
         ID3D12Resource* get_current_render_target() const {
+            if (m_render_targets.empty() || m_current_frame_index >= m_render_targets.size()) {
+                return nullptr;
+            }
             return m_render_targets[m_current_frame_index].Get();
         }
 
@@ -689,6 +752,7 @@ namespace directx12 {
         }
 
         D3D12_CPU_DESCRIPTOR_HANDLE get_current_rtv_handle() const {
+            if (!m_rtv_heap) return D3D12_CPU_DESCRIPTOR_HANDLE{};
             D3D12_CPU_DESCRIPTOR_HANDLE handle = m_rtv_heap->GetCPUDescriptorHandleForHeapStart();
             handle.ptr += m_current_frame_index * m_rtv_descriptor_size;
             return handle;
@@ -1369,6 +1433,8 @@ namespace directx12 {
         // T2b：设备级共享 shader-visible SRV 表堆（多贴图绑定，容量 k_srv_table_capacity）
         ComPtr<ID3D12DescriptorHeap> m_srv_table_heap;
         UINT m_srv_table_descriptor_size = 0;   ///< 表堆描述符步长（CBV_SRV_UAV）
+        ComPtr<ID3D12DescriptorHeap> m_sampler_table_heap;
+        UINT m_sampler_table_descriptor_size = 0; ///< 表堆描述符步长（SAMPLER）
         std::vector<ComPtr<ID3D12Resource>> m_render_targets;
         // 回缓冲资源状态跟踪（与 m_render_targets 一一对应；UI 出图链路用）
         std::vector<D3D12_RESOURCE_STATES> m_backbuffer_states;

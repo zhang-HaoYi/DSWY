@@ -3,7 +3,7 @@
 > 模块文件：`include/CV/camera/realsense_camera.h` + `src/CV/camera/realsense_camera.cpp`（实装）/ `src/CV/camera/realsense_camera_stub.cpp`（降级，二者互斥编入）
 > 职责：`RealSenseCamera` —— Intel RealSense 深度相机。用 `rs2::pipeline` 拉取彩色 + 深度 + 左红外 + 右红外四路硬件同步流，深度直出公制米（`CV_32FC1`，无效像素 `0.0f`）；对外 API 形状对齐 `StereoCamera`。
 > 交叉链接：[camera_base.md](./camera_base.md)（`CameraIntrinsics` / `DepthUnit` / `on_preview` 钩子）、[stereo_camera.md](./stereo_camera.md)（同族相机，深度口径对照）、[rgb_camera.md](./rgb_camera.md)、[depth_colormap.md](./depth_colormap.md)（库内深度伪彩的公共实现，本类预览为同口径的局部实现）、[../README.md](../README.md) §7（依赖与平台表）
-> 验收测试：`tests/cv/test_cv_realsense_camera.cpp`（阶段一纯函数断言恒跑，阶段三设备用例无设备时软跳过）
+> 验收测试：`tests/cv/test_cv_realsense_camera.cpp`（阶段一纯函数断言恒跑，阶段二枚举有界性与阶段日志断言，阶段三设备用例无设备时软跳过）、`tests/cv/camera/test_camera_base_loop.cpp`（采集线程异常不静默、异常路径清活跃标志、stop() 有界超时取证）
 
 目录：
 1. [模块定位](#1)
@@ -14,6 +14,7 @@
 6. [完整示例](#6)
 7. [常见问题](#7)
 8. [待确认与真机验证结论](#8)
+9. [2026-12-25 发送段卡死崩溃取证加固](#9)
 
 <a id="1"></a>
 ## 1. 模块定位
@@ -152,6 +153,7 @@ realsense_camera_stub.cpp（降级 TU，严禁 include 任何 librealsense 头�
 | `k_stream_width` / `k_stream_height` | `640` / `480` | 四路流的请求分辨率 |
 | `k_default_fps` | `30` | `fps <= 0` 时的实际请求帧率 |
 | `k_wait_timeout_ms` | `5000` | `wait_for_frames` 超时（毫秒） |
+| `k_enum_timeout_ms` | `4000` | `enumerate_realsense_devices()` 独立工作线程枚举超时（毫秒，可调 3000–5000） |
 | `k_panel_width` / `k_panel_height` | `320` / `240` | 预览单格尺寸 |
 | `k_canvas_width` / `k_canvas_height` | `640` / `480` | 四面板画布（2×2） |
 | `k_label_margin_x` / `k_label_margin_y` | `8` / `18` | 面板标签边距 |
@@ -183,6 +185,8 @@ realsense_camera_stub.cpp（降级 TU，严禁 include 任何 librealsense 头�
 先停线程再停 pipeline 的理由：若先析构 pipeline，仍在 `wait_for_frames` 里的采集线程会访问已析构对象（UAF，直接崩进程）。
 
 > ⚠️ 析构最长可阻塞约 5 秒（理论上限）：`stop()` 等采集循环退出，而循环可能正卡在 `wait_for_frames(5000)` 里。真机实测三组析构耗时为 0.22–0.31 s，未触及该上限，见 §8 第 7 项。
+>
+> ⚠️ 若 `stop()` 达到 `CV::k_stop_timeout_ms` 上限并打 `[ERR]`，采集线程仍可能访问 this，严禁 detach 或析构本对象；调用方须保持对象存活并由进程退出结束（详见 [camera_base.md](./camera_base.md) §4.2）。
 
 ### 4.3 `bool init(int device_id, int fps = 30, bool show = false) override`
 
@@ -218,7 +222,7 @@ realsense_camera_stub.cpp（降级 TU，严禁 include 任何 librealsense 头�
 | 组合预判 | err | `config.can_resolve` 为假：四路组合无法同时解析（USB 带宽或设备能力） |
 | 生效复核 | err | 某一路的实际生效配置与请求不符（格式/宽高/帧率），日志给出实际值；先 `pipeline_.stop()` 再返回 |
 | 深度比例 | err | `get_depth_scale()` 返回 `<= 0`；先 `pipeline_.stop()` 再返回 |
-| 异常 | err | `catch (const rs2::error&)`，若已 start 则回滚 `pipeline_.stop()` |
+| 异常 | err | `catch (rs2::error / std::exception / ...)`，若已 start 则回滚 `pipeline_.stop()` |
 
 成功时副作用：`m_frame_interval`、`m_show_flag`、`m_window_name`、`m_is_initialized = true` 落位，并打一条汇总 `_inf`（型号、序列号、深度比例、对齐开关、四路分辨率与帧率）。
 
@@ -316,8 +320,11 @@ SDK 选项透传，作为扩展接口保留（本轮不做滤镜参数结构体�
 |---|---|
 | 返回 | 设备序列号列表；**返回顺序即 `init(int device_id)` 的索引口径** |
 | 不支持序列号的设备 | 以空串占位（跳过会让索引塌缩，调用方传的 `device_id` 与实际设备错位） |
-| 缓存 | 不缓存。每次调用重新查询（单次毫秒级），便于热插拔后立刻看到新设备 |
+| 缓存 | 不缓存。每次调用重新查询，便于热插拔后立刻看到新设备 |
+| 超时保险 | 独立 detach 工作线程持有自己的 `rs2::context`，主线程按 `k_enum_timeout_ms=4000ms` 有界等待（参照 `camera_base.h` 的 `k_probe_timeout_ms` / `probe_index_with_timeout`）；工作线程与主线程无共享栈对象，禁止 `std::async` |
+| 阶段日志 | 进入 `[stage] 枚举设备进入`、完成 `[stage] 枚举设备完成: N 台`、超时 `[ERR] 枚举设备超时` |
 | 无设备 | 返回空列表 |
+| 超时 | `[ERR]` 含上限值、实测耗时与 USB3/驱动/其他进程占用提示，返回空列表让调用方 failfast；主流程绝不继续构造第二个 `rs2::context` |
 | SDK 报错 | 打一条 `_war`，返回空列表（按"无设备"处理） |
 | 降级构建 | 恒返回空列表，**不打日志**（调用方通常在探测阶段就调用，打日志会与构造/init 的降级提示重复） |
 
@@ -415,7 +422,7 @@ m_is_initialized = true;
 
 `1000 / fps` 是整数除法：`fps = 30` 得 33ms，`fps = 60` 得 16ms（16.67ms 被截断）。
 
-整个阶段 3–10 包在 `try { } catch (const rs2::error& e) { }` 内；catch 里若 `started` 为真则再补一次 `pipeline_.stop()`（失败只打 `_war`），最后统一 `return false`。
+整个阶段 3–10 包在 `try { } catch` 内，依次覆盖 `rs2::error` / `std::exception` / `...`；catch 里若 `started` 为真则再补一次 `pipeline_.stop()`（失败只打 `_war`），最后统一 `return false`。
 
 ### 5.2 四路流协商的三个层次
 
@@ -450,7 +457,7 @@ m_is_initialized = true;
 | 3 | `pipeline_.wait_for_frames(k_wait_timeout_ms)`；`rs2::error` → 去重 `_war`（"取帧失败（后续同类故障不再重复打印）"）后返回 `false` |
 | 4 | 对齐开启时 `aligner_.process(frames)` |
 | 5 | 取四路：`get_color_frame()` / `get_depth_frame()` / `get_infrared_frame(1)` / `get_infrared_frame(2)`；任一为空 → 去重 `_war`（"帧集缺流（彩色 有/缺 深度 有/缺 左红外 有/缺 右红外 有/缺）"）后返回 `false` |
-| 6 | 四次转换：`copy_bgr8` / `copy_depth_meters` / `copy_y8` ×2；任一结果为空 → 返回 `false`（不打日志，属数据异常而非故障） |
+| 6 | 拆帧与四次转换（`copy_bgr8` / `copy_depth_meters` / `copy_y8` ×2）整体纳入 `try/catch(rs2::error / cv::Exception / std::exception / ...)`；空帧/格式/尺寸/对齐一致性校验失败走原有 `frame_error_logged_` 去重 `_war` 日志并返回 `false`，异常同样按该口径落可读文本（含阶段名），不外逃采集线程 |
 | 7 | `color` / `depth` 用 `std::move` 交出（基类负责加锁 swap 进 `m_color_image` / `m_depth_image`）；两路红外锁 `m_ir_mutex_` 后 move 进本类缓存 |
 | 8 | 复位 `frame_error_logged_`，返回 `true` |
 
@@ -458,9 +465,9 @@ m_is_initialized = true;
 
 | 函数 | 输入 | 输出 | 校验 |
 |---|---|---|---|
-| `copy_y8` | `rs2::video_frame`（Y8） | `CV_8UC1` | `stride < width` 时 `release()` |
-| `copy_bgr8` | `rs2::video_frame`（BGR8） | `CV_8UC3` | `stride < width * 3` 时 `release()` |
-| `copy_depth_meters` | `rs2::depth_frame`（Z16） | `CV_32FC1` 米 | `stride < width * 2` 时 `release()`；`convertTo(..., CV_32FC1, depth_scale)` |
+| `copy_y8` | `rs2::video_frame`（Y8） | `CV_8UC1` | 宽高非正、数据指针为空或 `stride < width` 时 `release()` |
+| `copy_bgr8` | `rs2::video_frame`（BGR8） | `CV_8UC3` | 宽高非正、数据指针为空或 `int64` 计算下 `stride < width * 3` 时 `release()`（防整数溢出） |
+| `copy_depth_meters` | `rs2::depth_frame`（Z16） | `CV_32FC1` 米 | 宽高非正、数据指针为空、`depth_scale <= 0` 或 `int64` 计算下 `stride < width * 2` 时 `release()`；`convertTo(..., CV_32FC1, depth_scale)` |
 
 深度换算不需要额外分支：SDK 原生 `Z16 == 0` 是无效像素，乘任何比例仍是 `0.0f`，正好是本库约定的米制哨兵。
 
@@ -516,7 +523,7 @@ m_is_initialized = true;
   └── m_impl_.reset()              释放 SDK 对象（context / pipeline / align / device）
 ```
 
-`stop()` 的等待时长上界约一帧间隔，但采集循环可能正卡在 `wait_for_frames(5000)` 里，因此**析构最长可阻塞约 5 秒**。这是刻意取舍：宁可等 5 秒，也不让采集线程在 pipeline 析构后继续访问它。
+`stop()` 的等待时长上界约一帧间隔，但采集循环可能正卡在 `wait_for_frames(5000)` 里，因此**析构最长可阻塞约 `CV::k_stop_timeout_ms`（默认 5000ms）**。这是刻意取舍：宁可等 5 秒，也不让采集线程在 pipeline 析构后继续访问它。超时后 `stop()` 打 `[ERR]` 并保留 `m_capture_token_` 与 `m_loop_active`，不 detach 采集线程，也不得析构本对象（否则 UAF），应由进程退出结束。
 
 <a id="6"></a>
 ## 6. 完整示例
@@ -702,3 +709,23 @@ int main() {
 > ⚠️ 第 2 项（最高风险）已按 P2 实测**不成立**：`align` 开/关各 100/100 帧两路 IR 非空且 `CV_8UC1`，本机未出现"帧集缺流"。原风险描述与兜底顺序保留为**历史口径与复发预案**：若其他设备/固件上 `get_depth_image` 恒 `false` 且日志反复出现"帧集缺流（… 左红外 缺 右红外 缺）"，处理顺序仍是——先 `set_align_to_color(false)` 确认四路本身正常，再决定是否需要在 `cap_ture_frame` 里改成"先取 IR 帧、再对齐"的两段式处理（当前实现是先整体对齐再取四路）。
 
 > ⚠️ 实测边界：① 物理热插拔（第 8 项）为人工待办，本轮未拔设备；② 第 9 项只测 0/1 两值，曝光量程未测；③ 预览肉眼观感未评估——`--display` 跑通且日志确认窗口创建（`Creating Win32UI window: RealSense Camera 109622072395`）、四路各 29.1 fps，但截屏未捕获到预览窗画面（`build/tests/manual_logs/display_shot1.png`、`display_shot2.png`）；④ 早期一次 `--display` 尝试命中 MSVC Debug 断言对话框（`_CrtIsValidHeapPointer`，`debug_heap.cpp:904`，日志截断留存于 `display_run3_truncated.txt`），随后两次跑干净退出未复现，未定位，属遗留风险。
+
+<a id="9"></a>
+## 9. 2026-12-25 发送段卡死崩溃取证加固（T1）
+
+> 用户事实：「相机刚才没插，先在查了。无报错日志，只知道相机正常工作，程序执行到深度还是 rgb 发送的时候卡死，崩溃，无明显崩溃日志。怀疑：未知」。本节为静态加固记录；真机复现门待用户插入相机后执行，不冒充真机通过。
+
+| 环节 | 加固口径 | 落盘证据 |
+|---|---|---|
+| 采集线程 | `CameraBase::cap_ture_loop` 捕获 `cv::Exception` / `std::exception` / `...`，`_err` 打阶段名与帧计数；退出守卫清 `m_loop_active` 与 `m_running`，`stop()` 可退出 | `<CameraBase> 采集线程异常 stage=... frames=...` |
+| 取帧与拷贝 | `RealSenseCamera::cap_ture_frame` 将 `get_*_frame` 与拷贝链纳入 `try/catch`，空帧/格式/尺寸/对齐校验沿用 `frame_error_logged_` 去重口径 | `<RealSenseCamera> 取帧失败 / 拆帧与拷贝阶段 ...` |
+| 发送定时器 | `realsense_camera_node.cpp` 的 depth/cloud/image/camera_info 回调均经 `run_publish_stage`，带阶段名与帧计数写 `[ERR]`，`quiet` 档不抑制；`start()` 返回值检查 | `[ERR] [depth] 回调异常 stage=... frame=...` |
+| 设备枚举（质量轮 P0） | `enumerate_realsense_devices()` 改为独立 detach 工作线程持有自己的 `rs2::context` + `k_enum_timeout_ms=4000ms` 有界等待；超时打 `[ERR]`（含上限/实测耗时/USB3 驱动/其他进程占用提示）并返回空列表 failfast，主流程不再继续构造 `rs2::context` | `[stage] 枚举设备进入` / `[stage] 枚举设备完成` / `[ERR] 枚举设备超时` |
+| 启动定界（质量轮 P0） | `realsense_camera_node.cpp` 在「线程池已初始化」与 `[enumerate]` 之间、`network::init` / `cam.init` / `cam.start` 前各打一条 `[stage]`，保证任何卡死都能由末行唯一定界 | `[stage] 即将调用 CV::enumerate_realsense_devices()` 等 |
+| stop() 有界等待 | `CameraBase::stop()` 按 `CV::k_stop_timeout_ms` 有界等待，超时打 `[ERR]` 且不 detach / 不析构采集线程；口径见 [camera_base.md](./camera_base.md) §4.2 | `<CameraBase> [ERR] stop() 等待采集循环退出超时` |
+| 组播发送 | `udp_mcast_transport` 设 `SO_SNDTIMEO=1000ms`（失败即拒启动），`sock_mtx_` 串行化 `sendto` 与 `close_sockets`；`seq` 已是原子量；发送失败落 `[ERR]`（含 `msg_seq`/`frag` 与 socket 错误），整帧预算 `kSendBatchBudgetMs=3000ms` 防 674 片逐片超时累加，`open_sender` 设置纳入 `sock_mtx_` | `<udp_mcast> [ERR] 发送失败 msg_seq=... frag=.../...`；`last_error()` 含超时设置失败原因 |
+| 子进程落盘 | `package_manager.h` 默认把子进程 stdout/stderr 落包目录/log，`--log-dir` 可覆盖；存活探测失败附日志路径 | `package/<包名>/log/<包名>_N.log` |
+
+**真机复现门（待执行）**：插入 RealSense 相机后，以 `rocore.exe --run <根包>` 启动（可选 `--log-dir <目录>`），在 `package/realsense_camera_node/log/` 或指定目录中核对 `[stage]`、`[ERR]`、`[probe]`、`[timer]` 行；重点看「线程池已初始化」之后的 `[stage] 即将调用 CV::enumerate_realsense_devices()`、`[stage] 枚举设备完成` 或 `[ERR] 枚举设备超时`、`[enumerate]`、`[stage] 即将 network::init()` / `init()` / `cam.start()`，以最后一条定界行定位二次修复。无设备环境下 `test_cv_realsense_camera.exe` 须在枚举超时上限内退出（不再无限挂起）。当前状态：相机未插，未执行真机复现，不判通过。
+
+验收测试：`tests/cv/test_cv_realsense_camera.cpp`（阶段二枚举有界性）、`tests/cv/camera/test_camera_base_loop.cpp`、`tests/runtime/test_periodic_timer_exception.cpp`、`tests/message/test_udp_mcast_concurrency.cpp`。

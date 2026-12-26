@@ -24,3 +24,4 @@
 #include "markdown_renderer.h"
 #include "console_output.h"
 #include "i18n_label.h"
+#include "tooltip.h"

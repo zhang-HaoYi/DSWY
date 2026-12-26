@@ -3,9 +3,40 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.35（已同步构建侧 `cmake/Variables.cmake` 与 `include/version.hpp`）
-**更新日期**: 2026-12-24（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
+**更新日期**: 2026-12-26（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
+
+## [Unreleased] - 2026-12-26（Robot Control 专项 bug 调优与 UI 反哺 RHI 化，T1–T7）
+
+> 方案 `docs/compose/plans/2026-12-25-2026-12-25-robot-control专项bug调优与UI反哺RHI化.md`（C1–C12；B 段 T1/T2/T2B/T3 独立闭环 + A 段 T4/T5/T6 + T7 共享最终质量轮）。本条目为本次变更唯一详载源；用户并行改动（examples/灵枢/、AI/v3 pose、src/communication/git/detail/transport.cpp、部分 tests/ 与历史载体删改）未触碰。版本未升号（仍 1.14.35）。用户裁定原话：「17度俯角正常，我说的是相机初始不水平」；「允许，但右键后面绑定其他功能，不进操作辅助」；「要求不是表情，可选覆盖，理由：终端ui与window ui后面会由统一的http文件解析构建，需要双方控件对称」；「需要彻底走rhi抽象路径，不暴露gl，将ui侧gl性能与功能优化转接给rhi」；「RHI 层缺 float/vec4 uniform、动态深度/剔除等接口，反哺的时候，这些功能必须在抽象接口呈现，必须包含现有所以后端（dx12与gl，vk可暂时不做）」；「py侧能不能同时把双目的订阅上，那个有数据用哪个？（双目侧的rgb流需要使用jpg压缩处理一下）」；「是t5引入，t5完成后的问题。」；「怀疑：3d视图，rgb视图，深度视图的叠加触发的gl错误 / t5之前没有，且现在，3d视图看不到了，只有移动视角的时候才能看见3d视图。」；「子代理已唤醒，但验收时发现一个问题，拉起的程序的控制台呢？」；「但RealSense 彩色流设备侧依然存在问题，当前在线的是双目相机。」
+
+### ✨ Added
+- **T1/T2 取证与依赖加固**：`CV::enumerate_realsense_devices()` 独立 detach 线程 + 4000ms 超时 + [stage]/[ERR] 定界；UDP 发送 [ERR] 与整帧预算、`CameraBase::stop()` 有界等待、MES::node 迁移；关键包实测导入 + 自动补装、uv stderr 双管道落盘、CRLF/py_literal 转义、Python 顶层引导异常捕获、python 包 ready_ms=3000ms。
+- **T2B 双路 RGB 择一**：`node_main.py` 新增 TOPIC_IMAGE_STEREO 与 `dual_rgb.py` 按 topic 分槽、按 camera 字段匹配 camera_info 不串用内参；双目左目在节点侧改 JPEG q90（codec=1），失败回退 raw，编码后算指纹维持自订阅探针。
+- **T4 RHI 抽象补齐与 UI RHI 化**：`include/rhi` 增 float/vec4 uniform、动态深度/剔除/模板/线宽/点大小、动态拓扑、uniform location 与编译日志、sampler 绑定、附件化 framebuffer；GL 与 DX12 两后端完整实现（VK 保持编译通过、暂不实装）；UI 侧裸 GL 276→0，`src/ui_rhi→src/UI/rhi`、`src/ui_core→src/UI/core`、`src/ui_sdl2→src/UI/sdl2` 收敛并同步 CMake 与手册。
+- **T5/T6 视图与反哺**：仿 ROS 静态+运行时节点发现与人工绑定动态订阅、深度/RGB 单视图切换（3D 不再平铺深度）、格式不匹配经传输线程入队与主线程 pump 弹窗不崩；`include/UI/Widget/text_policy.h` 双侧默认 "..."（非表情）+ 450ms 延时 + 可选覆盖、Window/Terminal 独立 Tooltip 与边界钳制。
+
+### 🔧 Changed
+- **T3 机位与操作**：初始 yaw=0/pitch=-1.26/roll=0；左键 pan、滚轮 zoom、Ctrl+左键 orbit、右键零相机副作用；`orbit_camera.h` 增 ground_constraint（默认 false 保库语义），eye.z≥0、向上最多反转 90°。
+- **T1/T2 控制台回归修复**：`package_manager.h` 与 `main.cpp` 引入 `--child-console-relay` 中继，恢复每包 `CREATE_NEW_CONSOLE` 独立可见控制台，同时常驻排空线程双写逐包日志（C8 可见+可落盘），Job Object 同步回收中继与 entry；README §2.1.2 与手册同轮同步。
+
+### ✅ Fixed
+- **T5 回归 P0/P1（用户裁定归因 T5）**：0x1282 根因为 `view_renderer.h:285` 把 DX12 根常量偏移 16 当 GL uniform location 调 `glProgramUniform1f`；改经抽象 `device::get_uniform_location`（GL `glGetUniformLocation` / DX12 b0 根常量偏移）解析；GL 后端 `end()` 与 render pass 归还 scissor/depthMask/depth_test，解决三视图叠加后 scissor 残留裁剪清屏、3D 视图不可见且仅移动视角可见的问题，未屏蔽任何 `glGetError` 日志。
+- **T5 队列竞态与 P2**：`data_bridge.h` camera_info 校验/计数/入队同锁、`pending_errors_` 硬上限 512 + 丢弃计数；弹窗 wrap_text 折行、注释 §3.2 违规清零、4 处历史文档死链修复。
+
+### 📊 验证
+- 构建：`robot_control`/`test_ui`/`test_rhi` 及受影响测试目标 EXIT=0、0 error；`examples` 聚合仅因外部运行中 `dataset_annotator.exe` 文件锁报 LNK1104（0 编译错误），其余 examples 目标生成成功。
+- 定向 CTest **14/14 Passed**；`test_gl_frame_state` 3/3、`test_robot_console_relay` 4/4、`test_robot_dynamic_binding` 8/8、`test_robot_image_codec` 3/3、`test_robot_dual_rgb.py` 7/7、`test_orbit_camera` 5/5、`test_camera_input` 6/6、`test_cv_realsense_camera.exe` EXIT=0（不挂起）。
+- `rocore.exe --smoke --t5-smoke --stats-every 0`：EXIT=0、frames=620、**0x1282=0**、段末 GL error=0、`3d_visible_after_rgb_depth_3d=yes lit=476520`、popup/动态订阅 3→0/传输线程坏帧/3D 深度栅格断言全过；`rocore.exe --run sim_robot_node ... --smoke 400`：CREATE_NEW_CONSOLE 中继、可见窗口标题、逐包日志双写、退出后进程与窗口归零。
+- C1 裸 GL=0；C11 GL/DX12 双后端覆盖齐备、VK 编译通过；STANDARDS §7 自查通过；T7 三轮最终质量轮结论通过。
+
+### 📌 挂账 / 注意
+- **真机挂账（不冒充通过）**：用户原话「但RealSense 彩色流设备侧依然存在问题，当前在线的是双目相机。」——RealSense 彩色流在 Windows 相机程序亦读不出，判设备色彩流侧问题（代码未改）；T1 真机复现门、T5 深度/RGB 真机像素与 camera_info 源匹配、yolov8-pose 全量 torch 2.9.1+cu128 补装与 `rocore --run yolov8-pose` 待用户环境确认。
+- Windows Terminal 宿主下多进程 CREATE_NEW_CONSOLE 仅呈现一个前台窗口、标题随最新中继切换（已用双 cmd.exe 对照确认为系统行为）；每包独立控制台与日志双写成立。
+- 非本任务历史挂账未触碰：`test_rhi_dx12` 2 例（中文工作目录 X3000）、`test_html_semantic` 2 个 js_binding 用例、AI 历史未构建目标、`process_pipe.cpp:548-554` 句柄泄漏；T1/T2 控制台修复审查轮 P2×4（CancelSynchronousIo 返回值未检、单测覆盖边界、job_ 继承位、文档措辞小瑕疵）非阻塞留后续。
+
+---
 
 ## [Unreleased] - 2026-12-24（v3 训练器专项三阶段三：混合精度与 DX12 工具链，T13–T20；E1 ≤100 必达达成）
 

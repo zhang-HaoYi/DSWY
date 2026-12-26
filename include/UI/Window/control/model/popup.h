@@ -4,6 +4,7 @@
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
 #include "../../core/font_manager.h"
+#include "../../core/text_metrics.h"
 #include "../../theme.h"
 #include <functional>
 #include <string>
@@ -138,8 +139,13 @@ public:
         }
 
         if (!message_.empty()) {
-            renderer->draw_text(message_, point(tx, ty), font_manager::instance().get_default_font(), pal.on_surface_variant);
-            ty += 24;
+            auto* font = font_manager::instance().get_default_font();
+            for (const auto& line : wrap_message_lines()) {
+                if (!line.empty()) {
+                    renderer->draw_text(line, point(tx, ty), font, pal.on_surface_variant);
+                }
+                ty += kMessageLineHeight;
+            }
         }
 
         if (popup_type_ == popup_type::input) {
@@ -218,6 +224,9 @@ private:
     std::vector<std::string> select_items_;
     int selected_index_ = -1;
     bool input_focused_ = false;
+    static constexpr int kPopupWidth = 400;
+    static constexpr int kContentPadding = 16;
+    static constexpr int kMessageLineHeight = 24;
     int window_width_ = 0;
     int window_height_ = 0;
 
@@ -233,7 +242,7 @@ private:
     float animation_speed_ = 5.0f;       // 动画速度
 
     void update_position() {
-        int popup_w = 400;
+        int popup_w = kPopupWidth;
         int popup_h = calculate_height();
         int px = (window_width_ - popup_w) / 2;
         int py = (window_height_ - popup_h) / 2;
@@ -262,10 +271,21 @@ private:
         }
     }
 
+    // 弹窗消息按 400px 白框内宽折行，渲染与高度计算共用同一口径（UTF-8/CJK 安全）
+    std::vector<std::string> wrap_message_lines() const {
+        if (message_.empty()) return {};
+        auto* font = font_manager::instance().get_default_font();
+        return text_metrics::wrap_text(font, message_, kPopupWidth - 2 * kContentPadding, 16);
+    }
+
+    int message_line_count() const {
+        return static_cast<int>(wrap_message_lines().size());
+    }
+
     int calculate_height() const {
         int h = 32;
         if (!title_.empty()) h += 28;
-        if (!message_.empty()) h += 24;
+        if (!message_.empty()) h += kMessageLineHeight * message_line_count();
         if (popup_type_ == popup_type::input) h += 36;
         if (popup_type_ == popup_type::select) h += static_cast<int>(select_items_.size()) * 26 + 10;
         h += 50;
@@ -322,7 +342,7 @@ private:
         if (popup_type_ == popup_type::select && !select_items_.empty()) {
             int list_y = bounds_.y + 16;
             if (!title_.empty()) list_y += 28;
-            if (!message_.empty()) list_y += 24;
+            if (!message_.empty()) list_y += kMessageLineHeight * message_line_count();
 
             for (int i = 0; i < static_cast<int>(select_items_.size()); ++i) {
                 rect item_rect(bounds_.x + 12, list_y + i * 26, bounds_.width - 24, 24);
@@ -399,6 +419,7 @@ public:
         ok_btn.callback = on_close;
         current_popup_->add_button(ok_btn);
 
+        current_popup_->set_window_size(window_width_, window_height_);
         current_popup_->show();
     }
 
@@ -423,6 +444,7 @@ public:
         no_btn.callback = [this, on_result]() { if (on_result) on_result(false); };
         current_popup_->add_button(no_btn);
 
+        current_popup_->set_window_size(window_width_, window_height_);
         current_popup_->show();
     }
 
@@ -448,6 +470,7 @@ public:
         cancel_btn.callback = []() {};
         current_popup_->add_button(cancel_btn);
 
+        current_popup_->set_window_size(window_width_, window_height_);
         current_popup_->show();
     }
 
@@ -466,6 +489,7 @@ public:
         cancel_btn.callback = []() {};
         current_popup_->add_button(cancel_btn);
 
+        current_popup_->set_window_size(window_width_, window_height_);
         current_popup_->show();
     }
 

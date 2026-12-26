@@ -1,6 +1,6 @@
 # theme_tokens 开发手册（declarative）
 
-> 模块文件：`src/ui_core/declarative/theme_resolver.cpp`（实现），接口见 `include/UI/declarative/theme_tokens.h`；令牌反向索引见 `include/UI/declarative/data_binding.h`
+> 模块文件：`src/UI/core/declarative/theme_resolver.cpp`（实现），接口见 `include/UI/declarative/theme_tokens.h`；令牌反向索引见 `include/UI/declarative/data_binding.h`
 > 职责：设计令牌体系——令牌名 ↔ 枚举 ↔ 当前主题 palette 颜色解析（`resolve` / `token_from_name` / `token_name`）、主题切换失效订阅（`add_theme_listener` / `remove_theme_listener`）、以及 T3 的「属性 ← 令牌」反向索引与 `view::refresh_theme` 失效刷新链路。
 > 交叉链接：[data_binding.md](./data_binding.md)、[view.md](./view.md)、[compiler.md](./compiler.md)、[../theme.md](../theme.md)
 

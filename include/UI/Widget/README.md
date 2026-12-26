@@ -26,7 +26,7 @@ include/UI/Widget/
 ├── widget_tree.h        # 统一控件节点 widget_node / 文档 widget_tree
 │                        #   属性解析（int/float/bool/color）、HTML 序列化、目标推断
 ├── widget_factory.h     # 目标路由辅助：ui_target 解析 / resolve_target
-└── widget_parser.h      # 声明 parse_html（实现在 src/ui_core/widget_parser.cpp）
+└── widget_parser.h      # 声明 parse_html（实现在 src/UI/core/widget_parser.cpp）
 ```
 
 ## 核心类型
@@ -81,7 +81,7 @@ enum class ui_target { auto_, window, terminal };
 ### 解析与错误
 
 ```cpp
-// HTML 控件文本 -> 统一控件树（实现在 src/ui_core/widget_parser.cpp）
+// HTML 控件文本 -> 统一控件树（实现在 src/UI/core/widget_parser.cpp）
 widget_result<widget_tree> parse_html(std::string_view html);
 // 错误枚举：widget_error{parse_failed, invalid_hierarchy, unknown_target}
 ```

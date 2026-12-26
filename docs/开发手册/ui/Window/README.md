@@ -1,7 +1,7 @@
 # Window UI 分支开发手册
 
-> 适用范围：My_lib/include/UI/Window/ 与 My_lib/src/ui_core/、My_lib/src/ui_rhi/、My_lib/src/ui_sdl2/
-> 模块总数：90 个头文件、90 本模块手册，覆盖窗口壳、控件体系、渲染后端与工具函数四层。
+> 适用范围：My_lib/include/UI/Window/ 与 My_lib/src/UI/core/、My_lib/src/UI/rhi/、My_lib/src/UI/sdl2/
+> 模块总数：91 个头文件、91 本模块手册，覆盖窗口壳、控件体系、渲染后端与工具函数四层。
 > 手册拆分方案：手册树与 include/UI/Window/ 目录同构，一个头文件对应一本同名 .md（实现 .cpp 并入同名手册并在头部注明路径），导航见 §2.3。
 
 ## 目录
@@ -33,6 +33,7 @@ Window UI 分支为 My_lib 提供一套跨后端的窗口界面层，职责分�
 | 源码为唯一事实 | 描述优先级为实现 .cpp > 头文件声明 > 注释；源码内 README 仅作背景 |
 | 路径自仓库根 | 手册内路径写作 `include/UI/Window/...` 形式 |
 | 后端可插拔 | 后端经 backend_registry 注册，注册单元依赖链接期 WHOLE_ARCHIVE 保留 |
+| 自动省略与气泡 | 与 Terminal 侧共用 [../Widget/text_policy.md](../Widget/text_policy.md)，默认 ASCII 三点 "..."，450ms 静止显示全文，移动即隐藏，窗口边界钳制 |
 | 失败语义按后端区分 | SDL2 后端失败抛 ui_error，RHI 后端失败多返回 nullptr，跨后端代码两种都要处理 |
 
 ## 2 文件清单与归属
@@ -93,7 +94,7 @@ control/mixin/（include/UI/Window/control/mixin/）：
 | control/mixin/hierarchy_mixin.h | [control/mixin/hierarchy_mixin.md](control/mixin/hierarchy_mixin.md) | 父子层级混入 |
 | control/mixin/animation_mixin.h | [control/mixin/animation_mixin.md](control/mixin/animation_mixin.md) | 动画混入 |
 
-control/model/（include/UI/Window/control/model/，27 个控件）：
+control/model/（include/UI/Window/control/model/，28 个控件）：
 
 | 相对路径 | 归属模块 | 作用 |
 |---|---|---|
@@ -124,6 +125,7 @@ control/model/（include/UI/Window/control/model/，27 个控件）：
 | control/model/code_renderer.h | [control/model/code_renderer.md](control/model/code_renderer.md) | 代码渲染 |
 | control/model/sidebar.h | [control/model/sidebar.md](control/model/sidebar.md) | 侧边栏（Tab/分区/搜索/折叠） |
 | control/model/property_grid.h | [control/model/property_grid.md](control/model/property_grid.md) | 属性表格（rviz 风格属性树） |
+| control/model/tooltip.h | [control/model/tooltip.md](control/model/tooltip.md) | 独立悬浮气泡提示控件与调度器 |
 
 adapter/（include/UI/Window/adapter/）：
 
@@ -183,9 +185,9 @@ utils/（include/UI/Window/utils/）：
 
 | 构建目标 | 源码目录 | 说明 |
 |---|---|---|
-| mylib_ui_core | src/ui_core/ | 控件、核心与窗口壳实现 |
-| mylib_ui_rhi | src/ui_rhi/ | RHI 后端实现：rhi_backend_register.cpp、stb_impl.cpp、glyph_atlas.cpp、rhi_ui_font_impl.cpp、rhi_ui_context.cpp 等 |
-| mylib_ui_sdl2 | src/ui_sdl2/ | SDL2 后端注册：sdl2_backend_register.cpp |
+| mylib_ui_core | src/UI/core/ | 控件、核心与窗口壳实现 |
+| mylib_ui_rhi | src/UI/rhi/ | RHI 后端实现：rhi_backend_register.cpp、stb_impl.cpp、glyph_atlas.cpp、rhi_ui_font_impl.cpp、rhi_ui_context.cpp 等 |
+| mylib_ui_sdl2 | src/UI/sdl2/ | SDL2 后端注册：sdl2_backend_register.cpp |
 
 > ⚠️ 后端注册依赖静态注册单元（全局对象在翻译单元内自注册）。静态库链接会丢弃未被引用的目标文件，注册随之丢失，链接这些目标时需要 WHOLE_ARCHIVE（CMake 的 `$<LINK_LIBRARY:WHOLE_ARCHIVE,...>` 或平台等价写法）强制并入。
 
@@ -261,7 +263,7 @@ include/UI/Window/utils/color.h
 ### 5.1 构建与链接
 
 ```cmake
-# 三个目标分别对应 src/ui_core、src/ui_rhi、src/ui_sdl2
+# 三个目标分别对应 src/UI/core、src/UI/rhi、src/UI/sdl2
 target_link_libraries(app PRIVATE mylib_ui_core)
 
 # 静态注册单元需要整体并入，按生成器选择等价写法：
@@ -270,7 +272,7 @@ target_link_libraries(app PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi,myl
 # 编译标准以仓库 CMake 为准（源码使用 C++17 特性：std::variant、if constexpr 等）
 ```
 
-依赖库：SDL2、SDL2_image、SDL2_ttf（SDL2 后端与适配器）、OpenGL/GLEW（GL 路径）、stb_truetype（RHI 字体，随 src/ui_rhi/stb_impl.cpp 编译）。
+依赖库：SDL2、SDL2_image、SDL2_ttf（SDL2 后端与适配器）、OpenGL/GLEW（GL 路径）、stb_truetype（RHI 字体，随 src/UI/rhi/stb_impl.cpp 编译）。
 
 ### 5.2 最小示例
 

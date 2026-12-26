@@ -71,28 +71,32 @@ namespace directx12 {
             return m_srv_table_descriptor_count;
         }
 
-        // 创建图形根签名。
+        // 采样器描述符表所在根参数索引（T4 反哺）
+        uint32_t get_sampler_table_root_index() const {
+            return m_sampler_table_root_index;
+        }
+
+        // 创建图形根签名（T4 反哺扩展）：
         //   refl 为空 ⇒ 保持旧行为：空根签名（仅允许 IA 输入布局），兼容无 uniform 的调用方。
         //   refl 非空 ⇒ 按反射数据构建：
-        //     参数0 = 根常量（b0，投影矩阵，Num32BitValues 取 uniform_buffers[0].size/4，至少 16），
-        //             与 dx12_command_buffer::set_graphics_uniform_matrix4f(0, ...) 对应；
+        //     参数0 = 根常量（b0，32 位浮点槽，至少 40 槽以容纳矩阵 + vec4 + float uniform），
+        //             VS/PS 全阶段可见，location 即块内的 32 位浮点偏移；
         //     参数1 = SRV 描述符表（t0 起，数量取反射 textures 总数，至少 1），供 bind_graphics_texture；
-        //     静态采样器 s0（线性过滤 + CLAMP），匹配 HLSL `SamplerState u_sampler : register(s0)`。
+        //     参数2 = 采样器描述符表（s0，1 个描述符），供 bind_graphics_sampler 动态绑定。
         void create_root_signature(const shader_reflection_data* refl = nullptr) {
             if (m_root_signature) return;
 
             // 局部容器先于序列化调用存活（D3D12SerializeRootSignature 只读取指针内容）
             std::vector<D3D12_ROOT_PARAMETER> root_params;
             std::vector<D3D12_DESCRIPTOR_RANGE> srv_ranges;
-            std::vector<D3D12_STATIC_SAMPLER_DESC> static_samplers;
+            std::vector<D3D12_DESCRIPTOR_RANGE> sampler_ranges;
 
             if (refl) {
-                // ---- 参数0：根常量（cbuffer b0，投影矩阵等 push constant 语义）----
-                uint32_t num_32bit = 16;  // 默认 4x4 float 矩阵
+                // ---- 参数0：根常量（cbuffer b0，跨阶段 uniform）----
+                uint32_t num_32bit = k_graphics_root_constant_float_capacity;
                 for (const auto& ub : refl->uniform_buffers) {
-                    // 取第一个 b0 cbuffer 的实际大小（≥64 字节 = 16×32bit）
                     if (ub.binding == 0 && ub.size > 0) {
-                        num_32bit = (std::max)(16u, (ub.size + 3u) / 4u);
+                        num_32bit = (std::max)(num_32bit, (ub.size + 3u) / 4u);
                         break;
                     }
                 }
@@ -101,7 +105,7 @@ namespace directx12 {
                 const_param.Constants.ShaderRegister = 0;
                 const_param.Constants.RegisterSpace = 0;
                 const_param.Constants.Num32BitValues = num_32bit;
-                const_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+                const_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
                 root_params.push_back(const_param);
 
                 // ---- 参数1：SRV 描述符表（纹理 t0 起）----
@@ -129,33 +133,33 @@ namespace directx12 {
                 m_srv_table_root_index = static_cast<uint32_t>(root_params.size() - 1);
                 m_srv_table_descriptor_count = srv_count;
 
-                // ---- 静态采样器 s0：线性过滤、CLAMP 寻址 ----
-                D3D12_STATIC_SAMPLER_DESC sampler = {};
-                sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-                sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-                sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-                sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-                sampler.MipLODBias = 0.0f;
-                sampler.MaxAnisotropy = 1;
-                sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-                sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
-                sampler.MinLOD = -FLT_MAX;
-                sampler.MaxLOD = FLT_MAX;
-                sampler.ShaderRegister = 0;
-                sampler.RegisterSpace = 0;
-                sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-                static_samplers.push_back(sampler);
+                // ---- 参数2：采样器描述符表（s0，默认线性+CLAMP，可动态替换）----
+                D3D12_DESCRIPTOR_RANGE sampler_range = {};
+                sampler_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+                sampler_range.NumDescriptors = 1;
+                sampler_range.BaseShaderRegister = 0;
+                sampler_range.RegisterSpace = 0;
+                sampler_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+                sampler_ranges.push_back(sampler_range);
+
+                D3D12_ROOT_PARAMETER sampler_param = {};
+                sampler_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                sampler_param.DescriptorTable.NumDescriptorRanges = 1;
+                sampler_param.DescriptorTable.pDescriptorRanges = sampler_ranges.data();
+                sampler_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                root_params.push_back(sampler_param);
+                m_sampler_table_root_index = static_cast<uint32_t>(root_params.size() - 1);
 
                 print(MES::_log, "<DX12_Pipeline_Layout> 反射式根签名: 根常量(b0," +
                       std::to_string(num_32bit) + "x32) + SRV表(t0," +
-                      std::to_string(srv_count) + ") + 静态采样器(s0)");
+                      std::to_string(srv_count) + ") + 采样器表(s0)");
             }
 
             D3D12_ROOT_SIGNATURE_DESC desc = {};
             desc.NumParameters = static_cast<UINT>(root_params.size());
             desc.pParameters = root_params.empty() ? nullptr : root_params.data();
-            desc.NumStaticSamplers = static_cast<UINT>(static_samplers.size());
-            desc.pStaticSamplers = static_samplers.empty() ? nullptr : static_samplers.data();
+            desc.NumStaticSamplers = 0;
+            desc.pStaticSamplers = nullptr;
             desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
             ComPtr<ID3DBlob> signature_blob;
@@ -192,6 +196,7 @@ namespace directx12 {
         uint32_t m_srv_table_root_index = 1;  // 反射式根签名中 SRV 表参数索引（默认1）
         // 反射式根签名中 SRV 表的描述符个数（未反射到纹理时为 0，见 get_srv_table_descriptor_count）
         uint32_t m_srv_table_descriptor_count = 0;
+        uint32_t m_sampler_table_root_index = 2;
     };
 
     class dx12_graphics_pipeline : public graphics_pipeline {
@@ -214,6 +219,8 @@ namespace directx12 {
                 print(MES::_log, "<DX12_Graphics_Pipeline> 关联片段着色器");
             }
 
+            m_pipeline_layout = layout;
+            m_pipeline_render_pass = render_pass;
             create_pipeline_state(layout, render_pass);
         }
 
@@ -227,6 +234,24 @@ namespace directx12 {
 
         const graphics_pipeline_create_info& get_create_info() const {
             return m_create_info;
+        }
+
+        // T4 反哺：按动态图形状态切换 PSO（按状态签名缓存，命中零创建成本）
+        ID3D12PipelineState* get_pipeline_state_for(const dynamic_graphics_state& state) {
+            if (state.empty()) return m_pipeline_state.Get();
+            const std::string key = make_state_key(state);
+            auto it = m_dynamic_pso_cache.find(key);
+            if (it != m_dynamic_pso_cache.end()) return it->second.Get();
+            graphics_pipeline_create_info info = m_create_info;
+            if (state.depth_stencil) info.depth_stencil = *state.depth_stencil;
+            if (state.cull_mode_) info.rasterization.cull_mode_ = *state.cull_mode_;
+            if (state.front_face_) info.rasterization.front_face_ = *state.front_face_;
+            if (state.polygon_mode_) info.rasterization.polygon_mode_ = *state.polygon_mode_;
+            if (state.line_width) info.rasterization.line_width = *state.line_width;
+            auto pso = build_pipeline_state(info, m_pipeline_layout, m_pipeline_render_pass);
+            ID3D12PipelineState* raw = pso.Get();
+            m_dynamic_pso_cache.emplace(key, std::move(pso));
+            return raw;
         }
 
     private:
@@ -245,8 +270,39 @@ namespace directx12 {
             return upper;
         }
 
-        void create_pipeline_state(pipeline_layout* layout,
-                                  [[maybe_unused]] render_pass* render_pass) {
+        static std::string make_state_key(const dynamic_graphics_state& s) {
+            std::string key;
+            if (s.depth_stencil) {
+                const auto& ds = *s.depth_stencil;
+                key += "D" + std::to_string(ds.depth_test_enable) + ":" +
+                       std::to_string(ds.depth_write_enable) + ":" +
+                       std::to_string(static_cast<int>(ds.depth_compare_op)) + ":" +
+                       std::to_string(ds.stencil_test_enable) + ":" +
+                       std::to_string(static_cast<int>(ds.front.compare_op_)) + ":" +
+                       std::to_string(static_cast<int>(ds.front.fail_op)) + ":" +
+                       std::to_string(static_cast<int>(ds.front.pass_op)) + ":" +
+                       std::to_string(static_cast<int>(ds.front.depth_fail_op)) + ":" +
+                       std::to_string(ds.front.reference) + ":" +
+                       std::to_string(ds.front.compare_mask) + ":" +
+                       std::to_string(ds.front.write_mask) + ";";
+            }
+            if (s.cull_mode_) key += "C" + std::to_string(static_cast<int>(*s.cull_mode_)) + ";";
+            if (s.front_face_) key += "F" + std::to_string(static_cast<int>(*s.front_face_)) + ";";
+            if (s.polygon_mode_) key += "P" + std::to_string(static_cast<int>(*s.polygon_mode_)) + ";";
+            if (s.line_width) key += "W" + std::to_string(*s.line_width) + ";";
+            if (s.point_size) key += "S" + std::to_string(*s.point_size) + ";";
+            return key;
+        }
+
+        void create_pipeline_state(pipeline_layout* layout, render_pass* render_pass) {
+            m_pipeline_state = build_pipeline_state(m_create_info, layout, render_pass);
+            print(MES::_inf, "<DX12_Graphics_Pipeline> 图形管线创建成功");
+        }
+
+        ComPtr<ID3D12PipelineState> build_pipeline_state(
+            const graphics_pipeline_create_info& info,
+            pipeline_layout* layout,
+            [[maybe_unused]] render_pass* render_pass) {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc = {};
 
             // ===== 合并 VS+PS 反射（供根签名与输入布局共用）=====
@@ -292,7 +348,7 @@ namespace directx12 {
 
             std::vector<D3D12_INPUT_ELEMENT_DESC> input_elements;
             size_t attr_index = 0;
-            for (const auto& attr : m_create_info.vertex_input.attributes) {
+            for (const auto& attr : info.vertex_input.attributes) {
                 D3D12_INPUT_ELEMENT_DESC element = {};
                 // 优先用反射语义名（POSITION/TEXCOORD/COLOR + SemanticIndex），
                 // 越界回退 "TEXCOORD"+location（D3D 语义匹配大小写不敏感）
@@ -310,7 +366,7 @@ namespace directx12 {
                 element.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
                 element.InstanceDataStepRate = 0;
 
-                for (const auto& binding : m_create_info.vertex_input.bindings) {
+                for (const auto& binding : info.vertex_input.bindings) {
                     if (binding.binding == attr.binding) {
                         if (binding.input_rate_instance) {
                             element.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
@@ -327,22 +383,22 @@ namespace directx12 {
             pso_desc.InputLayout.NumElements = static_cast<UINT>(input_elements.size());
 
             pso_desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
-            pso_desc.PrimitiveTopologyType = get_primitive_topology_type(m_create_info.input_assembly.topology);
+            pso_desc.PrimitiveTopologyType = get_primitive_topology_type(info.input_assembly.topology);
 
-            pso_desc.RasterizerState = create_rasterizer_state();
-            pso_desc.DepthStencilState = create_depth_stencil_state();
-            pso_desc.BlendState = create_blend_state();
+            pso_desc.RasterizerState = create_rasterizer_state(info);
+            pso_desc.DepthStencilState = create_depth_stencil_state(info);
+            pso_desc.BlendState = create_blend_state(info);
             pso_desc.SampleMask = 0xFFFFFFFF;
 
             pso_desc.NumRenderTargets = 1;
-            if (!m_create_info.rendering.color_attachment_formats.empty()) {
-                pso_desc.RTVFormats[0] = dx12_utils::to_dxgi_format(m_create_info.rendering.color_attachment_formats[0]);
+            if (!info.rendering.color_attachment_formats.empty()) {
+                pso_desc.RTVFormats[0] = dx12_utils::to_dxgi_format(info.rendering.color_attachment_formats[0]);
             } else {
                 pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
             }
 
-            if (m_create_info.rendering.depth_attachment_format != texture_format::none) {
-                pso_desc.DSVFormat = dx12_utils::to_dxgi_format(m_create_info.rendering.depth_attachment_format);
+            if (info.rendering.depth_attachment_format != texture_format::none) {
+                pso_desc.DSVFormat = dx12_utils::to_dxgi_format(info.rendering.depth_attachment_format);
             } else {
                 pso_desc.DSVFormat = DXGI_FORMAT_UNKNOWN;
             }
@@ -350,15 +406,16 @@ namespace directx12 {
             pso_desc.SampleDesc.Count = 1;
             pso_desc.SampleDesc.Quality = 0;
 
-            HRESULT hr = m_device->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&m_pipeline_state));
+            ComPtr<ID3D12PipelineState> pso;
+            HRESULT hr = m_device->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&pso));
             dx12_utils::check_hresult(hr, "创建图形管线状态");
-
-            print(MES::_inf, "<DX12_Graphics_Pipeline> 图形管线创建成功");
+            return pso;
         }
 
         D3D12_PRIMITIVE_TOPOLOGY_TYPE get_primitive_topology_type(primitive_topology topology) {
             switch (topology) {
                 case primitive_topology::point_list:
+                    return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
                 case primitive_topology::line_list:
                 case primitive_topology::line_strip:
                     return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
@@ -373,16 +430,16 @@ namespace directx12 {
             }
         }
 
-        D3D12_RASTERIZER_DESC create_rasterizer_state() {
+        D3D12_RASTERIZER_DESC create_rasterizer_state(const graphics_pipeline_create_info& info) {
             D3D12_RASTERIZER_DESC desc = {};
-            desc.FillMode = dx12_utils::to_dx12_fill_mode(m_create_info.rasterization.polygon_mode_);
-            desc.CullMode = dx12_utils::to_dx12_cull_mode(m_create_info.rasterization.cull_mode_);
-            desc.FrontCounterClockwise = m_create_info.rasterization.front_face_ == front_face::counter_clockwise;
-            desc.DepthBias = static_cast<INT>(m_create_info.rasterization.depth_bias_constant_factor);
-            desc.DepthBiasClamp = m_create_info.rasterization.depth_bias_clamp;
-            desc.SlopeScaledDepthBias = m_create_info.rasterization.depth_bias_slope_factor;
-            desc.DepthClipEnable = !m_create_info.rasterization.depth_clamp_enable;
-            desc.MultisampleEnable = m_create_info.multisample.rasterization_samples > 1;
+            desc.FillMode = dx12_utils::to_dx12_fill_mode(info.rasterization.polygon_mode_);
+            desc.CullMode = dx12_utils::to_dx12_cull_mode(info.rasterization.cull_mode_);
+            desc.FrontCounterClockwise = info.rasterization.front_face_ == front_face::counter_clockwise;
+            desc.DepthBias = static_cast<INT>(info.rasterization.depth_bias_constant_factor);
+            desc.DepthBiasClamp = info.rasterization.depth_bias_clamp;
+            desc.SlopeScaledDepthBias = info.rasterization.depth_bias_slope_factor;
+            desc.DepthClipEnable = !info.rasterization.depth_clamp_enable;
+            desc.MultisampleEnable = info.multisample.rasterization_samples > 1;
             desc.AntialiasedLineEnable = FALSE;
             desc.ForcedSampleCount = 0;
             desc.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
@@ -390,36 +447,36 @@ namespace directx12 {
             return desc;
         }
 
-        D3D12_DEPTH_STENCIL_DESC create_depth_stencil_state() {
+        D3D12_DEPTH_STENCIL_DESC create_depth_stencil_state(const graphics_pipeline_create_info& info) {
             D3D12_DEPTH_STENCIL_DESC desc = {};
-            desc.DepthEnable = m_create_info.depth_stencil.depth_test_enable;
-            desc.DepthWriteMask = m_create_info.depth_stencil.depth_write_enable ? 
+            desc.DepthEnable = info.depth_stencil.depth_test_enable;
+            desc.DepthWriteMask = info.depth_stencil.depth_write_enable ? 
                                    D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-            desc.DepthFunc = dx12_utils::to_dx12_compare_op(m_create_info.depth_stencil.depth_compare_op);
-            desc.StencilEnable = m_create_info.depth_stencil.stencil_test_enable;
-            desc.StencilReadMask = static_cast<UINT8>(m_create_info.depth_stencil.front.compare_mask);
-            desc.StencilWriteMask = static_cast<UINT8>(m_create_info.depth_stencil.front.write_mask);
+            desc.DepthFunc = dx12_utils::to_dx12_compare_op(info.depth_stencil.depth_compare_op);
+            desc.StencilEnable = info.depth_stencil.stencil_test_enable;
+            desc.StencilReadMask = static_cast<UINT8>(info.depth_stencil.front.compare_mask);
+            desc.StencilWriteMask = static_cast<UINT8>(info.depth_stencil.front.write_mask);
 
-            desc.FrontFace.StencilFailOp = dx12_utils::to_dx12_stencil_op(m_create_info.depth_stencil.front.fail_op);
-            desc.FrontFace.StencilDepthFailOp = dx12_utils::to_dx12_stencil_op(m_create_info.depth_stencil.front.depth_fail_op);
-            desc.FrontFace.StencilPassOp = dx12_utils::to_dx12_stencil_op(m_create_info.depth_stencil.front.pass_op);
-            desc.FrontFace.StencilFunc = dx12_utils::to_dx12_compare_op(m_create_info.depth_stencil.front.compare_op_);
+            desc.FrontFace.StencilFailOp = dx12_utils::to_dx12_stencil_op(info.depth_stencil.front.fail_op);
+            desc.FrontFace.StencilDepthFailOp = dx12_utils::to_dx12_stencil_op(info.depth_stencil.front.depth_fail_op);
+            desc.FrontFace.StencilPassOp = dx12_utils::to_dx12_stencil_op(info.depth_stencil.front.pass_op);
+            desc.FrontFace.StencilFunc = dx12_utils::to_dx12_compare_op(info.depth_stencil.front.compare_op_);
 
-            desc.BackFace.StencilFailOp = dx12_utils::to_dx12_stencil_op(m_create_info.depth_stencil.back.fail_op);
-            desc.BackFace.StencilDepthFailOp = dx12_utils::to_dx12_stencil_op(m_create_info.depth_stencil.back.depth_fail_op);
-            desc.BackFace.StencilPassOp = dx12_utils::to_dx12_stencil_op(m_create_info.depth_stencil.back.pass_op);
-            desc.BackFace.StencilFunc = dx12_utils::to_dx12_compare_op(m_create_info.depth_stencil.back.compare_op_);
+            desc.BackFace.StencilFailOp = dx12_utils::to_dx12_stencil_op(info.depth_stencil.back.fail_op);
+            desc.BackFace.StencilDepthFailOp = dx12_utils::to_dx12_stencil_op(info.depth_stencil.back.depth_fail_op);
+            desc.BackFace.StencilPassOp = dx12_utils::to_dx12_stencil_op(info.depth_stencil.back.pass_op);
+            desc.BackFace.StencilFunc = dx12_utils::to_dx12_compare_op(info.depth_stencil.back.compare_op_);
 
             return desc;
         }
 
-        D3D12_BLEND_DESC create_blend_state() {
+        D3D12_BLEND_DESC create_blend_state(const graphics_pipeline_create_info& info) {
             D3D12_BLEND_DESC desc = {};
-            desc.AlphaToCoverageEnable = m_create_info.multisample.alpha_to_coverage_enable;
+            desc.AlphaToCoverageEnable = info.multisample.alpha_to_coverage_enable;
             desc.IndependentBlendEnable = TRUE;
 
-            for (size_t i = 0; i < m_create_info.color_blend.attachments.size() && i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-                const auto& attachment = m_create_info.color_blend.attachments[i];
+            for (size_t i = 0; i < info.color_blend.attachments.size() && i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+                const auto& attachment = info.color_blend.attachments[i];
                 desc.RenderTarget[i].BlendEnable = attachment.blend_enable;
                 desc.RenderTarget[i].SrcBlend = dx12_utils::to_dx12_blend_factor(attachment.src_color_blend_factor);
                 desc.RenderTarget[i].DestBlend = dx12_utils::to_dx12_blend_factor(attachment.dst_color_blend_factor);
@@ -430,7 +487,7 @@ namespace directx12 {
                 desc.RenderTarget[i].RenderTargetWriteMask = attachment.color_write_mask;
             }
 
-            if (m_create_info.color_blend.attachments.empty()) {
+            if (info.color_blend.attachments.empty()) {
                 desc.RenderTarget[0].BlendEnable = FALSE;
                 desc.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
             }
@@ -443,6 +500,9 @@ namespace directx12 {
         dx12_shader* m_vertex_shader;
         dx12_shader* m_fragment_shader;
         ComPtr<ID3D12PipelineState> m_pipeline_state;
+        pipeline_layout* m_pipeline_layout = nullptr;
+        render_pass* m_pipeline_render_pass = nullptr;
+        std::unordered_map<std::string, ComPtr<ID3D12PipelineState>> m_dynamic_pso_cache;
     };
 
     class dx12_compute_pipeline : public compute_pipeline {

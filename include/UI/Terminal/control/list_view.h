@@ -54,6 +54,7 @@ struct list_view_config {
     terminal_color hover_fg = colors::opencode::bg;
     terminal_color hover_bg = colors::opencode::input_bg;
     terminal_color scrollbar_fg = colors::opencode::dim;
+    ui::widget::TextPolicy text_policy;       ///< 省略号与悬浮气泡策略
 };
 
 /**
@@ -517,7 +518,8 @@ private:
 
         // 裁剪
         int max_width = item_area.width - 2;
-        display_text = text_utils::truncate_utf8(display_text, max_width);
+        display_text = text_utils::truncate_utf8_with_ellipsis(
+            display_text, max_width, config_.text_policy);
 
         cvs.draw_text(item_area.x + 1, item_area.y, display_text, fg, bg);
     }

@@ -11,6 +11,8 @@
 #include "../../utils/color.h"
 #include "../../core/font_manager.h"
 #include "../../core/style.h"
+#include "../../core/text_metrics.h"
+#include "../../../Widget/text_policy.h"
 #include "../../../../message/print.hpp"
 #include <functional>
 #include <string>
@@ -87,6 +89,14 @@ public:
 
     const std::string& get_text() const override {
         return text_;
+    }
+
+    bool is_text_truncated() const override {
+        ui_font* font = style_.get_effective_font();
+        auto width_of = [font](const std::string& s) {
+            return text_metrics::text_width(font, s);
+        };
+        return ui::widget::is_text_truncated(text_, text_max_width(), text_policy_, width_of);
     }
 
     // ===== 点击回调 =====
@@ -277,14 +287,24 @@ protected:
         press_scale_ += (target_scale - press_scale_) * animation_speed_ * 0.016f;
     }
 
+    int text_max_width() const {
+        return (std::max)(0, bounds_.width - style_.padding.left - style_.padding.right);
+    }
+
     // 绘制居中文本
     void draw_text_centered(ui_renderer* renderer) {
         if (!renderer) return;
 
-        int text_width = static_cast<int>(text_.length() * 8);
+        ui_font* font = style_.get_effective_font();
+        const auto width_of = [font](const std::string& s) {
+            return text_metrics::text_width(font, s);
+        };
+        const std::string display = ui::widget::truncate_with_ellipsis(
+            text_, text_max_width(), text_policy_, width_of);
+        const int text_width = width_of(display);
         int font_ascent = style_.font_size;
         int font_descent = 0;
-        if (auto* font = style_.get_effective_font()) {
+        if (font) {
             font_ascent = font->get_ascent();
             font_descent = -font->get_descent();
         }
@@ -296,7 +316,7 @@ protected:
         if (text_y < bounds_.y + style_.padding.top) text_y = bounds_.y + style_.padding.top;
 
         point text_pos(text_x, text_y);
-        renderer->draw_text(text_, text_pos, style_.get_effective_font(), style_.text_color);
+        renderer->draw_text(display, text_pos, font, style_.text_color);
     }
 };
 

@@ -7,8 +7,9 @@
 //                           （直调生产实现 CV::disparity_to_meters）、
 //                           stereo_calibration::valid() 边界、RealSenseCamera
 //                           未初始化时的默认口径。不依赖任何硬件。
-//  阶段二 设备探测           enumerate_realsense_devices() 返回空即打印提示并软跳过
-//                           （环境可能无相机，不算失败）。
+//  阶段二 设备探测           经 realsense_enumeration.bounded_with_stage_logs 验证
+//                           enumerate_realsense_devices() 有界返回与阶段日志，返回空
+//                           即打印提示并软跳过（环境可能无相机，不算失败）。
 //  阶段三 realsense_device  依赖硬件的用例：init/start 后校验深度图类型与无效值
 //                           口径、depth_scale、内参有效性与对齐开关联动。
 //
@@ -23,11 +24,15 @@
 #include <opencv2/opencv.hpp>
 
 #include <chrono>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace {
+
+// 阶段二枚举用例的结果，供 main 决定是否进入阶段三（避免重复枚举）
+std::vector<std::string> g_enum_serials;
 
 // 全 0 内参：CameraIntrinsics 的默认构造结果（valid() 必须为 false）
 CV::CameraIntrinsics zero_intrinsics() { return CV::CameraIntrinsics{}; }
@@ -193,6 +198,43 @@ DEBUG_TEST(realsense_pure, uninitialized_defaults) {
     DEBUG_EXPECT_FALSE(camera.get_right_ir_image(ir_right));
 }
 
+// ==================== 阶段二：设备枚举有界性（修复轮新增） ====================
+
+DEBUG_TEST(realsense_enumeration, bounded_with_stage_logs) {
+    // 质量轮实测：无设备环境下旧实现卡在 rs2::context/query_devices 无限挂起。
+    // 修复后必须：① 有界返回（不显著超过库内 4s 枚举超时）；② 打进入/完成或超时定界行；
+    // ③ 超时返回空列表让调用方 failfast。
+    std::vector<std::string> logs;
+    std::mutex log_mtx;
+    auto prev_cb = MES::get_output_callback();
+    MES::set_output_callback([&](MES::print_type, const std::string& text) {
+        std::lock_guard<std::mutex> lock(log_mtx);
+        logs.push_back(text);
+    });
+
+    const auto t0 = std::chrono::steady_clock::now();
+    g_enum_serials = CV::enumerate_realsense_devices();
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    MES::set_output_callback(prev_cb);
+
+    DEBUG_EXPECT_LT(elapsed_ms, 8000);   // 4s 枚举超时 + 余量
+    bool saw_enter = false;
+    bool saw_done_or_timeout = false;
+    {
+        std::lock_guard<std::mutex> lock(log_mtx);
+        for (const auto& line : logs) {
+            if (line.find("[stage] 枚举设备进入") != std::string::npos) saw_enter = true;
+            if (line.find("[stage] 枚举设备完成") != std::string::npos ||
+                line.find("[ERR] 枚举设备超时") != std::string::npos) {
+                saw_done_or_timeout = true;
+            }
+        }
+    }
+    DEBUG_EXPECT_TRUE(saw_enter);
+    DEBUG_EXPECT_TRUE(saw_done_or_timeout);
+}
+
 // ==================== 阶段三：依赖硬件的用例 ====================
 
 DEBUG_TEST(realsense_device, init_and_stream) {
@@ -303,8 +345,17 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 阶段二：设备探测。无设备时打印提示并退出，不算失败（环境可能无相机）
-    if (CV::enumerate_realsense_devices().empty()) {
+    // 阶段二：设备探测 + 枚举有界性断言。无设备时打印提示并退出，不算失败（环境可能无相机）
+    debug::test::runner_config enum_stage;
+    enum_stage.filter = "realsense_enumeration.*";
+    enum_stage.no_stacktrace = config.no_stacktrace;
+    const int enum_rc = debug::test::run_all_tests(enum_stage);
+    if (enum_rc != 0) {
+        print(MES::_err, "<CV_REALSENSE> 枚举有界性用例失败");
+        thread::get_pool().shut_down();
+        return 1;
+    }
+    if (g_enum_serials.empty()) {
         print(MES::_inf, "<CV_REALSENSE> 无可用 RealSense 设备，demo 退出");
         thread::get_pool().shut_down();
         return 0;

@@ -3,12 +3,13 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.35（权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，与 `include/version.hpp` 已统一）
-**更新日期**: 2026-12-24（最新 Unreleased 条目；版本未升号）
+**更新日期**: 2026-12-26（最新 Unreleased 条目；版本未升号）
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 最新变更见 [CHANGELOG.md](CHANGELOG.md)（唯一详载源）；当前活跃方向、里程碑与挂账见 [CONTEXT.md](CONTEXT.md)。v3 训练器专项三（性能线 + 模型侧输出/验证线 T1–T7）已完成：默认 n=8、val_interval/val_loss、检测指标表 P/R/mAP50/mAP50-95；详见 CHANGELOG 2026-12-20 条目。数据集标注工具（examples/数据集标注）新增 train/val/test 划分编辑与 CSV/YOLO/DSWY 导出体现、DSWY 视频逐帧解码与导航、完整目录导出（annotations/instances.json + images/）；库侧加载 DSWY 不再依赖空白 ndjson 且图片按 dataset 路径定位；详见 CHANGELOG 2026-12-20 条目。runtime/device 显存与静态清单增强（2026-12-22，T0–T5）已完成：DXGI 进程内枚举取代 CIM 回退，显存真值不再受 32 位 AdapterRAM 截断，新增 hwinfo 可信字段静态清单（电池数据标注不准确）与 additive 环境拦截诊断，消费者零改动；详见 CHANGELOG 2026-12-22 条目。灵枢 task 接口与 llama 多后端安装增强（2026-12-22，T1–T6）已完成：install 异步 + GET /api/task 轮询修复 10s 误报、download/build 进度、四强制后端开关与 llama_backend 键、comm::git 进度回调反哺；详见 [CHANGELOG.md](CHANGELOG.md) 2026-12-22 条目。灵枢专项 TUI 构造与模型参数分目录（2026-12-24，T1–T9 + T8 最终质量轮 + T10 人工验收七项修复）已完成：五页终端 TUI 与鼠标反哺、--TUI 入口、Ctrl 键码与下载覆盖层、每模型参数分目录、搜索页量化变体；不引入 Window UI 构型；详见 [examples/灵枢/README.md](examples/灵枢/README.md) 与 [CHANGELOG.md](CHANGELOG.md) 2026-12-24 条目。
 v3 训练器专项三阶段三（2026-12-24，T13–T20）已完成：E1 ≤100 必达达成（清洁窗中位 64.3408 ms/图；新 exe 非严格清洁窗中位 94.696 ms/图）；fp16 路线 B、RHI 描述符共享池、Agility 1.621 + DXC 1.10 静态准备、materialize 直写接管；T17 SM 6.10 LinAlg 驱动门 blocked；详见 [CHANGELOG.md](CHANGELOG.md) 2026-12-24 条目。
+Robot Control 专项 bug 调优与 UI 反哺 RHI 化（2026-12-26，T1–T7 全部质量轮通过）已完成：RealSense/yolov8pose 崩溃取证与静态加固、双路 RGB 择一与双目 JPEG、3D 机位与地面限制、UI 侧彻底 RHI 化与抽象补齐、仿 ROS 动态绑定与格式弹窗、双侧 tooltip 对称、包子进程独立可见控制台与日志双写；真机门按挂账保留；详见 [CHANGELOG.md](CHANGELOG.md) 2026-12-26 条目。
 
 **开发规范（命名 / 文件编排 / 注释 / 测试 / examples 交付 / 开发手册）见 [STANDARDS.md](STANDARDS.md)——新增与变更代码必须遵守，历史存量按其 §0 渐进整改。**
 

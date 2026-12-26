@@ -214,7 +214,7 @@ SV_* 签名 → vertex/fragment 输入输出、push_constant_size）。
 
 **`begin_ui_render_pass(..., bool use_depth = false)` 新形参（`dx12_command.h:779-780`）**：
 
-- 形参**带默认值** ⇒ 既有调用方（`src/engine/ui_canvas_bridge.cpp:433`、`src/ui_rhi/rhi_ui_renderer.cpp:1750`）
+- 形参**带默认值** ⇒ 既有调用方（`src/engine/ui_canvas_bridge.cpp:433`、`src/UI/rhi/rhi_ui_renderer.cpp:1750`）
   零改动、行为逐位不变。
 - `use_depth = true` 分支（`:803-823`）：① `ensure_backbuffer_depth()` → ② 按上下文跟踪状态发起
   **一次** `COMMON → DEPTH_WRITE`（`:811-815`，已处于 DEPTH_WRITE 则不发）→ ③
@@ -270,7 +270,7 @@ DX12 深度只由调用方在命令侧 `begin_ui_render_pass(..., true)` 开启�
 | 项 | 口径 |
 |---|---|
 | 声明 | `virtual void bind_graphics_texture_table(uint32_t first_slot, texture* const* textures, uint32_t count)` |
-| 纯虚性 | **非纯虚**（带默认实现）。既有三个调用方（`src/ui_rhi/rhi_ui_renderer.cpp`、`examples/云杼/模型预览/preview_app.cpp`、`include/rhi/debug/debug_resource.h`）零改动、行为逐位不变 |
+| 纯虚性 | **非纯虚**（带默认实现）。既有三个调用方（`src/UI/rhi/rhi_ui_renderer.cpp`、`examples/云杼/模型预览/preview_app.cpp`、`include/rhi/debug/debug_resource.h`）零改动、行为逐位不变 |
 | 默认体 | 循环 `count` 次调用既有 `bind_graphics_texture(first_slot + i, textures[i])`；`textures == nullptr` 或 `count == 0` 直接返回 |
 | 槽位契约 | `textures[i]` 落到 `first_slot + i` 槽；**非零 `first_slot` 是受支持用法**，DX12 覆写按同一偏移落槽（见下「槽位契约」小节） |
 | 未覆写后端 | GL / WebUI / 调试包装一律走默认实现 ⇒ 等价于逐槽旧接口调用，无需任何改动 |

@@ -1,6 +1,6 @@
 # rhi_ui_context 模块手册
 
-> 模块文件：include/UI/Window/backend/rhi/rhi_ui_context.h（声明）+ src/ui_rhi/rhi_ui_context.cpp（实现）
+> 模块文件：include/UI/Window/backend/rhi/rhi_ui_context.h（声明）+ src/UI/rhi/rhi_ui_context.cpp（实现）
 > 职责：RHI UI 上下文，管理渲染器与设备的生命周期，提供帧循环、事件分发与窗口属性管理。
 > 交叉链接：[core/ui_context.md §1](../../core/ui_context.md)、[rhi_ui_renderer.md §1](rhi_ui_renderer.md)、[rhi_ui_device.md §1](rhi_ui_device.md)、[rhi_ui_font_impl.md §1](rhi_ui_font_impl.md)、[rhi_backend.md §4](rhi_backend.md)
 
@@ -62,7 +62,7 @@ rhi_ui_context.h
 └── 标准库：<memory> <functional> <chrono>
 ```
 
-实现文件 src/ui_rhi/rhi_ui_context.cpp 额外引入 include/rhi/device.h、include/rhi/command_queue.h、include/message/print.hpp；定义 `MYLIB_SDL2_FOUND` 时引入 `SDL2/SDL.h`，并按平台引入 GL 头（Windows 为 `GL/glew.h`，macOS 为 `OpenGL/gl3.h`，其余为 `GL/gl.h`）。
+实现文件 src/UI/rhi/rhi_ui_context.cpp 额外引入 include/rhi/device.h、include/rhi/command_queue.h、include/message/print.hpp；定义 `MYLIB_SDL2_FOUND` 时引入 `SDL2/SDL.h`，并按平台引入 GL 头（Windows 为 `GL/glew.h`，macOS 为 `OpenGL/gl3.h`，其余为 `GL/gl.h`）。
 
 | 依赖 | 用途 | 条件 |
 |---|---|---|
@@ -199,7 +199,7 @@ void end_frame() override;
 #### `void present()`
 
 ```cpp
-void present() override;   // 实现在 src/ui_rhi/rhi_ui_context.cpp
+void present() override;   // 实现在 src/UI/rhi/rhi_ui_context.cpp
 ```
 
 提交当前帧到 GPU，不执行缓冲区交换。处理流程（与实现一致）：
@@ -243,7 +243,7 @@ ui_renderer* get_renderer() override;
 #### `void set_size(int width, int height)`
 
 ```cpp
-void set_size(int width, int height) override;   // 实现在 src/ui_rhi/rhi_ui_context.cpp
+void set_size(int width, int height) override;   // 实现在 src/UI/rhi/rhi_ui_context.cpp
 ```
 
 | 参数 | 类型 | 说明 |

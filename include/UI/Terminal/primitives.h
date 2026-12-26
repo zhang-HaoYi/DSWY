@@ -29,11 +29,14 @@ inline void draw_aligned_text(canvas& cvs, const rect& area, std::string_view te
                               vertical_align v_align = vertical_align::top,
                               const terminal_color& fg = terminal_color::default_color(),
                               const terminal_color& bg = terminal_color::default_color(),
-                              cell_flags flags = cell_flags::none) {
+                              cell_flags flags = cell_flags::none,
+                              const ui::widget::TextPolicy& policy = ui::widget::TextPolicy{}) {
     if (area.is_empty()) return;
 
     std::string translated = tr(std::string(text));
-    int txt_w = text_utils::string_width(translated);
+    std::string truncated = text_utils::truncate_utf8_with_ellipsis(
+        translated, area.width, policy);
+    int txt_w = text_utils::string_width(truncated);
     int x = area.x;
     int y = area.y;
 
@@ -46,6 +49,7 @@ inline void draw_aligned_text(canvas& cvs, const rect& area, std::string_view te
             break;
         default: break;
     }
+    x = (std::max)(area.x, (std::min)(x, area.x + area.width - txt_w));
 
     switch (v_align) {
         case vertical_align::center:
@@ -57,7 +61,6 @@ inline void draw_aligned_text(canvas& cvs, const rect& area, std::string_view te
         default: break;
     }
 
-    std::string truncated = text_utils::truncate_utf8(translated, area.width);
     cvs.draw_text(x, y, truncated, fg, bg, flags);
 }
 
@@ -280,7 +283,8 @@ inline void draw_titled_border(canvas& cvs, const rect& area, std::string_view t
 inline void draw_button(canvas& cvs, const rect& area, std::string_view text,
                         const terminal_color& fg = colors::opencode::fg,
                         const terminal_color& bg = colors::opencode::accent,
-                        bool pressed = false) {
+                        bool pressed = false,
+                        const ui::widget::TextPolicy& policy = ui::widget::TextPolicy{}) {
     if (area.is_empty()) return;
 
     for (int y = area.y; y < area.y + area.height; ++y)
@@ -288,10 +292,9 @@ inline void draw_button(canvas& cvs, const rect& area, std::string_view text,
             cvs.set_cell(x, y, cell{U' ', fg, bg});
 
     std::string translated_text = tr(std::string(text));
-    std::string truncated = text_utils::truncate_utf8(translated_text, area.width);
-    draw_aligned_text(cvs, area, truncated,
+    draw_aligned_text(cvs, area, translated_text,
                      horizontal_align::center, vertical_align::center,
-                     fg, bg);
+                     fg, bg, cell_flags::none, policy);
 
     if (!pressed) {
         for (int x = area.x; x < area.x + area.width; ++x)

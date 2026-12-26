@@ -101,6 +101,16 @@ namespace rhi {
     public:
         shader() = default;
         virtual ~shader() = default;
+
+        /// 查询命名 uniform 的后端位置（T4 反哺）
+        /// OpenGL: glGetUniformLocation；DX12: b0 根常量块内的 32 位浮点偏移；
+        /// 未找到返回 -1。Vulkan 本轮暂不实现（默认 -1）。
+        virtual int get_uniform_location(const std::string& /*name*/) const { return -1; }
+
+        /// 查询着色器编译/链接日志（T4 反哺）
+        /// OpenGL: 各阶段编译日志与程序链接日志；DX12: D3DCompile 错误日志；
+        /// 无日志返回空串。Vulkan 本轮暂不实现（默认空串）。
+        virtual std::string get_compile_log() const { return {}; }
     };
 
     class descriptor_set;
@@ -311,10 +321,22 @@ namespace rhi {
 
         /// 设置图形管线 uniform int
         /// OpenGL: glProgramUniform1i
-        /// DX12:   SetGraphicsRoot32BitConstant
+        /// DX12:   SetGraphicsRoot32BitConstants(根参数0, 1, &value, location)
         virtual void set_graphics_uniform_int(
             uint32_t location, int value
         ) = 0;
+
+        /// 设置图形管线 uniform float（T4 反哺，与 matrix4f/int 同族）
+        /// OpenGL: glProgramUniform1f(program, location, value)
+        /// DX12:   SetGraphicsRoot32BitConstants(根参数0, 1, &value, location)
+        /// 非纯虚：Vulkan/WebUI 本轮暂不实现（默认空操作，仍可编译）。
+        virtual void set_graphics_uniform_float(uint32_t /*location*/, float /*value*/) {}
+
+        /// 设置图形管线 uniform vec4（T4 反哺）
+        /// OpenGL: glProgramUniform4fv(program, location, 1, values)
+        /// DX12:   SetGraphicsRoot32BitConstants(根参数0, 4, values, location)
+        /// 非纯虚：Vulkan/WebUI 本轮暂不实现（默认空操作，仍可编译）。
+        virtual void set_graphics_uniform_vec4(uint32_t /*location*/, const float* /*values*/) {}
 
         /// 绑定纹理到指定槽位
         /// OpenGL: glActiveTexture(GL_TEXTURE0 + slot) + glBindTexture
@@ -366,12 +388,47 @@ namespace rhi {
             blend_factor dst_alpha = blend_factor::one_minus_src_alpha
         ) = 0;
 
+        /// 清除附件化帧缓冲区的指定颜色附件（T4 反哺）
+        /// OpenGL: glClearBufferfv；DX12: ClearRenderTargetView；
+        /// Vulkan 本轮暂不实现（默认空操作）。
+        virtual void clear_framebuffer_attachment(const framebuffer& /*fb*/,
+                                                  uint32_t /*attachment*/,
+                                                  const clear_value& /*value*/) {}
+
         /// 设置混合常量色
         /// OpenGL: glBlendColor
         /// DX12:   OMSetBlendFactor
         virtual void set_blend_color(
             float r, float g, float b, float a
         ) = 0;
+
+        // ===== T4 反哺：动态图形状态 / 拓扑 / 采样器 / 帧边界（跨后端统一接口） =====
+
+        /// 设置动态图元拓扑（覆盖管线创建信息中的静态拓扑）
+        /// OpenGL: draw 时采用本拓扑；DX12: IASetPrimitiveTopology（PSO 拓扑类型需匹配）；
+        /// Vulkan 本轮暂不实现（默认空操作）。
+        virtual void set_primitive_topology(primitive_topology /*topology*/) {}
+
+        /// 动态覆盖深度/剔除/模板/多边形模式/线宽/点大小状态
+        /// OpenGL: 逐字段映射到 glDepthFunc/glCullFace/glLineWidth/glPointSize 等；
+        /// DX12: 合并到当前管线创建信息并切换缓存 PSO；
+        /// Vulkan 本轮暂不实现（默认空操作）。
+        virtual void set_dynamic_graphics_state(const dynamic_graphics_state& /*state*/) {}
+
+        /// 绑定采样器到指定纹理槽位（与 bind_graphics_texture 配对使用）
+        /// OpenGL: glBindSampler(slot, sampler)；DX12: 采样器描述符表（s0）；
+        /// 传 nullptr 解绑/恢复默认采样器。Vulkan 本轮暂不实现（默认空操作）。
+        virtual void bind_graphics_sampler(uint32_t /*slot*/, sampler* /*samp*/) {}
+
+        /// 开始默认渲染目标（回缓冲/默认帧缓冲）的渲染通道
+        /// OpenGL: 绑定默认帧缓冲 0 并按 clear 清色；
+        /// DX12: 回缓冲 COMMON→RENDER_TARGET + ClearRenderTargetView + OMSetRenderTargets；
+        /// 返回 false 表示默认目标不可用。Vulkan 本轮暂不实现（默认 false）。
+        virtual bool begin_default_render_pass(const float* /*clear_color*/, bool /*clear*/,
+                                               bool /*use_depth*/ = false) { return false; }
+
+        /// 结束默认渲染目标的渲染通道（DX12 负责 RENDER_TARGET→PRESENT）
+        virtual bool end_default_render_pass() { return false; }
     };
 
     // 同步对象接口

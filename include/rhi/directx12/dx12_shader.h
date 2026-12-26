@@ -335,6 +335,23 @@ namespace directx12 {
             print(MES::_log, "<DX12_Shader> 销毁着色器");
         }
 
+        // T4 反哺：抽象 shader 接口实现
+        // DX12 无 glGetUniformLocation：按 b0 根常量布局反射成员偏移（单位 = 32 位浮点）。
+        int get_uniform_location(const std::string& name) const override {
+            const auto refl = get_reflection();
+            for (const auto& ub : refl.uniform_buffers) {
+                if (ub.binding != 0) continue;
+                for (const auto& m : ub.members) {
+                    if (m.name == name) return static_cast<int>(m.offset / 4u);
+                }
+            }
+            return -1;
+        }
+
+        std::string get_compile_log() const override {
+            return m_compile_log;
+        }
+
         D3D12_SHADER_BYTECODE get_vertex_bytecode() const {
             D3D12_SHADER_BYTECODE bytecode = {};
             if (m_vertex_shader) {
@@ -441,6 +458,8 @@ namespace directx12 {
                            code.find("RWStructuredBuffer") != std::string::npos ||
                            code.find("[numthreads(") != std::string::npos ||
                            code.find("SV_POSITION") != std::string::npos ||
+                           code.find("SV_Target") != std::string::npos ||
+                           code.find("SV_TARGET") != std::string::npos ||
                            code.find("SV_DispatchThreadID") != std::string::npos);
 
             if (is_hlsl) {
@@ -964,6 +983,7 @@ namespace directx12 {
                 if (error_blob) {
                     error_msg = static_cast<const char*>(error_blob->GetBufferPointer());
                 }
+                m_compile_log += error_msg + "\n";
                 throw rhi_error("着色器编译失败: " + error_msg);
             }
 
@@ -1034,6 +1054,7 @@ namespace directx12 {
         bool m_native_fp16 = false;
         // 【T16】name 含 _sm610 且 RHI_SM610_LINALG 开 ⇒ compute 走 DXC cs_6_10
         bool m_sm610 = false;
+        std::string m_compile_log;
     };
 
 }

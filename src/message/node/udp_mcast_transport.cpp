@@ -26,6 +26,11 @@
   #include <unistd.h>
 #endif
 
+// STANDARDS §1.4/§7：message::node 视为笔误，本 TU 统一以 MES::node 称呼。
+// 头文件仍声明历史命名空间 message::node，用嵌套命名空间别名映射到同一实体，
+// 不改变未触碰头文件与其他 TU 的符号（§0 渐进整改，不扩大违规面）。
+namespace MES { namespace node = message::node; }
+
 namespace message::node {
 
 namespace {
@@ -39,6 +44,12 @@ constexpr int kRecvBufferBytes = 4 * 1024 * 1024;
 constexpr int kSendBufferBytes = 4 * 1024 * 1024;
 /// 单次 recvfrom 的临时缓冲（一条数据报最大 kMaxDatagramPayload）
 constexpr int kDatagramBufBytes = 2048;
+/// 发送 socket 超时（毫秒）：SO_SNDTIMEO 兜底，避免内核发送缓冲满时 sendto
+/// 无限阻塞，把 depth/image 定时器永久钉死在发送链上
+constexpr std::uint32_t kSendTimeoutMs = 1000;
+/// 整帧发送预算（毫秒）：SO_SNDTIMEO 逐片生效，674 片突发最坏原本可达 674s；
+/// 整帧预算把上限压到 kSendBatchBudgetMs + 单片 kSendTimeoutMs，避免发送定时器被钉死
+constexpr std::uint32_t kSendBatchBudgetMs = 3000;
 
 std::int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -82,6 +93,10 @@ struct udp_mcast_transport::impl {
     fragment_stats* stats_ = nullptr;
 
     // ---- 平台 socket ----
+    // sock_mtx_ 保护 send_sock/recv_sock 的打开与关闭，并与 send_datagram 的
+    // send_to_socket 串行：防止 shutdown 的 close_sockets 在发送在途时关闭并
+    // 复用句柄（UAF / 向陌生 fd 写入）。SO_SNDTIMEO 保证持锁发送有界。
+    mutable std::mutex sock_mtx_;
     network::handle_type send_sock = SOCKET_INVALID;
     network::handle_type recv_sock = SOCKET_INVALID;
 
@@ -110,8 +125,26 @@ struct udp_mcast_transport::impl {
         return rng_state;
     }
 
+    /// 发送失败取证：从 MLFG 分片头取消息序号与片号，落 [ERR]（含 socket 错误）
+    void log_send_failure(const std::vector<std::uint8_t>& dgram, const std::string& reason) {
+        fragment_header header;
+        std::uint32_t msg_seq = 0;
+        std::uint16_t frag_idx = 0;
+        std::uint16_t frag_count = 0;
+        if (decode_header(dgram.data(), dgram.size(), header)) {
+            msg_seq = header.msg_seq;
+            frag_idx = header.frag_idx;
+            frag_count = header.frag_count;
+        }
+        print(MES::_err, "<udp_mcast> [ERR] 发送失败 msg_seq={} frag={}/{} reason={}",
+              msg_seq, frag_idx, frag_count, reason);
+        set_error("sendto 失败 msg_seq=" + std::to_string(msg_seq) + " frag=" +
+                  std::to_string(frag_idx) + "/" + std::to_string(frag_count) +
+                  ": " + reason);
+    }
+
     /**
-     * @brief 发送一批分片（带可选故障注入）
+     * @brief 发送一批分片（带可选故障注入与整帧发送预算）
      * @return 实际发出的片数
      */
     std::size_t send_batch(datagram_list& dgrams) {
@@ -121,13 +154,16 @@ struct udp_mcast_transport::impl {
                 std::swap(dgrams[i - 1], dgrams[j]);
             }
         }
+        // 整帧预算：与 sock_mtx_ 顺序一致地逐片发送，超时即停止本帧余下分片
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(kSendBatchBudgetMs);
         std::size_t ok = 0;
         for (const auto& d : dgrams) {
             if (fault_drop_rate > 0.0) {
                 const double r = static_cast<double>(next_rand() % 100000u) / 100000.0;
                 if (r < fault_drop_rate) continue;   // 人为丢片（模拟 UDP 丢包）
             }
-            if (send_datagram(d)) ++ok;
+            if (send_datagram(d, deadline)) ++ok;
         }
         return ok;
     }
@@ -138,6 +174,7 @@ struct udp_mcast_transport::impl {
     }
 
     void close_sockets() {
+        std::lock_guard<std::mutex> lock(sock_mtx_);
         if (send_sock != SOCKET_INVALID) {
             network::platform::detail::close_socket(send_sock);
             send_sock = SOCKET_INVALID;
@@ -171,13 +208,28 @@ struct udp_mcast_transport::impl {
     }
 
     /// 打开发送 socket（UDP，开回环，TTL=1；显式指定接口时绑该接口）
+    /// 全部 setsockopt 与赋值都在 sock_mtx_ 内完成，消除与并发 shutdown/close_sockets 的竞态
     bool open_sender() {
         auto r = network::platform::detail::create_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (!r.ok()) {
             set_error("create_socket(send) 失败: " + r.error_string());
             return false;
         }
+        std::lock_guard<std::mutex> lock(sock_mtx_);
         send_sock = r.value();
+        // 失败路径直接在本锁内关闭句柄，不可调 close_sockets（会重复加锁死锁）
+        const auto close_send_only = [this]() {
+            network::platform::detail::close_socket(send_sock);
+            send_sock = SOCKET_INVALID;
+        };
+        // 发送超时兜底：设置失败视为致命，避免无界 sendto 卡死发送定时器
+        const auto to = network::platform::detail::set_send_timeout(send_sock, kSendTimeoutMs);
+        if (!to.ok()) {
+            set_error("SO_SNDTIMEO(" + std::to_string(kSendTimeoutMs) + ") 设置失败: " +
+                      to.error_string());
+            close_send_only();
+            return false;
+        }
         int loop = 1;
         int ttl = 1;
         setsockopt(static_cast<SOCKET>(send_sock), IPPROTO_IP, IP_MULTICAST_LOOP,
@@ -213,7 +265,7 @@ struct udp_mcast_transport::impl {
                 const auto e = network::platform::detail::get_last_error();
                 set_error("IP_MULTICAST_IF(" + iface_ip + ") 设置失败: " + e.error_string() +
                           "；组播出口未绑定到指定接口，拒绝启动");
-                close_sockets();
+                close_send_only();
                 return false;
             }
         }
@@ -227,6 +279,7 @@ struct udp_mcast_transport::impl {
             set_error("create_socket(recv) 失败: " + r.error_string());
             return false;
         }
+        std::lock_guard<std::mutex> lock(sock_mtx_);
         recv_sock = r.value();
 
         // 端口复用：同一台机上的多个进程（主程序 + 模拟节点）共享组播端口
@@ -312,17 +365,54 @@ struct udp_mcast_transport::impl {
         return true;
     }
 
-    /// 发送一条数据报到组播组（复用启动期缓存的发送目标地址）
-    bool send_datagram(const std::vector<std::uint8_t>& dgram) {
-        if (send_sock == SOCKET_INVALID) return false;
-        if (!tx_dest_ready.load(std::memory_order_acquire)) return false;
+    /// 发送一条数据报到组播组（复用启动期缓存的发送目标地址，受整帧预算约束）
+    bool send_datagram(const std::vector<std::uint8_t>& dgram,
+                       std::chrono::steady_clock::time_point deadline) {
+        if (dgram.empty()) return false;
+        if (!tx_dest_ready.load(std::memory_order_acquire)) {
+            log_send_failure(dgram, "发送目标地址未就绪");
+            return false;
+        }
         // 组播组地址与端口在构造后不再变化（无 setter），缓存无需重解析；
         // 副本读取配合上面的 acquire 屏障，多线程发送时拿到的是一致的 sockaddr_in
         const sockaddr_in dest = tx_dest;
+        // 持锁发送：close_sockets 必须等当前 sendto 返回（受 SO_SNDTIMEO 约束）
+        // 才能关闭句柄，消除发送与关闭之间的句柄复用竞态。
+        std::lock_guard<std::mutex> lock(sock_mtx_);
+        if (send_sock == SOCKET_INVALID) {
+            log_send_failure(dgram, "发送 socket 未打开或已关闭");
+            return false;
+        }
+        const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining_ms <= 0) {
+            log_send_failure(dgram, "整帧发送预算耗尽(" +
+                             std::to_string(kSendBatchBudgetMs) + "ms，单片上限 " +
+                             std::to_string(kSendTimeoutMs) + "ms)");
+            return false;
+        }
+        // 预算尾段收紧单片 SO_SNDTIMEO，且只在 sock_mtx_ 内改，避免超过整帧预算；
+        // 发送结束立即恢复 kSendTimeoutMs，供下一帧使用
+        const bool tight = remaining_ms < static_cast<std::int64_t>(kSendTimeoutMs);
+        if (tight) {
+            network::platform::detail::set_send_timeout(
+                send_sock, static_cast<std::uint32_t>(remaining_ms));
+        }
         const int sent = network::platform::detail::send_to_socket(
             send_sock, &dest, sizeof(dest),
             reinterpret_cast<const char*>(dgram.data()), dgram.size());
-        return sent >= 0;
+        // 立即取 socket 错误，避免后续 setsockopt 覆盖 WSAGetLastError/errno
+        const std::string sock_err = (sent < 0)
+            ? network::platform::detail::get_last_error().error_string()
+            : std::string();
+        if (tight) {
+            network::platform::detail::set_send_timeout(send_sock, kSendTimeoutMs);
+        }
+        if (sent < 0) {
+            log_send_failure(dgram, "sendto 错误=" + sock_err + "（含 SO_SNDTIMEO 超时）");
+            return false;
+        }
+        return true;
     }
 
     /// 分发一条重组完成的整消息
@@ -493,7 +583,7 @@ void udp_mcast_transport::publish(const std::string& topic, const std::string& d
                          " cap=" + std::to_string(kMaxFragmentBody));
         return;
     }
-    if (!impl_->running.load() && impl_->send_sock == SOCKET_INVALID) return;
+    if (!impl_->running.load()) return;
 
     datagram_list dgrams;
     const std::uint32_t seq = ++impl_->seq;
@@ -505,7 +595,7 @@ void udp_mcast_transport::publish(const std::string& topic, const std::string& d
 
 void udp_mcast_transport::publish_binary(const std::string& topic,
                                          const std::vector<std::uint8_t>& blob) {
-    if (!impl_->running.load() && impl_->send_sock == SOCKET_INVALID) return;
+    if (!impl_->running.load()) return;
 
     datagram_list dgrams;
     const std::uint32_t seq = ++impl_->seq;
@@ -630,4 +720,4 @@ void udp_mcast_transport::set_tx_fault(double drop_rate, bool reorder) {
     impl_->fault_reorder = reorder;
 }
 
-} // namespace message::node
+} // namespace message::node (MES::node alias in this TU)

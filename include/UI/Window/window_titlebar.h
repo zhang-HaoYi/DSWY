@@ -26,6 +26,11 @@ public:
 
     void set_theme(const window_titlebar_theme& theme);
     void set_title(const std::string& title);
+    const std::string& get_title() const { return m_title; }
+
+    // 标题文本可用矩形与截断判定（供悬浮气泡显示全文）
+    rect get_title_text_rect() const;
+    bool is_title_truncated() const;
 
     // 自绘标题栏的占用高度（自窗口画布顶部向下的像素数），由主题 height 决定。
     // 供声明式布局计算“标题栏之下”的可用视口（避免顶层内容被标题栏遮挡）。

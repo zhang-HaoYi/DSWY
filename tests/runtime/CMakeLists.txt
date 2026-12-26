@@ -67,6 +67,9 @@ mylib_add_simple_test(test_hwinfo_snapshot runtime runtime_hwinfo debug_test)
 # 通用注册表测试
 mylib_add_simple_test(test_registry runtime_registry debug_test)
 
+# T1 取证加固：periodic_timer 回调异常计入 errors 并打可读日志，定时线程不死
+mylib_add_simple_test(test_periodic_timer_exception runtime debug_test)
+
 # ------------------------------------------------------------------------------
 # 线程池基准（T0 基线 / T4 对比）
 # 有意不注册 add_test：基准默认不进 ctest 测试集，避免拖慢常规回归。

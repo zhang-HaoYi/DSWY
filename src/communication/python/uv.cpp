@@ -27,12 +27,13 @@ std::wstring utf8_to_wide(const std::string& str) {
     return result;
 }
 
-// 复用 comm::ProcessPipe 执行一条 PowerShell 命令并捕获 stdout。
+// 复用 comm::ProcessPipe 执行一条 PowerShell 命令并捕获 stdout/stderr/退出码。
 // 命令编成 UTF-16LE Base64 交给绝对路径的 powershell.exe -EncodedCommand，
 // 保留调用方既有的 PowerShell 语法（单引号、$LASTEXITCODE 等）。
-// 等待、flush、drain 逻辑统一在 python::detail::run_capture 中实现，
+// 等待、flush、drain 逻辑统一在 python::detail::run_capture_detailed 中实现，
 // 与 venv.cpp、python.cpp 的捕获调用点共享同一套 ProcessPipe 时序。
-std::string run_powershell_via_process_pipe(const std::wstring& ps_command) {
+python::detail::CaptureResult run_powershell_via_process_pipe_detailed(
+        const std::wstring& ps_command) {
     // UTF-16LE 字节串交给 Base64 编码，避免命令里的引号经 cmd.exe 嵌套后被拆散。
     const std::string command_bytes(
         reinterpret_cast<const char*>(ps_command.data()),
@@ -43,8 +44,12 @@ std::string run_powershell_via_process_pipe(const std::wstring& ps_command) {
     const std::string powershell = std::string(system_root ? system_root : "C:\\Windows")
         + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 
-    return python::detail::run_capture(powershell,
+    return python::detail::run_capture_detailed(powershell,
         {"-NoProfile", "-EncodedCommand", encoded_command});
+}
+
+std::string run_powershell_via_process_pipe(const std::wstring& ps_command) {
+    return run_powershell_via_process_pipe_detailed(ps_command).stdout_text;
 }
 
 } // namespace
@@ -129,6 +134,46 @@ std::string uv(std::string cmd) {
         print(MES::_log, "<Python_UV> " + cmd_str + "命令返回:\n" + return_);
     }
     return return_;
+}
+
+UvCommandResult uv_run(std::string cmd) {
+    UvCommandResult result;
+    // 自动发现：g_uv_path 为空时尝试系统 PATH
+    if (g_uv_path.empty() && !auto_discover_uv()) {
+        print(MES::_err, "<Python_UV> uv路径不存在且无法自动发现");
+        result.stderr_text = "uv 路径不存在且无法自动发现";
+        return result;
+    }
+
+#if defined(_WIN32) || defined(_WIN64)
+    // 显式 exit $LASTEXITCODE：把 uv 的真实退出码带回 powershell.exe，
+    // 避免仅靠 stdout 解析 marker 而丢失 uv stderr（如镜像不可达/版本冲突）。
+    const std::wstring ps_command = L"& '" + utf8_to_wide(g_uv_path.string())
+        + L"' " + utf8_to_wide(cmd) + L"; exit $LASTEXITCODE";
+    const std::string cmd_str = g_uv_path.string() + " " + cmd;
+    print(MES::_log, "<Python_UV> 最终命令(捕获 stderr+退出码)" + cmd_str);
+
+    const python::detail::CaptureResult cap =
+        run_powershell_via_process_pipe_detailed(ps_command);
+    result.stdout_text = cap.stdout_text;
+    result.stderr_text = cap.stderr_text;
+    result.exit_code = cap.exit_code;
+#else
+    std::string cmd_str = "'" + g_uv_path.string() + "' " + cmd;
+    print(MES::_log, "<Python_UV> 最终命令(捕获 stderr+退出码)" + cmd_str);
+    const python::detail::CaptureResult cap =
+        python::detail::run_capture_detailed("/bin/sh", {"-c", cmd_str + "; exit $?"});
+    result.stdout_text = cap.stdout_text;
+    result.stderr_text = cap.stderr_text;
+    result.exit_code = cap.exit_code;
+#endif
+    if (MES::get_log_enable()) {
+        print(MES::_log, "<Python_UV> " + cmd_str + "命令返回:\n" + result.stdout_text);
+        if (!result.stderr_text.empty()) {
+            print(MES::_log, "<Python_UV> " + cmd_str + "命令 stderr:\n" + result.stderr_text);
+        }
+    }
+    return result;
 }
 
 } // namespace python

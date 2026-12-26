@@ -46,6 +46,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "UI/Window/adapter/opengl_window_adapter.h"
@@ -60,10 +61,14 @@
                                // --run 拉起包并管理子进程生命周期（T2，方案 §6）
 #include "ros_log.h"
 #include "net/data_bridge.h"      // T5 数据链路闭环（订阅 → UI 快照回填）
+#include "net/node_registry.h"    // T5 静态包清单 + 运行时发现节点汇集
+#include "view/image_view_renderer.h"  // T5 深度/RGB 单视图 RHI 纹理显示
 #include "net/data_source.h"      // T5 数据源标记（MOCK / REAL 一键切换）
 #include "net/topic_msgs.h"       // T5 话题载荷类型（C4 双轨）
 #include "view/scene_view.h"     // T4 中央 3D 视图（orbit 相机 + 九类图层 + 取点）
+#include "view/camera_input.h"   // T3 相机输入模式（左键 pan / 滚轮 zoom / Ctrl+左键 orbit）
 #include "ui/five_zone_ui.h"      // T3 五区布局装配（数据来自 src/ui/mock_data.h）
+#include <UI/Window/control/model/popup.h>  // T5 库弹窗控件（格式不匹配报错）
 
 #include <SDL2/SDL.h>                       // SDL2：仅窗口/事件依赖（C2）
 
@@ -72,7 +77,9 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <vector>
 
 #ifdef _WIN32
@@ -169,6 +176,16 @@ void push_smoke_wheel(uint32_t window_id, int delta) {
     SDL_PushEvent(&e);
 }
 
+void push_smoke_key(uint32_t window_id, int key, bool down) {
+    SDL_Event e{};
+    e.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+    e.key.windowID = window_id;
+    e.key.state = down ? SDL_PRESSED : SDL_RELEASED;
+    e.key.keysym.sym = key;
+    e.key.keysym.mod = down ? KMOD_CTRL : 0;
+    SDL_PushEvent(&e);
+}
+
 void push_smoke_click(uint32_t window_id, int x, int y) {
     push_smoke_down(window_id, x, y, SDL_BUTTON_LEFT);
     push_smoke_up(window_id, x, y, SDL_BUTTON_LEFT);
@@ -207,6 +224,32 @@ bool grab_backbuffer_png(const std::string& path, int w, int h) {
     const int ok = stbi_write_png(path.c_str(), w, h, 4, flipped.data(),
                                   static_cast<int>(row));
     return ok != 0;
+}
+
+/// T5 修复轮冒烟判据：在未 swap 的后缓冲中央 3D 视口内统计与清屏色
+/// (25,25,25) 显著不同的像素数。三视图切换回 3D 后若 scissor/深度状态泄漏，
+/// 3D 网格/轴/地图/机器人被裁或被旧深度拒绝，该计数跌至 UI 覆盖层背景级。
+int measure_3d_view_lit_pixels(int w, int h, const ui::rect& vr) {
+    if (w <= 0 || h <= 0 || vr.width <= 4 || vr.height <= 4) return -1;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glReadBuffer(GL_BACK);
+    std::vector<unsigned char> px(static_cast<size_t>(w) * h * 4);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    const int x0 = (std::max)(0, vr.x + 4);
+    const int x1 = (std::min)(w, vr.x + vr.width - 4);
+    const int y0 = (std::max)(0, h - (vr.y + vr.height) + 4);
+    const int y1 = (std::min)(h, h - vr.y - 4);
+    auto diff = [](unsigned char c, int base) { return c > base ? int(c) - base : base - int(c); };
+    int lit = 0;
+    for (int gy = y0; gy < y1; ++gy) {
+        const size_t row = static_cast<size_t>(gy) * w * 4;
+        for (int gx = x0; gx < x1; ++gx) {
+            const size_t o = row + static_cast<size_t>(gx) * 4;
+            if (diff(px[o], 25) + diff(px[o + 1], 25) + diff(px[o + 2], 25) > 45) ++lit;
+        }
+    }
+    return lit;
 }
 
 } // namespace
@@ -311,13 +354,13 @@ static void print_rocore_usage() {
              "packages 声明（对象形态 {name, args[]}），合并口径："
              "CLI --cmd 优先、request 声明次之，重复词不追加");
     log_line("  --ready-ms <毫秒>       每包启动后的进程存活短窗口"
-             "（默认 200ms，0 = 跳过；对所有包通用）");
-    log_line("  --reinstall-deps        强制重装依赖（跳过探测④的安装跳过优化）；"
-             "默认按探测④ uv pip list + uv pip check 判定跳过安装");
-    log_line("  --log-dir <目录>        子进程 stdout/stderr 落该目录下逐包独立"
-             "日志文件（UTF-8，无独立控制台窗口），便于读取 python 节点日志");
-    log_line("                          默认不开启：保留 CREATE_NEW_CONSOLE 独立"
-             "控制台窗口，行为与未引入本开关前一致");
+             "（未指定时 exe 200ms / python 3000ms，0 = 跳过；显式指定对所有包通用）");
+    log_line("  --reinstall-deps        强制重装依赖（跳过关键依赖实测导入）；"
+             "默认按关键模块实测导入 + 版本约束判定跳过安装");
+    log_line("  --log-dir <目录>        子进程 stdout/stderr 双写到独立控制台窗口与该"
+             "目录下逐包独立日志文件（UTF-8）");
+    log_line("                          默认落各包目录/log；不指定本开关也会落盘"
+             "（depth/rgb 发送段崩溃取证）");
     log_line("  --smoke [帧数]          自动事件冒烟（默认 420 帧），"
              "到时自动关窗退出");
     log_line("  --shot <路径> / --shot-frame <帧号>  指定帧读后缓冲写 PNG 截图");
@@ -573,7 +616,32 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
+    // 2026-12-26 T1/T2：控制台中继模式早退 —— 持有 CREATE_NEW_CONSOLE 分配的
+    // 独立控制台，拉起真实包 entry 并双写其 stdout/stderr 到控制台与日志文件。
+    // 在任何 GUI/网络/子进程初始化之前分派，避免污染主程序路径。
+    if (argc >= 3 && std::string(argv[1]) == "--child-console-relay") {
+        return robot_control::run_console_relay(std::string(argv[2]));
+    }
+    // T5 取证护栏：未捕获异常或 CRT 无效参数时落日志并有序退出，避免 __fastfail
+    // 0xC0000409 静默终止（与方案 C8「异常全程可取证」同口径）
+    _set_invalid_parameter_handler([](const wchar_t*, const wchar_t*,
+                                      const wchar_t*, unsigned line, uintptr_t) {
+        char b[160];
+        std::snprintf(b, sizeof(b), "[fatal] CRT invalid parameter line=%u", line);
+        log_info(b);
+        std::_Exit(3);
+    });
 #endif
+    std::set_terminate([] {
+        try {
+            if (auto e = std::current_exception()) std::rethrow_exception(e);
+        } catch (const std::exception& ex) {
+            log_info(std::string("[fatal] uncaught exception: ") + ex.what());
+        } catch (...) {
+            log_info("[fatal] uncaught unknown exception");
+        }
+        std::_Exit(2);
+    });
 
     // ---- 命令行：--smoke [帧数]（自动事件冒烟，默认 300 帧 ≈ 5s）
     //      --shot <png路径> / --shot-frame <帧号>（3D+UI 同帧截图取证）----
@@ -587,6 +655,8 @@ int main(int argc, char** argv) {
     bool force_mock = false;     // --mock：一键切回 mock 数据（§4.9 留的开关）
     long stats_every = 60;       // --stats-every <帧>：每 N 帧打一次 RX/分片统计（0=关闭）
     bool inject_home = false;    // --inject-home：无交互时自动下发一次返航点（自动化验收）
+    bool t5_smoke = false;       // --t5-smoke：追加视图切换/节点绑定/格式不匹配弹窗冒烟步
+    bool t5_3d_visible_ok = true; // T5 修复轮：3D→RGB→深度→3D 后的 3D 可见性断言
     bool list_packages = false;  // --list：扫描 exe 旁 package/ 打印有效包名后即退出（T1）
     // 3 期 T1：--run <包1> [包2 …] [--cmd <值>] 多根链式启动 —— run_pkgs 按 CLI
     // 出现顺序保存根包名（重复项由 start() 去重并记 WARN）；root_args 按包名保存
@@ -603,13 +673,15 @@ int main(int argc, char** argv) {
     // 带包名 = 定位包后管道转发 entry 自身 --help 输出。优先级高于 --list/--run。
     bool help_requested = false;
     std::string help_pkg;        // --help 后随包名（空 = 自身用法表）
-    // 2 期 T3 新增：--ready-ms <毫秒> 每包启动后进程存活短窗口（T8 裁定默认 200，
-    // 0=跳过；对所有包通用，端口/日志判定留待 T9 后按需扩展）
-    long ready_ms = 200;
+    // 2 期 T3 新增：--ready-ms <毫秒> 每包启动后进程存活短窗口；
+    // 2026-12-25 T2：-1 = 未显式指定（exe 默认 200ms / python 默认 3000ms），
+    // 0 = 跳过，显式非负值对所有包通用。
+    long ready_ms = -1;
     // 4 期 T8：--reinstall-deps 无值 flag（强制重装依赖，跳过安装跳过优化）
     bool reinstall_deps = false;
-    // 4 期 T9：--log-dir <目录>（可选）—— 子进程 stdout/stderr 落该目录
-    // （无独立控制台窗口）；默认空 = 关闭，保持 CREATE_NEW_CONSOLE 独立窗口。
+    // 4 期 T9 / 2026-12-26 T1/T2：--log-dir <目录>（可选）—— 子进程
+    // stdout/stderr 双写到独立控制台窗口与该目录下逐包独立日志文件；
+    // 默认空 = 落各包目录/log，独立控制台窗口始终创建。
     std::string child_log_dir;
     bool log_dir_arg_bad = false;    // --log-dir 缺值
     // T4 新增：日志过滤（方案 C5，默认关闭）—— --log-filter / --log-exclude 可重复
@@ -649,7 +721,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i] ? argv[i] : "";
         if (a == "--smoke") {
-            smoke_frames = 420;
+            smoke_frames = t5_smoke ? 620 : 420;
             if (i + 1 < argc && argv[i + 1]) {
                 const std::string nxt = argv[i + 1];
                 if (!nxt.empty() && nxt[0] >= '0' && nxt[0] <= '9') {
@@ -671,6 +743,9 @@ int main(int argc, char** argv) {
             stats_every = std::strtol(argv[++i], nullptr, 10);
         } else if (a == "--inject-home") {
             inject_home = true;
+        } else if (a == "--t5-smoke") {
+            t5_smoke = true;
+            if (smoke_frames == 420) smoke_frames = 620;
         } else if (a == "--help") {
             // 3 期 T2：--help 双形态 —— 下一 token 不以 -- 开头即视为包名
             // （包名字节按 ANSI→UTF-8 归一，与 --run 包名/--cmd 值同口径）
@@ -835,12 +910,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!run_pkgs.empty() && !child_log_dir.empty()) {
-        // 4 期 T9：--log-dir 传入 launcher（空 = 不调用 setter，保持默认独立窗口）
+        // 4 期 T9 / 2026-12-26 T1/T2：--log-dir 覆盖日志目录（空 = 落各包目录/log，
+        // 独立控制台窗口在任何情况下都创建）
         launcher.set_child_log_dir(utf8_to_path(child_log_dir));
     }
     if (!run_pkgs.empty()) {
-        // 2 期 T3：--ready-ms 传入 launcher（T8 默认 200ms；0 = 跳过存活探测）
-        launcher.set_ready_timeout(ready_ms);
+        // 2 期 T3 / 2026-12-25 T2：仅显式 --ready-ms 时覆盖 launcher 默认窗口
+        // （未指定时 exe 200ms / python 3000ms，分别给 exe 快速启动与 python 冷启动）
+        if (ready_ms >= 0) launcher.set_ready_timeout(ready_ms);
         // 4 期 T8：--reinstall-deps 传入 launcher（强制重装依赖）
         launcher.set_reinstall_deps(reinstall_deps);
         // 3 期 T1：--cmd 按包名建表传入 launcher（只含显式根包，依赖包不绑；
@@ -921,20 +998,32 @@ int main(int argc, char** argv) {
     auto quick_pub = node->advertise<json>(cfg.topic_quick_cmd, 10);
 
     // ================================================================
-    // 2b. T5 数据链路：订阅全部话题 → UI 快照（替换 T3/T4 mock）
+    // 2b. T5 数据链路：固定 10 订阅（无 image/depth）+ 视图人工绑定动态订阅
     // ================================================================
     data_bridge bridge;
+    // 格式不匹配时仅由主线程每帧 pump_popup_errors() 弹库已有的 popup_manager::show_info，
+    // 传输线程绝不触碰非线程安全的弹窗单例（主循环显式 render/handle_event）
+    bridge.set_format_error_callback([](const std::string& title,
+                                        const std::string& message) {
+        ui::control::popup_manager::instance().show_info(title, message);
+    });
+    if (t5_smoke) bridge.set_error_throttle_ms(0);   // 冒烟逐条取证，不被限频吞掉
     if (!use_mock) {
         const int n_subs = bridge.attach(node, mcast, cfg);
         log_info("[bridge] 已建立 " + std::to_string(n_subs) +
-                 " 个订阅（JSON 轨：odom/battery/tf/heartbeat/hello；"
-                 "二进制轨：scan/pointcloud/depth/map/costmap/path）");
+                 " 个固定订阅（无 image/depth；JSON 轨：odom/battery/tf/heartbeat/hello；"
+                 "二进制轨：scan/pointcloud/map/costmap/path）");
         if (n_subs == 0) {
             log_info("[bridge] 无订阅建立成功 → 保持 mock 取值（记录在检查点）");
         }
     } else {
         log_info("[bridge] --mock：不建立订阅，界面沿用 mock_data/view_data 取值");
     }
+
+    // 静态包清单 + 运行时发现节点汇集（默认不订阅任何 camera 话题）
+    robot_control::node_registry::registry node_reg;
+    node_reg.update_static(robot_control::list_package_names(), cfg);
+    log_info("[nodes] 静态包清单 " + std::to_string(node_reg.count()) + " 个");
 
     // ================================================================
     // 3. 窗口：rhi 后端 gl 路径（C2）
@@ -990,9 +1079,58 @@ int main(int argc, char** argv) {
     robot_control::five_zone_ui five_zone;
     five_zone.build(wctx.get_scene());
 
+    // T5：中央区单视图状态与 RHI 图像显示件（深度/RGB 均走 rhi::device/command_buffer）
+    robot_control::image_view::renderer image_view;
+    view_format::view_kind current_view = view_format::view_kind::scene3d;
+    std::uint64_t last_depth_seq = 0;
+    std::uint64_t last_rgb_seq = 0;
+    bool image_error_shown = false;
+    {
+        std::vector<std::string> names;
+        for (const auto& n : node_reg.nodes()) names.push_back(n.name);
+        five_zone.set_nodes(names);
+        five_zone.set_topics(robot_control::node_registry::camera_topic_options(cfg));
+    }
+    five_zone.set_view_mode_handler([&](view_format::view_kind kind) {
+        current_view = kind;
+        image_error_shown = false;
+        log_info(std::string("[view] switch single view -> ") +
+                 view_format::view_kind_name(kind));
+    });
+    five_zone.set_bind_handler([&](view_format::view_kind kind,
+                                   const std::string& node_name,
+                                   const std::string& topic) {
+        if (kind == view_format::view_kind::count) {
+            bridge.unbind_view_stream(view_format::view_kind::depth);
+            bridge.unbind_view_stream(view_format::view_kind::rgb);
+            five_zone.set_binding_text("Bindings: none");
+            log_info("[bind] all camera views unbound");
+            return;
+        }
+        const std::string payload =
+            robot_control::node_registry::payload_type_of_topic(topic, cfg);
+        const std::string camera = node_reg.camera_of(node_name);
+        const bool ok = bridge.bind_view_stream(
+            kind, node_name, topic,
+            payload.empty() ? std::string("unknown_type") : payload, camera);
+        char b[256];
+        std::snprintf(b, sizeof(b), "D:%s R:%s",
+                      bridge.binding(view_format::view_kind::depth).bound ? "on" : "off",
+                      bridge.binding(view_format::view_kind::rgb).bound ? "on" : "off");
+        five_zone.set_binding_text(std::string("Bindings: ") + b);
+        log_info(std::string("[bind] ") + (ok ? "OK " : "REJECT ") +
+                 view_format::view_kind_name(kind) + " <- " + node_name + " " + topic);
+    });
+
     // ---- T4/T5：中央 3D 视图（engine 相机 + ui 渲染件）+ 取点工具状态机 ----
     robot_control::scene_view view;
     view.set_mock_layers(use_mock);   // T5：false = 图层由 data_bridge 每帧回填
+    // T3：相机输入控制器（默认工具 move_camera；每帧同步视口）
+    robot_control::camera_input cam_input(view.camera());
+    {
+        const ui::rect vr = five_zone.center_view_rect();
+        cam_input.set_viewport(vr.x, vr.y, vr.width, vr.height);
+    }
     {
         // 2 期 T4（方案 D3）：模型跟随根包 —— --run 根包的 request.models[0]
         // 相对包目录解析绝对路径；未声明（或声明项文件不存在）回退 exe 旁
@@ -1033,6 +1171,7 @@ int main(int argc, char** argv) {
     five_zone.set_tool_handler([&](ui::interaction::pick_tool t) {
         picker.set_tool(t);
         picker.cancel();
+        cam_input.set_enabled(t == ui::interaction::pick_tool::move_camera);
         log_info(std::string("[tool] view tool -> ") +
                  ui::interaction::pick_tool_name(t));
     });
@@ -1102,28 +1241,42 @@ int main(int argc, char** argv) {
         send_quick_cmd("go_home");
     });
 
-    // 相机拖拽状态（工具 = Move Camera 时左键旋转，右键平移，滚轮缩放）
-    bool orbiting = false;
-    bool panning = false;
-
-    // 修复轮 2 · ③ 相机取证：每次相机交互打一行 yaw/distance/target 状态
+    // 修复轮 2 · ③ / T3 相机取证：每次相机交互打一行 yaw/pitch/distance/eyez/target
     // （须在事件监听注册前声明，监听 lambda 以 [&] 捕获）
     auto cam_state = [&view](const char* tag) {
         const auto& c = view.camera();
-        char b[320];
+        char b[400];
         std::snprintf(b, sizeof(b),
                       "[camera] %s yaw=%.4f pitch=%.4f distance=%.4f "
-                      "target=(%.4f,%.4f,%.4f)",
-                      tag, c.yaw, c.pitch, c.distance,
+                      "eyez=%.4f target=(%.4f,%.4f,%.4f)",
+                      tag, c.yaw, c.pitch, c.distance, c.eye().z,
                       c.target.x, c.target.y, c.target.z);
         return std::string(b);
     };
+    // T3 启动机位取证：yaw=0、pitch=-1.26、17° 俯角、eyez >= 0
+    log_info(cam_state("initial pose"));
     int zoom_px = 0, zoom_py = 0;   // ③ zoom-toward-cursor 取证光标像素点
 
     // ---- 事件冒烟（方案 §5 风险 2）：RHI context 的 process_events 是空实现，
     //      事件必须外部推入 —— 这里注册到 rhi_ui_context 的处理器，
     //      由 window_manager 全局监听器把泵出来的事件 dispatch_event 外推进来。----
     if (ui_ctx) {
+        // T3：Ctrl 按下/抬起与失焦，供 Ctrl+左键 orbit 判别
+        ui_ctx->add_event_listener(ui::ui_event_type::key_down,
+            [&](const ui::ui_event& e) {
+                cam_input.on_event(e);
+                return false;
+            });
+        ui_ctx->add_event_listener(ui::ui_event_type::key_up,
+            [&](const ui::ui_event& e) {
+                cam_input.on_event(e);
+                return false;
+            });
+        ui_ctx->add_event_listener(ui::ui_event_type::focus_loss,
+            [&](const ui::ui_event& e) {
+                cam_input.on_event(e);
+                return false;
+            });
         ui_ctx->add_event_listener(ui::ui_event_type::mouse_motion,
             [&](const ui::ui_event& e) {
                 int nx = state.mouse_x;
@@ -1132,22 +1285,12 @@ int main(int argc, char** argv) {
                     nx = m->x;
                     ny = m->y;
                 }
-                const int dx = nx - state.mouse_x;
-                const int dy = ny - state.mouse_y;
                 state.mouse_x = nx;
                 state.mouse_y = ny;
                 ++state.motion_events;
                 state.last_event = event_name(e.type);
-                // T4 相机操控：视口内按住左键旋转（orbit）、右键平移（pan）
-                if (orbiting && (dx != 0 || dy != 0)) {
-                    view.camera().orbit(static_cast<float>(dx),
-                                        static_cast<float>(dy));
-                }
-                if (panning && (dx != 0 || dy != 0)) {
-                    view.camera().pan(static_cast<float>(dx),
-                                      static_cast<float>(dy),
-                                      view.view_w(), view.view_h());
-                }
+                // T3：左键拖动 pan / Ctrl+左键拖动 orbit / 右键无副作用
+                cam_input.on_event(e);
                 return false;
             });
         ui_ctx->add_event_listener(ui::ui_event_type::mouse_button_down,
@@ -1160,16 +1303,13 @@ int main(int argc, char** argv) {
                     button = m->button;
                 }
                 state.last_event = event_name(e.type);
-                // T4：视口内按键分流 —— 取点工具交给工具状态机，
-                //     Move Camera 交给 orbit / 右键 pan
+                // T3：视口内按键分流 —— 取点工具交给工具状态机，
+                //     Move Camera 交给左键 pan / Ctrl+左键 orbit；右键不参与
                 if (view.contains(state.mouse_x, state.mouse_y)) {
                     if (!picker.on_mouse_down(state.mouse_x, state.mouse_y, button)) {
-                        if (button == 1 &&
-                            picker.tool() == ui::interaction::pick_tool::move_camera) {
-                            orbiting = true;
-                        } else if (button == 3) {
-                            panning = true;
-                        }
+                        cam_input.set_enabled(
+                            picker.tool() == ui::interaction::pick_tool::move_camera);
+                        cam_input.on_event(e);
                     }
                 }
                 log_info("鼠标点击已响应: button=" + std::to_string(button) +
@@ -1191,8 +1331,7 @@ int main(int argc, char** argv) {
                 state.mouse_x = x;
                 state.mouse_y = y;
                 state.last_event = event_name(e.type);
-                if (button == 1) orbiting = false;
-                if (button == 3) panning = false;
+                cam_input.on_event(e);
                 // 取点：抬起时仍在视口内 → 产出一次 pick 回调
                 picker.on_mouse_up(x, y, button);
                 return false;
@@ -1202,15 +1341,19 @@ int main(int argc, char** argv) {
                 int steps = 0;
                 if (const auto* m = e.mouse()) steps = m->wheel_y;
                 state.last_event = event_name(e.type);
-                if (steps != 0 && view.contains(state.mouse_x, state.mouse_y)) {
-                    // 修复轮 2 · ③：滚轮朝向光标缩放（zoom toward cursor），
-                    // 光标下的世界点缩放前后不动，旋转中心跟随所看区域
-                    view.zoom_at(state.mouse_x, state.mouse_y, steps);
-                    const std::string ztag =
-                        "zoom_toward cursor (px=" + std::to_string(state.mouse_x) +
-                        "," + std::to_string(state.mouse_y) +
-                        ", steps=" + std::to_string(steps) + ")";
-                    log_info(cam_state(ztag.c_str()));
+                if (steps != 0) {
+                    // 用最近一次鼠标移动位置作为缩放锚点（SDL_GetMouseState 在无焦点/
+                    // 合成事件下可能滞后），与修复轮 2 既有口径一致
+                    const ui::ui_event localized =
+                        ui::ui_event::mouse_wheel(state.mouse_x, state.mouse_y, 0, steps);
+                    if (cam_input.on_event(localized)) {
+                        // 修复轮 2 · ③：滚轮朝向光标缩放，地面约束下 eyez >= 0
+                        const std::string ztag =
+                            "zoom_toward cursor (px=" + std::to_string(state.mouse_x) +
+                            "," + std::to_string(state.mouse_y) +
+                            ", steps=" + std::to_string(steps) + ")";
+                        log_info(cam_state(ztag.c_str()));
+                    }
                 }
                 return false;
             });
@@ -1223,6 +1366,9 @@ int main(int argc, char** argv) {
     }
 
     wm.add_global_event_listener([&](ui::window_id, const ui::ui_event& e) -> bool {
+        // T5：弹窗优先消费事件（popup_manager 不自动挂场景，须显式 handle_event）
+        ui::ui_event popup_event = e;
+        if (ui::control::popup_manager::instance().handle_event(popup_event)) return true;
         // 外推点：把泵出来的事件交给 RHI UI 上下文（其自身 process_events 为空）
         if (ui_ctx) {
             ui_ctx->dispatch_event(e);
@@ -1279,6 +1425,7 @@ int main(int argc, char** argv) {
         const int h = wctx.adapter() ? wctx.adapter()->get_height() : 0;
 
         five_zone.layout(w, h);              // 五区按当前窗口尺寸重排（每帧 set_bounds）
+        ui::control::popup_manager::instance().set_window_size(w, h);
 
         // ---- T5：数据链路回填（订阅线程写快照 → 本帧拷进 UI/图层数据）----
         // 必须在 layout 之后、draw 之前：本帧 3D 用的就是最新一帧话题数据。
@@ -1287,17 +1434,42 @@ int main(int argc, char** argv) {
                 five_zone.refresh_from_data();   // 状态条/状态栏跟最新订阅值
             }
         }
+        // 传输线程入队的格式错误只在主线程消费，弹窗与 set_window_size/handle_event/render 同线程
+        bridge.pump_popup_errors();
 
         // ---- T4：中央视口与取点视口跟随五区布局 ----
         {
             const ui::rect vr = five_zone.center_view_rect();
             view.set_view_rect(vr.x, vr.y, vr.width, vr.height, h);
             picker.set_viewport(vr.x, vr.y, vr.width, vr.height);
+            cam_input.set_viewport(vr.x, vr.y, vr.width, vr.height);
         }
 
         gl_adapter->begin_frame();                 // make_current + 清屏 + UI begin
         gl_adapter->begin_3d_scene();              // 开深度测试
-        view.draw();                               // 中央 3D：九类图层（可开关）
+        // T5：中央区单视图切换（3D / Depth / RGB）；3D 视图不再平铺深度图
+        if (current_view == view_format::view_kind::scene3d) {
+            view.draw();                           // 中央 3D：九类图层（深度平铺已移除）
+        } else if (image_view.init()) {
+            const ui::rect vr = five_zone.center_view_rect();
+            if (current_view == view_format::view_kind::depth) {
+                const auto f = bridge.depth_frame();
+                if (f.valid && f.seq != last_depth_seq) {
+                    if (image_view.upload_depth(f)) last_depth_seq = f.seq;
+                }
+            } else {
+                const auto f = bridge.rgb_frame();
+                if (f.valid && f.seq != last_rgb_seq) {
+                    if (image_view.upload_rgb(f)) last_rgb_seq = f.seq;
+                }
+            }
+            image_view.draw(vr.x, vr.y, vr.width, vr.height, h);
+        } else if (!image_error_shown) {
+            image_error_shown = true;
+            log_info("[view] RHI image renderer init failed: " + image_view.last_error());
+            ui::control::popup_manager::instance().show_info(
+                "View shader error", image_view.last_error());
+        }
         gl_adapter->end_3d_scene();                // 关深度测试
         // 视图就绪后打一次装配证据（模型格式/来源/三角形数 / 图层数 / 资产错误）
         if (!view_logged && view.ready()) {
@@ -1327,6 +1499,9 @@ int main(int argc, char** argv) {
             }
             // T3：五区 UI 全部由 scene 控件渲染（替代 T1 的手绘占位）
             wctx.get_scene().render(ui_ctx ? ui_ctx->get_renderer() : nullptr);
+            // T5：库弹窗显式渲染（不自动加进场景）
+            ui::control::popup_manager::instance().render(
+                ui_ctx ? ui_ctx->get_renderer() : nullptr);
         }
         gl_adapter->finish_ui_overlay();           // UI end_frame + present
 
@@ -1414,6 +1589,23 @@ int main(int argc, char** argv) {
                 }
                 log_info("组播发现 peer(" + std::to_string(peers.size()) + "): " + all);
             }
+            // T5：节点列表随运行时发现刷新（静态清单保留；不建立任何默认 camera 订阅）
+            node_reg.update_discovered(peers, cfg);
+            node_reg.update_master(robot_control::node_registry::registry::fetch_master_nodes(), cfg);
+            std::vector<std::string> names;
+            int n_static = 0, n_mcast = 0, n_master = 0;
+            for (const auto& n : node_reg.nodes()) {
+                names.push_back(n.name);
+                if (n.source == "static") ++n_static;
+                else if (n.source == "mcast") ++n_mcast;
+                else if (n.source == "master") ++n_master;
+            }
+            const std::string detail = "static=" + std::to_string(n_static) +
+                                       " mcast=" + std::to_string(n_mcast) +
+                                       " master=" + std::to_string(n_master);
+            five_zone.set_nodes(names, detail);
+            log_info("[nodes] 已知节点 " + std::to_string(names.size()) +
+                     " 个（静态 + 组播发现 + Master 在线）");
         }
 
         // ---- 自动化事件冒烟：推进真实事件泵（与人工点击同一链路）----
@@ -1435,11 +1627,8 @@ int main(int argc, char** argv) {
                          std::to_string(five_zone.console_line_count()) +
                          " (expect 3)");
             } else if (pending_verify == 4) {
-                // 相机拖拽（Move Camera + 视口内左键拖）→ yaw/distance 应变化
-                log_info("[smoke] verify camera yaw=" +
-                         std::to_string(view.camera().yaw) + " distance=" +
-                         std::to_string(view.camera().distance) +
-                         " (orbit drag applied)");
+                // T3：Ctrl+左键拖拽 → orbit（yaw 变化，eye.z >= 0）
+                log_info(cam_state("verify Ctrl+LMB orbit drag"));
             } else if (pending_verify == 5) {
                 log_info("[smoke] verify zoom distance=" +
                          std::to_string(view.camera().distance) +
@@ -1474,7 +1663,7 @@ int main(int argc, char** argv) {
                          std::string(view.layers().is(ui::render::view_layer::costmap)
                                          ? "on" : "off") + " (expect on)");
             } else if (pending_verify == 14) {
-                // 修复轮 2 · ③ 取证：右键平移后的相机状态（target 应随拖拽变化）
+                // T3 取证：左键平移后的相机状态（target 应随拖拽变化，eyez >= 0）
                 log_info(cam_state("after pan drag(+60,+40)"));
             } else if (pending_verify == 15) {
                 // 修复轮 2 · ③ 取证：同一光标点缩放前后落在世界何处（zoom toward cursor）
@@ -1485,6 +1674,33 @@ int main(int argc, char** argv) {
                               zoom_px, zoom_py, pa.hit ? 1 : 0, pa.x, pa.y, pa.plane_error);
                 log_info(zb);
                 log_info(cam_state("after wheel +2 at cursor"));
+            } else if (pending_verify == 18) {
+                log_info("[t5-smoke] verify left_page=" +
+                         std::to_string(five_zone.left_page()) + " (expect 3 Nodes)");
+            } else if (pending_verify == 19) {
+                log_info("[t5-smoke] verify popup visible=" +
+                         std::string(ui::control::popup_manager::instance().has_popup()
+                                         ? "yes" : "no") + " (expect yes)");
+            } else if (pending_verify == 20) {
+                log_info("[t5-smoke] verify popup after ESC=" +
+                         std::string(ui::control::popup_manager::instance().has_popup()
+                                         ? "yes" : "no") + " (expect no, process alive)");
+            } else if (pending_verify == 21) {
+                log_info("[t5-smoke] verify dynamic_subscriptions=" +
+                         std::to_string(bridge.dynamic_subscription_count()) +
+                         " view=" + view_format::view_kind_name(current_view));
+            } else if (pending_verify == 22) {
+                log_info("[t5-smoke] verify dynamic_subscriptions after Unbind=" +
+                         std::to_string(bridge.dynamic_subscription_count()) +
+                         " (expect 0)");
+            } else if (pending_verify == 23) {
+                log_info("[t5-smoke] verify popup from transport thread=" +
+                         std::string(ui::control::popup_manager::instance().has_popup()
+                                         ? "yes" : "no") + " (expect yes)");
+            } else if (pending_verify == 24) {
+                log_info("[t5-smoke] verify popup after ESC (transport thread)=" +
+                         std::string(ui::control::popup_manager::instance().has_popup()
+                                         ? "yes" : "no") + " (expect no, process alive)");
             } else if (pending_verify == 16 || pending_verify == 17) {
                 // 修复轮 2 · ⑤ 取证：窗口尺寸变化后的三条尺寸通路 + 五区几何
                 {
@@ -1593,18 +1809,20 @@ int main(int argc, char** argv) {
                 motion_to(five_zone.tool_rect(0));
                 click_at(five_zone.tool_rect(0), "tool Move Camera");
             } else if (smoke_step == 265) {
-                // 视口内左键拖拽 → orbit（相机 yaw 应变化）
+                // T3：Ctrl+左键拖拽 → orbit（相机 yaw 应变化，eye.z >= 0）
                 const ui::rect vr = five_zone.center_view_rect();
                 if (vr.width > 0) {
                     const int cx = vr.x + vr.width / 2;
                     const int cy = vr.y + vr.height / 2;
                     push_smoke_motion(sdl_window_id, cx, cy);
+                    push_smoke_key(sdl_window_id, SDLK_LCTRL, true);
                     push_smoke_down(sdl_window_id, cx, cy, SDL_BUTTON_LEFT);
                     push_smoke_motion(sdl_window_id, cx + 80, cy + 30);
                     push_smoke_up(sdl_window_id, cx + 80, cy + 30, SDL_BUTTON_LEFT);
-                    log_info("[smoke] drag in view (" + std::to_string(cx) + "," +
-                             std::to_string(cy) + ") -> (" +
-                             std::to_string(cx + 80) + "," +
+                    push_smoke_key(sdl_window_id, SDLK_LCTRL, false);
+                    log_info("[smoke] Ctrl+LMB drag in view (" +
+                             std::to_string(cx) + "," + std::to_string(cy) +
+                             ") -> (" + std::to_string(cx + 80) + "," +
                              std::to_string(cy + 30) + ")");
                     pending_verify = 4;
                 }
@@ -1677,22 +1895,39 @@ int main(int argc, char** argv) {
             } else if (smoke_step == 390) {
                 // ⑤/追加工具栏取证：打印五区布局几何（grid bounds / content / 面板 / 中央视口）
                 log_info(five_zone.debug_layout());
+            } else if (smoke_step == 393) {
+                // T3：切回 Move Camera，保证后续左键拖拽走 pan 而非取点
+                motion_to(five_zone.tool_rect(0));
+                click_at(five_zone.tool_rect(0), "tool Move Camera (T3 pan)");
             } else if (smoke_step == 395) {
-                // ③ 取证：视口内右键拖拽 (+60,+40) → pan（before 状态在此打，after 见 verify 14）
+                // T3：视口内左键拖拽 (+60,+40) → pan（after 见 verify 14）
                 const ui::rect vr = five_zone.center_view_rect();
                 if (vr.width > 0) {
                     const int sx = vr.x + vr.width * 3 / 4;
                     const int sy = vr.y + vr.height / 3;
                     push_smoke_motion(sdl_window_id, sx, sy);
-                    push_smoke_down(sdl_window_id, sx, sy, SDL_BUTTON_RIGHT);
+                    push_smoke_down(sdl_window_id, sx, sy, SDL_BUTTON_LEFT);
                     push_smoke_motion(sdl_window_id, sx + 60, sy + 40);
-                    push_smoke_up(sdl_window_id, sx + 60, sy + 40, SDL_BUTTON_RIGHT);
-                    log_info(cam_state("before pan drag(+60,+40)"));
-                    log_info("[smoke] right-drag in view (" + std::to_string(sx) + "," +
+                    push_smoke_up(sdl_window_id, sx + 60, sy + 40, SDL_BUTTON_LEFT);
+                    log_info("[smoke] LMB drag in view (" + std::to_string(sx) + "," +
                              std::to_string(sy) + ") -> (" + std::to_string(sx + 60) +
                              "," + std::to_string(sy + 40) + ")");
                     pending_verify = 14;
                 }
+            } else if (smoke_step == 397) {
+                // T3 取证：右键拖拽对相机零副作用（留出后续绑定其他功能）
+                const ui::rect vr = five_zone.center_view_rect();
+                if (vr.width > 0) {
+                    const int sx = vr.x + vr.width / 3;
+                    const int sy = vr.y + vr.height / 4;
+                    log_info(cam_state("before RMB drag"));
+                    push_smoke_motion(sdl_window_id, sx, sy);
+                    push_smoke_down(sdl_window_id, sx, sy, SDL_BUTTON_RIGHT);
+                    push_smoke_motion(sdl_window_id, sx + 90, sy + 60);
+                    push_smoke_up(sdl_window_id, sx + 90, sy + 60, SDL_BUTTON_RIGHT);
+                }
+            } else if (smoke_step == 398) {
+                log_info(cam_state("after RMB drag (expect unchanged)"));
             } else if (smoke_step == 400) {
                 // ③ 取证：偏离中心的光标处滚轮 +2（zoom toward cursor；before pick 在此打）
                 const ui::rect vr = five_zone.center_view_rect();
@@ -1732,6 +1967,98 @@ int main(int argc, char** argv) {
                 // ⑤ 取证：缩小后的视口内取点 —— 验证取点视口（picker viewport）
                 // 与中央 3D 视口一同跟随窗口尺寸（换算基于新 center_view_rect）
                 click_view("pick after resize", 0.50f, 0.60f);
+            // ===================== T5 单视图 / 动态绑定 / 格式弹窗冒烟 =====================
+            } else if (t5_smoke && smoke_step == 425) {
+                motion_to(five_zone.left_tab_rect(3));
+                click_at(five_zone.left_tab_rect(3), "left tab Nodes");
+                pending_verify = 18;
+            } else if (t5_smoke && smoke_step == 440) {
+                click_at(five_zone.node_cycle_rect(1), "node cycle next");
+            } else if (t5_smoke && smoke_step == 450) {
+                click_at(five_zone.bind_button_rect(0), "Bind Depth");
+            } else if (t5_smoke && smoke_step == 460) {
+                click_at(five_zone.view_mode_rect(1), "view mode Depth");
+            } else if (t5_smoke && smoke_step == 470) {
+                // 注入格式不匹配：Depth 视图绑定 image_msg 话题 → popup_manager::show_info
+                const bool ok = bridge.bind_view_stream(
+                    view_format::view_kind::depth, "injected_bad_node",
+                    cfg.topic_image_stereo, "image_msg");
+                log_info("[t5-smoke] mismatch bind returned " +
+                         std::string(ok ? "true" : "false") + " (expect false)");
+                pending_verify = 19;
+            } else if (t5_smoke && smoke_step == 480) {
+                // ESC 关闭 popup_manager::show_info（长消息折行后高度变化，不依赖固定按钮坐标）
+                push_smoke_key(sdl_window_id, SDLK_ESCAPE, true);
+                push_smoke_key(sdl_window_id, SDLK_ESCAPE, false);
+                log_info("[t5-smoke] push ESC to close mismatch popup");
+                // 弹窗关闭动画约 13 帧，留足 18 帧后再验证并继续点击
+            } else if (t5_smoke && smoke_step == 498) {
+                pending_verify = 20;
+            } else if (t5_smoke && smoke_step == 505) {
+                click_at(five_zone.view_mode_rect(2), "view mode RGB");
+                bridge.bind_view_stream(view_format::view_kind::rgb,
+                                        "stereo_camera_node_rgb",
+                                        cfg.topic_image_stereo, "image_msg", "stereo");
+                pending_verify = 21;
+            } else if (t5_smoke && smoke_step == 515) {
+                click_at(five_zone.bind_button_rect(2), "Unbind");
+                pending_verify = 22;
+            } else if (t5_smoke && smoke_step == 525) {
+                // 真实传输线程触发路径：重新绑定 RGB，再从独立线程经组播发布坏帧，
+                // 由 mcast recv 线程执行 on_view_image → 入队 → 主线程消费弹窗
+                bridge.bind_view_stream(view_format::view_kind::rgb,
+                                        "stereo_camera_node_rgb",
+                                        cfg.topic_image_stereo, "image_msg", "stereo");
+            } else if (t5_smoke && smoke_step == 527 && mcast_ok && mcast) {
+                image_msg bad;
+                bad.seq = 9901;
+                bad.width = 4;
+                bad.height = 3;
+                bad.channels = 4;   // RGB 视图要求 3 通道 → 传输线程拒绝并报错
+                bad.step = 16;
+                bad.codec = 0;
+                bad.data.assign(48, 77);
+                const auto blob = message::node::payload_traits<image_msg>::to_bytes(bad);
+                std::thread publisher([mcast, topic = cfg.topic_image_stereo, blob]() {
+                    mcast->publish_binary(topic, blob);
+                });
+                publisher.join();
+                log_info("[t5-smoke] transport-thread injected malformed image_msg on " +
+                         cfg.topic_image_stereo + " (channels=4, expect 3)");
+            } else if (t5_smoke && smoke_step == 536) {
+                pending_verify = 23;
+            } else if (t5_smoke && smoke_step == 538) {
+                // ESC 关掉传输线程触发的弹窗（popup_manager 拦截，不触发主程序退出）
+                push_smoke_key(sdl_window_id, SDLK_ESCAPE, true);
+                push_smoke_key(sdl_window_id, SDLK_ESCAPE, false);
+                log_info("[t5-smoke] push ESC to close transport-thread popup");
+            } else if (t5_smoke && smoke_step == 556) {
+                pending_verify = 24;
+            } else if (t5_smoke && smoke_step == 558) {
+                click_at(five_zone.view_mode_rect(0), "view mode 3D");
+                bridge.unbind_view_stream(view_format::view_kind::rgb);
+            } else if (t5_smoke && smoke_step == 560) {
+                log_info("[t5-smoke] done: 3D depth raster values=" +
+                         std::to_string(view.data().depth.values.size()) +
+                         " (expect 0), view=" + view_format::view_kind_name(current_view));
+            } else if (t5_smoke && smoke_step == 568) {
+                // T5 修复轮 P0：不移动视角，依次 3D→RGB→深度→3D，验证 3D 可见性
+                click_at(five_zone.view_mode_rect(2), "view mode RGB (P0 cycle)");
+            } else if (t5_smoke && smoke_step == 578) {
+                click_at(five_zone.view_mode_rect(1), "view mode Depth (P0 cycle)");
+            } else if (t5_smoke && smoke_step == 588) {
+                click_at(five_zone.view_mode_rect(0), "view mode 3D (P0 cycle)");
+            } else if (t5_smoke && smoke_step == 600) {
+                const int lit = measure_3d_view_lit_pixels(
+                    w, h, five_zone.center_view_rect());
+                constexpr int kMinLit = 200;
+                t5_3d_visible_ok = (lit >= kMinLit);
+                char vb[256];
+                std::snprintf(vb, sizeof(vb),
+                              "[t5-smoke] verify 3d_visible_after_rgb_depth_3d=%s lit=%d threshold=%d view=%s",
+                              t5_3d_visible_ok ? "yes" : "no", lit, kMinLit,
+                              view_format::view_kind_name(current_view));
+                log_info(vb);
             }
             if (frame_index >= smoke_frames) {
                 log_info("[smoke] 帧数达到 " + std::to_string(smoke_frames) +
@@ -1748,8 +2075,10 @@ int main(int argc, char** argv) {
     if (wm.window_count() > 0) {
         if (gl_adapter->get_gl_context()) gl_adapter->get_gl_context()->make_current();
         view.destroy();
+        image_view.destroy();
     } else {
         view.abandon();     // 窗口已关 → GL 上下文已毁，只丢句柄不碰 GL
+        image_view.abandon();
     }
 
     {
@@ -1760,8 +2089,14 @@ int main(int argc, char** argv) {
         log_tx(cfg.topic_shutdown, msg.dump());
     }
 
-    wm.shutdown_all();
-    log_info("窗口已全部关闭");
+    try {
+        wm.shutdown_all();
+        log_info("窗口已全部关闭");
+    } catch (const std::exception& e) {
+        log_info(std::string("[shutdown] WARN wm.shutdown_all exception: ") + e.what());
+    } catch (...) {
+        log_info("[shutdown] WARN wm.shutdown_all unknown exception");
+    }
 
     // T5：先反注册数据桥订阅（避免关闭过程中回调踩已析构对象）
     // 注意：was_real 必须在 detach() 之前取 —— detach 会把 attached_ 置 false，
@@ -1782,5 +2117,5 @@ int main(int argc, char** argv) {
     // T2（D5）：回收 --run 拉起的全部子进程 —— Job Object 关闭即收割
     // （KILL_ON_JOB_CLOSE），job 失效者由退出路径显式 TerminateProcess 兜底
     launcher.shutdown();
-    return 0;
+    return t5_3d_visible_ok ? 0 : 2;
 }

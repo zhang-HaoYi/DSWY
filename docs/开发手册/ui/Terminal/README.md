@@ -44,6 +44,7 @@ Terminal 分支实现在字符终端里运行的一整套 UI：字符格画布�
 | `control/control.h` | [control/control.md](control/control.md) | 控件集合聚合头，15 个控件头导航 |
 | `control/widget.h` | [control/widget.md](control/widget.md) | `terminal_widget` 基类（六 Mixin 组合）与 `terminal_panel` |
 | `control/widgets.h` | [control/widgets.md](control/widgets.md) | 标签、按钮、复选框、输入框、下拉、滑块等 10 个常用控件 |
+| `control/tooltip.h` | [control/tooltip.md](control/tooltip.md) | 独立悬浮气泡提示控件与调度器（T6，与 Window 侧对称） |
 | `control/mixin/property_mixin.h` | [control/mixin/property_mixin.md](control/mixin/property_mixin.md) | 属性存储 Mixin |
 | `control/mixin/mixin_entry.h` | [control/mixin/mixin_entry.md](control/mixin/mixin_entry.md) | Mixin 入口与 CRTP 接线 |
 | `control/mixin/style_mixin.h` | [control/mixin/style_mixin.md](control/mixin/style_mixin.md) | 样式与调色板 Mixin |
@@ -81,7 +82,7 @@ Terminal 分支实现在字符终端里运行的一整套 UI：字符格画布�
 
 ### 2.3 手册文件
 
-共 38 个文件：本 README 加 37 本模块手册，目录树与源码树同构（`Terminal/`、`Terminal/control/`、`Terminal/control/mixin/`、`Terminal/html/`）。
+共 39 个文件：本 README 加 38 本模块手册，目录树与源码树同构（`Terminal/`、`Terminal/control/`、`Terminal/control/mixin/`、`Terminal/html/`）。
 
 ## 3 引入关系
 
@@ -136,7 +137,7 @@ Ctrl 组合键（`terminal_ui_manager`，编码规则与平台差异见 [termina
 
 统一鼠标入口（T10A 反哺）：`terminal_widget` / `mixin::event_handler` 提供虚 `handle_mouse(const terminal_mouse_event&, const rect&)` 与 `set_hovered` / `is_hovered` 悬浮态；`list_view`、`widgets.h` 各交互控件、`markdown_renderer`、`text_input` 与滚动容器均支持 move 悬浮高亮、左键点击与滚轮滚动，旧版 `handle_mouse(int, int, bool)` 保持兼容。验收测试：[tests/ui/test_terminal_control_mouse.cpp](../../../../tests/ui/test_terminal_control_mouse.cpp)。
 
-文本：对外接口收发 UTF-8（`std::string`），内部按码点（`std::u32string`）编辑，显示宽度按 `text_utils::char_width`。截断一律走 `text_utils::truncate_utf8`，逐字节处理多字节字符的路径在各手册有显式提醒。
+文本：对外接口收发 UTF-8（`std::string`），内部按码点（`std::u32string`）编辑，显示宽度按 `text_utils::char_width`。底层截断走 `text_utils::truncate_utf8`，带省略号的控件截断走 `text_utils::truncate_utf8_with_ellipsis`（默认 ASCII 三点 "..."，UTF-8 安全不切坏多字节，与 Window 侧共用 [../Widget/text_policy.md](../Widget/text_policy.md) 属性口径：ellipsis / ellipsis-text / tooltip / tooltip-enabled / tooltip-delay）。
 
 颜色与主题：控件经 `palette()` 取色，默认 `colors::opencode` 预设，`terminal_theme_manager` 单例切换主题（`set_theme_by_name` 精确匹配，返回 `bool`）。解析期固化的颜色（如代码高亮）换主题后需重新解析。
 

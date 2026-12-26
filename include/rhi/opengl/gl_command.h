@@ -78,6 +78,13 @@ namespace opengl {
                 throw rhi_error("命令缓冲区未在记录中");
             }
             m_is_recording = false;
+            // T5 修复轮 P0：命令段结束归还 GL 帧级状态，防止跨段/跨视图泄漏。
+            // set_scissor 会启用 GL_SCISSOR_TEST；段末不关闭时下一帧清屏与 3D 视图的
+            // glClear(GL_DEPTH_BUFFER_BIT) 会被残留小矩形裁剪。UI 管线绑定会把
+            // GL_DEPTH_WRITEMASK 置 GL_FALSE，不还原则深度清屏失效、3D 几何被旧深度拒绝。
+            glDisable(GL_SCISSOR_TEST);
+            glDepthMask(GL_TRUE);
+            glDisable(GL_DEPTH_TEST);
             if (gl_dispatch_debug_log) {
                 print(MES::_log, "<OpenGL_Command_Buffer> 结束记录命令");
             }
@@ -217,7 +224,10 @@ namespace opengl {
                 throw rhi_error("未绑定图形管线");
             }
 
-            GLenum primitive = gl_utils::to_gl_primitive(m_current_pipeline->get_create_info().input_assembly.topology);
+            const primitive_topology topology = m_primitive_topology
+                ? *m_primitive_topology
+                : m_current_pipeline->get_create_info().input_assembly.topology;
+            GLenum primitive = gl_utils::to_gl_primitive(topology);
             glDrawArraysInstanced(primitive, 0, vertex_count, instance_count);
             m_write_since_barrier_ = true; // V3：绘制写标记
         }
@@ -229,7 +239,10 @@ namespace opengl {
                 throw rhi_error("未绑定图形管线");
             }
 
-            GLenum primitive = gl_utils::to_gl_primitive(m_current_pipeline->get_create_info().input_assembly.topology);
+            const primitive_topology topology = m_primitive_topology
+                ? *m_primitive_topology
+                : m_current_pipeline->get_create_info().input_assembly.topology;
+            GLenum primitive = gl_utils::to_gl_primitive(topology);
             size_t offset = first_index * sizeof(uint32_t);
             glDrawElementsInstancedBaseVertexBaseInstance(primitive, index_count, GL_UNSIGNED_INT,
                                                          reinterpret_cast<void*>(offset),
@@ -368,15 +381,21 @@ namespace opengl {
             m_write_since_barrier_ = true; // V3：清除写标记
         }
 
-        void begin_render_pass([[maybe_unused]] const render_pass& render_pass, 
-                              [[maybe_unused]] const framebuffer& framebuffer) override {
-            // OpenGL中，渲染通道的开始通常意味着绑定帧缓冲区
-            // 这里我们简化实现，实际使用时需要更完整的帧缓冲区管理
+        void begin_render_pass([[maybe_unused]] const render_pass& render_pass,
+                               const framebuffer& framebuffer) override {
+            // T4 反哺：绑定附件化帧缓冲区（GL_FRAMEBUFFER）
+            if (auto* gl_fb = dynamic_cast<const gl_framebuffer*>(&framebuffer)) {
+                m_bound_fbo = gl_fb->get_fbo();
+                glBindFramebuffer(GL_FRAMEBUFFER, m_bound_fbo);
+            }
             print(MES::_log, "<OpenGL_Command_Buffer> 开始渲染通道");
         }
 
         void end_render_pass() override {
-            // OpenGL中，渲染通道的结束通常意味着解绑帧缓冲区
+            if (m_bound_fbo != 0) {
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                m_bound_fbo = 0;
+            }
             print(MES::_log, "<OpenGL_Command_Buffer> 结束渲染通道");
         }
 
@@ -499,7 +518,7 @@ namespace opengl {
             if (m_current_shader) {
                 GLuint program = m_current_shader->get_gl_program();
                 glProgramUniformMatrix4fv(program, static_cast<GLint>(location),
-                                         1, GL_FALSE, matrix);
+                                          1, GL_FALSE, matrix);
             }
         }
 
@@ -551,6 +570,120 @@ namespace opengl {
             glBlendColor(r, g, b, a);
         }
 
+        // ===== T4 反哺：float/vec4 uniform、动态状态/拓扑、采样器、默认帧边界 =====
+
+        void set_graphics_uniform_float(uint32_t location, float value) override {
+            if (m_current_shader) {
+                glProgramUniform1f(m_current_shader->get_gl_program(),
+                                   static_cast<GLint>(location), value);
+            }
+        }
+
+        void set_graphics_uniform_vec4(uint32_t location, const float* values) override {
+            if (m_current_shader && values) {
+                glProgramUniform4fv(m_current_shader->get_gl_program(),
+                                    static_cast<GLint>(location), 1, values);
+            }
+        }
+
+        void set_primitive_topology(primitive_topology topology) override {
+            m_primitive_topology = topology;
+        }
+
+        void set_dynamic_graphics_state(const dynamic_graphics_state& state) override {
+            if (state.depth_stencil) {
+                const auto& ds = *state.depth_stencil;
+                if (ds.depth_test_enable) {
+                    glEnable(GL_DEPTH_TEST);
+                    glDepthFunc(gl_utils::to_gl_compare_op(ds.depth_compare_op));
+                } else {
+                    glDisable(GL_DEPTH_TEST);
+                }
+                glDepthMask(ds.depth_write_enable ? GL_TRUE : GL_FALSE);
+                if (ds.stencil_test_enable) {
+                    glEnable(GL_STENCIL_TEST);
+                    glStencilOpSeparate(GL_FRONT, gl_utils::to_gl_stencil_op(ds.front.fail_op),
+                                        gl_utils::to_gl_stencil_op(ds.front.pass_op),
+                                        gl_utils::to_gl_stencil_op(ds.front.depth_fail_op));
+                    glStencilFuncSeparate(GL_FRONT, gl_utils::to_gl_compare_op(ds.front.compare_op_),
+                                          static_cast<GLint>(ds.front.reference),
+                                          ds.front.compare_mask);
+                    glStencilMaskSeparate(GL_FRONT, ds.front.write_mask);
+                    glStencilOpSeparate(GL_BACK, gl_utils::to_gl_stencil_op(ds.back.fail_op),
+                                        gl_utils::to_gl_stencil_op(ds.back.pass_op),
+                                        gl_utils::to_gl_stencil_op(ds.back.depth_fail_op));
+                    glStencilFuncSeparate(GL_BACK, gl_utils::to_gl_compare_op(ds.back.compare_op_),
+                                          static_cast<GLint>(ds.back.reference),
+                                          ds.back.compare_mask);
+                    glStencilMaskSeparate(GL_BACK, ds.back.write_mask);
+                } else {
+                    glDisable(GL_STENCIL_TEST);
+                }
+            }
+            if (state.cull_mode_) {
+                if (*state.cull_mode_ == cull_mode::none) {
+                    glDisable(GL_CULL_FACE);
+                } else {
+                    glEnable(GL_CULL_FACE);
+                    glCullFace(gl_utils::to_gl_cull_mode(*state.cull_mode_));
+                }
+            }
+            if (state.front_face_) {
+                glFrontFace(*state.front_face_ == front_face::clockwise ? GL_CW : GL_CCW);
+            }
+            if (state.polygon_mode_) {
+                glPolygonMode(GL_FRONT_AND_BACK, gl_utils::to_gl_polygon_mode(*state.polygon_mode_));
+            }
+            if (state.line_width) {
+                glLineWidth(*state.line_width);
+            }
+            if (state.point_size) {
+                glPointSize(*state.point_size);
+            }
+        }
+
+        void bind_graphics_sampler(uint32_t slot, sampler* samp) override {
+            auto* gl_samp = dynamic_cast<gl_sampler*>(samp);
+            if (!gl_bind_cached(gl_bind_kind_sampler, slot,
+                                gl_samp ? gl_samp->get_gl_sampler() : 0)) {
+                glBindSampler(slot, gl_samp ? gl_samp->get_gl_sampler() : 0);
+            }
+        }
+
+        bool begin_default_render_pass(const float* clear_color, bool clear,
+                                       bool use_depth) override {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            // 清屏前归还 scissor 与深度写掩码：保证颜色/深度清屏覆盖整个默认帧缓冲
+            // （外部裸 GL 或上一段残留的裁剪区不得裁到下一帧清屏，T5 修复轮 P0）。
+            glDisable(GL_SCISSOR_TEST);
+            glDepthMask(GL_TRUE);
+            if (use_depth) {
+                glEnable(GL_DEPTH_TEST);
+                if (clear) glClear(GL_DEPTH_BUFFER_BIT);
+            } else {
+                glDisable(GL_DEPTH_TEST);
+            }
+            if (clear && clear_color) {
+                glClearColor(clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+            return true;
+        }
+
+        bool end_default_render_pass() override {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDisable(GL_SCISSOR_TEST);
+            return true;
+        }
+
+        void clear_framebuffer_attachment(const framebuffer& fb, uint32_t attachment,
+                                          const clear_value& value) override {
+            auto* gl_fb = dynamic_cast<const gl_framebuffer*>(&fb);
+            if (!gl_fb) return;
+            glBindFramebuffer(GL_FRAMEBUFFER, gl_fb->get_fbo());
+            glClearBufferfv(GL_COLOR, static_cast<GLint>(attachment), value.value.color);
+        }
+
         // ===== Phase 4c/d: 图形管线与缓冲区绑定抽象接口实现 =====
 
         void bind_graphics_pipeline(
@@ -577,6 +710,9 @@ namespace opengl {
                 if (m_current_pipeline) {
                     glBindVertexArray(m_current_pipeline->get_vao());
                     glBindBuffer(GL_ARRAY_BUFFER, gl_buf->get_gl_buffer());
+                    // T4 反哺：按管线 create_info.vertex_input 配属性指针，
+                    // 绑定当前 VBO；UI 侧不再需要 dynamic_cast 到 gl_graphics_pipeline。
+                    m_current_pipeline->apply_vertex_attributes(stride);
                 }
             }
         }
@@ -597,8 +733,15 @@ namespace opengl {
             glDepthRangef(min_depth, max_depth);
         }
 
+        // RHI 统一约定：set_scissor 使用左上角原点（与 DX12 一致）；
+        // GL 的 glScissor 原点在左下，故按当前视口高度翻转 Y。
         void set_scissor(int32_t x, int32_t y, uint32_t width, uint32_t height) override {
-            glScissor(x, y, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+            GLint vp[4] = {0, 0, 0, 0};
+            glGetIntegerv(GL_VIEWPORT, vp);
+            const GLint gl_y = vp[3] - y - static_cast<GLint>(height);
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(static_cast<GLint>(x), gl_y,
+                      static_cast<GLsizei>(width), static_cast<GLsizei>(height));
         }
 
         // ===== 新增：计算管线绑定接口实现 =====
@@ -857,6 +1000,8 @@ namespace opengl {
         bool m_is_recording;
         gl_graphics_pipeline* m_current_pipeline;
         gl_shader* m_current_shader;
+        std::optional<primitive_topology> m_primitive_topology;
+        GLuint m_bound_fbo = 0;
         gl_compute_pipeline* m_compute_pipeline = nullptr;
         gl_pipeline_layout* m_compute_layout = nullptr;
         std::vector<std::function<void()>> m_commands;

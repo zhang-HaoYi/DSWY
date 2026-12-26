@@ -1,6 +1,6 @@
 # window_theme 开发手册
 
-> 模块文件：`include/UI/Window/window_theme.h`（声明）+ `src/ui_core/window_theme.cpp`（实现）
+> 模块文件：`include/UI/Window/window_theme.h`（声明）+ `src/UI/core/window_theme.cpp`（实现）
 > 职责：窗口壳主题数据（边框、阴影、透明度、自绘标题栏外观）与内置主题工厂。
 > 交叉链接：[README.md](README.md)、[theme.md](./theme.md)、[window_titlebar.md](./window_titlebar.md)
 
@@ -107,7 +107,7 @@ static window_theme material_dark();
 static window_theme material_light();
 ```
 
-工厂的实际覆盖值（与 `src/ui_core/window_theme.cpp` 一致）：
+工厂的实际覆盖值（与 `src/UI/core/window_theme.cpp` 一致）：
 
 | 工厂 | 相对基底 | 覆盖字段 |
 |---|---|---|
@@ -158,7 +158,7 @@ int main() {
 1
 ```
 
-> 示例未编译运行，输出按 `src/ui_core/window_theme.cpp` 的工厂实现推导。
+> 示例未编译运行，输出按 `src/UI/core/window_theme.cpp` 的工厂实现推导。
 
 ## 8. 常见问题
 

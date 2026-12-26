@@ -123,6 +123,7 @@ namespace ui {
         color_picker,        // 颜色选择器（色相环 + SV 方块，HSV 选色）
         image_popup,         // 弹出式图片窗口（标题栏+关闭按钮，图片等比缩放）
         property_grid,       // 属性表格控件（rviz 风格属性树：分组行+行内控件+底部按钮组）
+        tooltip,             // 独立悬浮气泡提示控件（延时显示全文，移动即隐藏）
         custom               // 实验槽位（单槽位，谁注册谁独占；新代码请改用 canvas）
     };
 

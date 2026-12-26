@@ -73,7 +73,53 @@ namespace opengl {
                 print(MES::_log, "<OpenGL_Graphics_Pipeline> 关联片段着色器");
             }
 
-            print(MES::_log, "<OpenGL_Graphics_Pipeline> 图形管线创建成功（不创建内部VAO）");
+            // T4 反哺：当 create_info 声明了顶点输入时，由 GL 后端按抽象描述
+            // 创建内部 VAO（调用方无需 dynamic_cast 到具体后端手工配属性）。
+            // 旧调用方随后调用 create_internal_vao/add_vertex_attribute 仍然安全。
+            if (!create_info.vertex_input.attributes.empty()) {
+                gl_post([&] {
+                    glGenVertexArrays(1, &m_vao_id);
+                });
+                if (m_vao_id == 0) {
+                    throw rhi_error("创建OpenGL VAO失败");
+                }
+                m_use_internal_vao = true;
+            }
+
+            print(MES::_log, "<OpenGL_Graphics_Pipeline> 图形管线创建成功");
+        }
+
+        // 按 create_info.vertex_input 将顶点属性指针绑定到当前已绑定的 ARRAY_BUFFER。
+        // 由 gl_command_buffer::bind_vertex_buffer 在绑定 VBO 后调用（执行线程）。
+        void apply_vertex_attributes(size_t stride_override = 0) {
+            if (m_vao_id == 0) return;
+            for (const auto& attr : m_create_info.vertex_input.attributes) {
+                GLenum type = gl_utils::to_gl_vertex_type(attr.format);
+                GLint size = gl_utils::get_vertex_component_count(attr.format);
+                size_t stride = stride_override;
+                if (stride == 0) {
+                    for (const auto& binding : m_create_info.vertex_input.bindings) {
+                        if (binding.binding == attr.binding) {
+                            stride = binding.stride;
+                            break;
+                        }
+                    }
+                }
+                glEnableVertexAttribArray(attr.location);
+                if (attr.format == vertex_format::unorm8x4) {
+                    glVertexAttribPointer(attr.location, size, type, GL_TRUE,
+                                         static_cast<GLsizei>(stride),
+                                         reinterpret_cast<void*>(static_cast<uintptr_t>(attr.offset)));
+                } else if (type == GL_FLOAT) {
+                    glVertexAttribPointer(attr.location, size, type, GL_FALSE,
+                                         static_cast<GLsizei>(stride),
+                                         reinterpret_cast<void*>(static_cast<uintptr_t>(attr.offset)));
+                } else {
+                    glVertexAttribIPointer(attr.location, size, type,
+                                          static_cast<GLsizei>(stride),
+                                          reinterpret_cast<void*>(static_cast<uintptr_t>(attr.offset)));
+                }
+            }
         }
 
         ~gl_graphics_pipeline() override {

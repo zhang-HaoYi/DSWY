@@ -9,6 +9,8 @@
 
 namespace rhi {
 
+    class texture;
+
     // 渲染后端类型
     enum class backend_type {
         none,
@@ -511,6 +513,44 @@ namespace rhi {
         std::vector<attachment_description> attachments;
         std::vector<subpass_description> subpasses;
     };
+
+    // 帧缓冲区附件描述（T4 反哺：附件化 framebuffer，跨后端统一）
+    struct framebuffer_attachment {
+        texture* tex = nullptr;   // 附加的纹理对象（颜色或深度模板）
+        uint32_t mip_level = 0;
+        uint32_t array_layer = 0;
+    };
+
+    struct framebuffer_create_info {
+        std::vector<framebuffer_attachment> color_attachments;
+        framebuffer_attachment depth_stencil_attachment;
+    };
+
+    // 动态图形状态（T4 反哺：深度/剔除/模板/线宽/点大小运行期覆盖）
+    // 每个字段独立可选：仅被设置的字段覆盖管线创建时的静态预设，其余保持原值。
+    // OpenGL：直接映射 glDepthFunc/glDepthMask/glCullFace/glLineWidth/glPointSize 等。
+    // DX12：合并到当前管线的创建信息后切换对应 PSO（动态状态按状态签名缓存）。
+    // Vulkan：本轮暂不实现（保持编译通过）。
+    struct dynamic_graphics_state {
+        std::optional<depth_stencil_state> depth_stencil;
+        std::optional<cull_mode> cull_mode_;
+        std::optional<front_face> front_face_;
+        std::optional<polygon_mode> polygon_mode_;
+        std::optional<float> line_width;
+        std::optional<float> point_size;
+
+        bool empty() const {
+            return !depth_stencil && !cull_mode_ && !front_face_ &&
+                   !polygon_mode_ && !line_width && !point_size;
+        }
+    };
+
+    // 跨后端图形 uniform 地址约定（T4 反哺）：
+    //   OpenGL: location 为 glGetUniformLocation 返回值（device::get_uniform_location 查询）。
+    //   DX12:   location 为根参数 0（b0 根常量块）内的 32 位浮点偏移；
+    //           matrix4f 占 16 槽、vec4 占 4 槽、float/int 占 1 槽。
+    constexpr uint32_t k_graphics_root_constant_param = 0;
+    constexpr uint32_t k_graphics_root_constant_float_capacity = 40;
 
     // 操作符重载
     inline buffer_usage operator|(buffer_usage a, buffer_usage b) {

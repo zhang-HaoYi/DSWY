@@ -84,6 +84,13 @@ if(OpenCV_FOUND)
     # 库内编入 stub TU 提供同名符号，两种构建下本目标都能编译并软跳过。
     # RealSenseCamera 不触达 RHI，故无需像上面两个 demo 那样补链 GLEW/WHOLE_ARCHIVE。
     mylib_add_simple_test(test_cv_realsense_camera    CV debug_test)
+    # T1 取证加固：CameraBase 采集线程异常不静默、异常路径清 m_loop_active 防 stop() 自旋
+    mylib_add_executable(
+        NAME test_camera_base_loop
+        SOURCES camera/test_camera_base_loop.cpp
+        DEPENDS CV debug_test
+    )
+    add_test(NAME test_camera_base_loop COMMAND test_camera_base_loop)
     # --- T-C1 标定数据结构扩展纯函数测试：只构造 stereo_calibration POD 与调
     # disparity_to_meters 纯函数，不开相机、不建 GL 上下文；链接方式与
     # test_cv_realsense_camera 相同（mylib_CV 传递依赖），不额外补链 RHI。

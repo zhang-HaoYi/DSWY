@@ -42,7 +42,7 @@
 #include "UI/Window/core/ui_types.h"
 
 // 纯几何真值（生产路径与测试共用同一份实现，避免"测试另写一套逻辑"的假绿）
-#include "../../src/ui_rhi/ui_rhi_draw_state.h"
+#include "../../src/UI/rhi/ui_rhi_draw_state.h"
 
 namespace {
 

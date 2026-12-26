@@ -1,7 +1,7 @@
 # rhi_ui_texture_impl 模块手册
 
 > 模块文件：include/UI/Window/backend/rhi/rhi_ui_texture_impl.h
-> 实现文件：src/ui_rhi/rhi_ui_texture_impl.cpp
+> 实现文件：src/UI/rhi/rhi_ui_texture_impl.cpp
 > 职责：RHI 后端的 ui_texture 实现，统一文件加载、像素创建、GL 纹理包装与 RHI 纹理托管
 > 交叉链接：[rhi_ui_device.md §4](rhi_ui_device.md)、[glyph_atlas.md §4](glyph_atlas.md)、[../../core/ui_renderer.md §4](../../core/ui_renderer.md)
 

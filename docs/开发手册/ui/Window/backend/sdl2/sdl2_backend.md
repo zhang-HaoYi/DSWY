@@ -21,7 +21,7 @@ sdl2_backend.h 是 SDL2 后端的伞头加注册器。包含它即引入 SDL2 �
 
 ## 1 模块定位
 
-把 SDL2 后端接到注册表的胶水层。构建目标 mylib_ui_sdl2 使用的是 src/ui_sdl2/sdl2_backend_register.cpp，该 .cpp 内容与本头文件的注册器一致，是链接场景下的注册载体；本头文件则给直接 include 的场景提供同样的静态注册。
+把 SDL2 后端接到注册表的胶水层。构建目标 mylib_ui_sdl2 使用的是 src/UI/sdl2/sdl2_backend_register.cpp，该 .cpp 内容与本头文件的注册器一致，是链接场景下的注册载体；本头文件则给直接 include 的场景提供同样的静态注册。
 
 ## 2 引入方式与依赖
 
@@ -46,7 +46,7 @@ detail 命名空间内：`s_sdl2_backend_registered`（static bool，注册守�
 
 sdl2_backend_register 的构造调用 register_backend(ui_backend_type::sdl2, 上下文创建器, 设备创建器)。上下文创建器返回 make_unique<sdl2_context>()；设备创建器直接 throw ui_error("sdl2_device requires SDL_Renderer, use sdl2_context instead")。原因是 sdl2_device 的构造需要 SDL_Renderer，而渲染器由窗口与上下文链路创建，无法凭空提供。
 
-守卫 s_sdl2_backend_registered 是 static bool，作用域是单个翻译单元。多个 .cpp 各自包含本头时，注册会执行多次（同键覆盖，结果一致）。src/ui_sdl2/sdl2_backend_register.cpp 里的同名注册器是链接库场景的权威版本，注释要求 WHOLE_ARCHIVE 链接选项保证静态对象被初始化。
+守卫 s_sdl2_backend_registered 是 static bool，作用域是单个翻译单元。多个 .cpp 各自包含本头时，注册会执行多次（同键覆盖，结果一致）。src/UI/sdl2/sdl2_backend_register.cpp 里的同名注册器是链接库场景的权威版本，注释要求 WHOLE_ARCHIVE 链接选项保证静态对象被初始化。
 
 ## 6 旧版兼容接口
 

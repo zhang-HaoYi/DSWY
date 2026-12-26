@@ -91,59 +91,6 @@ namespace opengl {
         render_pass_create_info m_create_info;
     };
 
-    // OpenGL帧缓冲区实现
-    class gl_framebuffer : public framebuffer {
-    public:
-        gl_framebuffer([[maybe_unused]] render_pass* render_pass, extents2d extents)
-            : m_extents(extents), m_fbo_id(0) {
-            
-            gl_post([&] { glGenFramebuffers(1, &m_fbo_id); });
-            if (m_fbo_id == 0) {
-                throw rhi_error("创建OpenGL帧缓冲区失败");
-            }
-
-            print(MES::_log, "<OpenGL_Framebuffer> 创建帧缓冲区: ID=" + std::to_string(m_fbo_id) +
-                            ", 大小=" + std::to_string(extents.width) + "x" + std::to_string(extents.height));
-        }
-
-        ~gl_framebuffer() override {
-            if (m_fbo_id != 0) {
-                gl_post([&] { glDeleteFramebuffers(1, &m_fbo_id); });
-                print(MES::_log, "<OpenGL_Framebuffer> 销毁帧缓冲区: ID=" + std::to_string(m_fbo_id));
-            }
-        }
-
-        extents2d get_extents() const override {
-            return m_extents;
-        }
-
-        void bind() const {
-            gl_post([&] { glBindFramebuffer(GL_FRAMEBUFFER, m_fbo_id); });
-        }
-
-        static void unbind() {
-            gl_post([] { glBindFramebuffer(GL_FRAMEBUFFER, 0); });
-        }
-
-        void attach_texture(GLenum attachment, gl_texture* texture, uint32_t level = 0) {
-            // 整段投递（含 bind/unbind），绑定自洽。
-            gl_post([&] {
-                glBindFramebuffer(GL_FRAMEBUFFER, m_fbo_id);
-                glFramebufferTexture2D(GL_FRAMEBUFFER, attachment, 
-                                       texture->get_gl_target(), texture->get_gl_texture(), level);
-                glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            });
-        }
-
-        GLuint get_fbo() const {
-            return m_fbo_id;
-        }
-
-    private:
-        extents2d m_extents;
-        GLuint m_fbo_id;
-    };
-
     // OpenGL交换链实现
     class gl_swapchain : public swapchain {
     public:
@@ -346,6 +293,14 @@ namespace opengl {
             extents2d extents
         ) override {
             return std::make_unique<gl_framebuffer>(render_pass, extents);
+        }
+
+        std::unique_ptr<framebuffer> create_framebuffer(
+            render_pass* render_pass,
+            extents2d extents,
+            const framebuffer_create_info& create_info
+        ) override {
+            return std::make_unique<gl_framebuffer>(render_pass, extents, create_info);
         }
 
         backend_type get_backend_type() const override {

@@ -1,8 +1,8 @@
 # property_grid 手册
 
-> 模块文件：`include/UI/Window/control/model/property_grid.h`（声明）+ `src/ui_core/property_grid.cpp`（核心逻辑）+ `src/ui_core/property_grid_render.cpp`（绘制与编辑器布局）
+> 模块文件：`include/UI/Window/control/model/property_grid.h`（声明）+ `src/UI/core/property_grid.cpp`（核心逻辑）+ `src/UI/core/property_grid_render.cpp`（绘制与编辑器布局）
 > 职责：rviz Displays 风格的通用属性表格/属性树：分组行 + 展开折叠 + 六种值列行内控件 + 底部 Add/Duplicate/Remove/Rename 按钮组
-> 交叉链接：[base.md](../base.md)、[tree_view.md](./tree_view.md)、[checkbox.md](./checkbox.md)、[dropdown.md](./dropdown.md)、[color_picker.md](./color_picker.md)、[text_input 文本输入](../../../../../include/UI/Window/control/text_input.h)、[scene.md](../../scene.md)
+> 交叉链接：[base.md](../base.md)、[tree_view.md](./tree_view.md)、[checkbox.md](./checkbox.md)、[dropdown.md](./dropdown.md)、[color_picker.md](./color_picker.md)、[text_input 文本输入](../../../../../../include/UI/Window/control/text_input.h)、[scene.md](../../scene.md)
 > API 设计定稿：`%TEMP%/dsh-checkpoints/s-9d827f1287/T2-property-grid-api-design.md`（本页 §4 签名与头文件逐字一致）
 
 - [1 模块定位](#1-模块定位)
@@ -33,7 +33,7 @@
 
 - **依赖**：`control/base.h`、`core/ui_renderer.h`、`core/ui_event.h`、`core/font_manager.h`、`theme.h`、`utils/color.h`，以及库内既有控件 `checkbox.h` / `dropdown.h` / `button.h` / `color_picker.h` / `control/text_input.h`。
 - **零新第三方依赖**：颜色选择器直接复用库内 `color_picker`；箭头/步进三角用 `draw_line` 拼（库内无 `draw_triangle` 原语）。
-- **实现落位**：与既有控件（`scroll_list`/`tree_view` 等纯头文件实现）不同，本控件方法体在 `src/ui_core/*.cpp`，由 `mylib_ui_core` 编译（已登记进 `src/ui_core/CMakeLists.txt`）。
+- **实现落位**：与既有控件（`scroll_list`/`tree_view` 等纯头文件实现）不同，本控件方法体在 `src/UI/core/*.cpp`，由 `mylib_ui_core` 编译（已登记进 `src/UI/core/CMakeLists.txt`）。
 - **注册**：`control_type::property_grid` 枚举已加入 `core/ui_types.h`（位于 `custom` 前），`scene::ensure_builtin_controls()` 已注册工厂 → 可直接 `scene::add_control_model<property_grid>()`。
 - `dropdown` 的工厂注册在 `scene.h` 中仍被注释（"暂时移除"），但本控件**直接构造 dropdown 实例**，不经 `factory_registry`，不受影响。
 - **挂载方式**：必须作为**顶层 scene 控件**（见 §8 FAQ-2）。
@@ -145,7 +145,7 @@
 | `static constexpr control_type get_static_type()` | 返回 `control_type::property_grid` |
 | `static control_base* create()` | 工厂入口（`factory_impl<property_grid>` 使用） |
 | `property_grid();` | 构造：默认 `bounds(0,0,320,240)`，建四个按钮并绑定 `invoke_action` |
-| `~property_grid() override;` | 析构（`src/ui_core/property_grid.cpp`） |
+| `~property_grid() override;` | 析构（`src/UI/core/property_grid.cpp`） |
 | `control_type get_type() const override` | 返回 `control_type::property_grid` |
 
 #### 4.2 行数据管理
@@ -289,7 +289,7 @@
 
 顺序（**弹层必须在 `pop_scissor` 之后画**，否则被自身滚动裁剪切掉）：
 
-1. 背景 `draw_rect(bounds_, pal.surface, pal.outline_variant, 1)`。**（2026-11-28 根因修复：此处原有的 `renderer->flush()` 补丁已移除）** 历史成因：该后端把顶点攒批、**flush 时**才套用当时的 scissor，于是背景 quad 会拖到第 3 步行区 `push_scissor(content)` 之后才随 `draw_text` 冲刷、被裁到 `content` 底边（实测 grid bounds 底 770 / content 底 736，背景只画到 736），工具栏条 (736..770) 落在未绘制的窗口清屏色上。根因已改在渲染器侧（裁剪改为**记录期**生效，切换裁剪前先冲刷在途顶点），见 [../backend/rhi/rhi_ui_renderer.md §5.1](../../../backend/rhi/rhi_ui_renderer.md)。**控件不再需要为渲染器的批处理时机做任何规避。**
+1. 背景 `draw_rect(bounds_, pal.surface, pal.outline_variant, 1)`。**（2026-11-28 根因修复：此处原有的 `renderer->flush()` 补丁已移除）** 历史成因：该后端把顶点攒批、**flush 时**才套用当时的 scissor，于是背景 quad 会拖到第 3 步行区 `push_scissor(content)` 之后才随 `draw_text` 冲刷、被裁到 `content` 底边（实测 grid bounds 底 770 / content 底 736，背景只画到 736），工具栏条 (736..770) 落在未绘制的窗口清屏色上。根因已改在渲染器侧（裁剪改为**记录期**生效，切换裁剪前先冲刷在途顶点），见 [../../backend/rhi/rhi_ui_renderer.md §5.1](../../backend/rhi/rhi_ui_renderer.md)。**控件不再需要为渲染器的批处理时机做任何规避。**
 2. `layout_editors()`：按可见列表摆放各编辑器 bounds（懒创建）、按 `enabled/readonly` 改编辑器配色。**`dropdown` 配色口径：暗底浅字**（人工验收 ⑥，任何状态都清晰可见）——
 
    | 状态 | bg | text / arrow | border | 弹层 popup / border | 弹层 hover / selected / selected_text |
@@ -307,7 +307,7 @@
 4. `pop_scissor()`。
 5. 纵向滚动条（照 `scroll_list.h:292-307`：右缘内侧 8px 槽、轨道 4px、滑块高 ≥20）。**横向滚动条本轮不做**（P2）。
 6. **弹层**：取色器面板（行下方，空间不足翻到上方）与展开中的 `dropdown` 弹出列表，均在 `pop_scissor` **之后**绘制。
-7. 底部工具栏：**只绘制 `button_visible_` 为真的按钮**（几何按可见按钮均分），bounds / 使能 / 配色统一在 `layout_editors()` 设置（`button::render` 对 `disabled` 不换色，R4，故由网格改）。**配色口径：暗底浅字**（人工测试修正）——可用 `normal #2B3540 / hover #37444F / press #41525F / text #E9F0F6 / border #4A5763`，禁用 `normal/hover/press #222930 / text #8593A0 / border #333C45`，变体固定 `outlined` 带 1px 边框；这样在任何底色（含深色清屏底）上文字都清晰可读。**（2026-11-28 根因修复：此处原有的「每个按钮绘制前先 `draw_rect` 画同色底衬」双保险已移除）** 历史成因：`button` 的圆角填充路径在本后端大面积缺墨（SDF 片元覆盖率方向写反），工具栏条改归网格白底后无底衬则浅字压白底不可读。根因已改在渲染器侧（圆角填充几何重写 + 覆盖率修正），见 [../backend/rhi/rhi_ui_renderer.md §5.2](../../../backend/rhi/rhi_ui_renderer.md)。实测按钮底色 `#2B3540` 占按钮矩形 94.2%，文字 `#E9F0F6` 对比度 **10.83:1**。
+7. 底部工具栏：**只绘制 `button_visible_` 为真的按钮**（几何按可见按钮均分），bounds / 使能 / 配色统一在 `layout_editors()` 设置（`button::render` 对 `disabled` 不换色，R4，故由网格改）。**配色口径：暗底浅字**（人工测试修正）——可用 `normal #2B3540 / hover #37444F / press #41525F / text #E9F0F6 / border #4A5763`，禁用 `normal/hover/press #222930 / text #8593A0 / border #333C45`，变体固定 `outlined` 带 1px 边框；这样在任何底色（含深色清屏底）上文字都清晰可读。**（2026-11-28 根因修复：此处原有的「每个按钮绘制前先 `draw_rect` 画同色底衬」双保险已移除）** 历史成因：`button` 的圆角填充路径在本后端大面积缺墨（SDF 片元覆盖率方向写反），工具栏条改归网格白底后无底衬则浅字压白底不可读。根因已改在渲染器侧（圆角填充几何重写 + 覆盖率修正），见 [../../backend/rhi/rhi_ui_renderer.md §5.2](../../backend/rhi/rhi_ui_renderer.md)。实测按钮底色 `#2B3540` 占按钮矩形 94.2%，文字 `#E9F0F6` 对比度 **10.83:1**。
 
 ### 5.3 事件契约 `handle_event(ui_event&)`
 

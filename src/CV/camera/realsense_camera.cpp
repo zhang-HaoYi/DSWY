@@ -18,8 +18,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <future>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -45,6 +49,14 @@ constexpr int k_default_fps = 30;
 // 设备掉线或某路流已死，交给上层按"采集失败"重试（基类 10ms 后重试），
 // 不用无限等待把采集线程钉死在 SDK 里。
 constexpr unsigned int k_wait_timeout_ms = 5000;
+
+// 设备枚举超时（ms）：rs2::context 构造与 query_devices() 在 USB/驱动异常或被其他
+// 进程独占时会无界阻塞（质量轮实测节点停在「线程池已初始化」后、
+// test_cv_realsense_camera.exe 挂起在同一调用）。口径参照 include/CV/camera/camera_base.h
+// 的 k_probe_timeout_ms 与 probe_index_with_timeout：独立工作线程持自己的 rs2::context，
+// 主线程有界等待；超时打 [ERR] 并返回空列表让调用方 failfast，绝不继续构造 rs2::context。
+// 可按现场 USB 枚举耗时调整本常量（3000–5000ms 建议区间）。
+constexpr int k_enum_timeout_ms = 4000;
 
 // 预览四面板：每格 320x240，画布 2x2 = 640x480。三张图源分辨率可能不同
 // （对齐开启时深度等于彩色分辨率，红外始终保持红外分辨率），故一律 resize
@@ -170,11 +182,12 @@ void copy_y8(const rs2::video_frame& frame, cv::Mat& output) {
     const int width = frame.get_width();
     const int height = frame.get_height();
     const int stride = frame.get_stride_in_bytes();
-    if (width <= 0 || height <= 0 || stride < width) {
+    const void* data = frame.get_data();
+    if (width <= 0 || height <= 0 || stride < width || data == nullptr) {
         output.release();
         return;
     }
-    const cv::Mat view(height, width, CV_8UC1, const_cast<void*>(frame.get_data()),
+    const cv::Mat view(height, width, CV_8UC1, const_cast<void*>(data),
                        static_cast<size_t>(stride));
     view.copyTo(output);
 }
@@ -184,11 +197,15 @@ void copy_bgr8(const rs2::video_frame& frame, cv::Mat& output) {
     const int width = frame.get_width();
     const int height = frame.get_height();
     const int stride = frame.get_stride_in_bytes();
-    if (width <= 0 || height <= 0 || stride < width * 3) {
+    const void* data = frame.get_data();
+    // 用 int64 计算每字节宽，防止异常帧宽导致 width * 3 溢出绕回小值
+    if (width <= 0 || height <= 0 ||
+        static_cast<std::int64_t>(stride) < static_cast<std::int64_t>(width) * 3 ||
+        data == nullptr) {
         output.release();
         return;
     }
-    const cv::Mat view(height, width, CV_8UC3, const_cast<void*>(frame.get_data()),
+    const cv::Mat view(height, width, CV_8UC3, const_cast<void*>(data),
                        static_cast<size_t>(stride));
     view.copyTo(output);
 }
@@ -199,11 +216,14 @@ void copy_depth_meters(const rs2::depth_frame& frame, float depth_scale, cv::Mat
     const int width = frame.get_width();
     const int height = frame.get_height();
     const int stride = frame.get_stride_in_bytes();
-    if (width <= 0 || height <= 0 || stride < width * 2) {
+    const void* data = frame.get_data();
+    if (width <= 0 || height <= 0 || depth_scale <= 0.0f ||
+        static_cast<std::int64_t>(stride) < static_cast<std::int64_t>(width) * 2 ||
+        data == nullptr) {
         output.release();
         return;
     }
-    const cv::Mat view(height, width, CV_16U, const_cast<void*>(frame.get_data()),
+    const cv::Mat view(height, width, CV_16U, const_cast<void*>(data),
                        static_cast<size_t>(stride));
     view.convertTo(output, CV_32FC1, static_cast<double>(depth_scale));
 }
@@ -309,24 +329,62 @@ struct RealSenseCamera::impl {
 // ==================== 设备枚举 ====================
 
 std::vector<std::string> enumerate_realsense_devices() {
-    std::vector<std::string> serials;
-    try {
-        rs2::context context;
-        for (auto&& device : context.query_devices()) {
-            // 不支持序列号的设备用空串占位：跳过会让索引塌缩，调用方传的
-            // device_id 与实际设备错位，比报错更难排查
-            if (device.supports(RS2_CAMERA_INFO_SERIAL_NUMBER)) {
-                serials.emplace_back(device.get_info(RS2_CAMERA_INFO_SERIAL_NUMBER));
-            } else {
-                serials.emplace_back();
+    const auto started = std::chrono::steady_clock::now();
+    print(MES::_inf, "<RealSenseCamera> [stage] 枚举设备进入（独立工作线程，超时 {}ms）",
+          k_enum_timeout_ms);
+
+    // shared_ptr 保证主线程超时返回后，后台线程仍持有的 promise/结果对象存活，
+    // 不共享任何主线程栈对象；禁止 std::async（future 析构会阻塞，超时保护失效）。
+    auto serials_out = std::make_shared<std::vector<std::string>>();
+    auto done = std::make_shared<std::promise<bool>>();
+    std::future<bool> fut = done->get_future();
+
+    std::thread([serials_out, done]() {
+        // 线程入口整体兜底：异常逃逸出 std::thread 会触发 std::terminate 崩进程
+        try {
+            rs2::context context;   // 仅属于本工作线程：主线程超时后不接触它
+            for (auto&& device : context.query_devices()) {
+                // 不支持序列号的设备用空串占位：跳过会让索引塌缩，调用方传的
+                // device_id 与实际设备错位，比报错更难排查
+                if (device.supports(RS2_CAMERA_INFO_SERIAL_NUMBER)) {
+                    serials_out->emplace_back(device.get_info(RS2_CAMERA_INFO_SERIAL_NUMBER));
+                } else {
+                    serials_out->emplace_back();
+                }
             }
+            try { done->set_value(true); } catch (...) {}  // 已超时弃用的 promise 会抛
+        } catch (const rs2::error& e) {
+            // SDK 未初始化/驱动异常：按"无设备"处理，由调用方决定提示文案
+            print(MES::_war, "<RealSenseCamera> 枚举设备时 SDK 报错: {}", e.what());
+            serials_out->clear();
+            try { done->set_value(false); } catch (...) {}
+        } catch (const std::exception& e) {
+            print(MES::_war, "<RealSenseCamera> 枚举设备时异常: {}", e.what());
+            serials_out->clear();
+            try { done->set_value(false); } catch (...) {}
+        } catch (...) {
+            print(MES::_war, "<RealSenseCamera> 枚举设备时未知异常");
+            serials_out->clear();
+            try { done->set_value(false); } catch (...) {}
         }
-    } catch (const rs2::error& e) {
-        // SDK 未初始化/驱动异常：按"无设备"处理，由调用方决定提示文案
-        print(MES::_war, "<RealSenseCamera> 枚举设备时 SDK 报错: {}", e.what());
-        serials.clear();
+    }).detach();
+
+    if (fut.wait_for(std::chrono::milliseconds(k_enum_timeout_ms)) != std::future_status::ready) {
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        print(MES::_err,
+              "<RealSenseCamera> [ERR] 枚举设备超时（上限 {}ms，实测 {}ms）："
+              "rs2::context/query_devices 无响应；请检查 USB3 连接与 RealSense 驱动，"
+              "或关闭其他占用相机的进程。返回空列表让调用方 failfast，主流程不再构造 rs2::context",
+              k_enum_timeout_ms, elapsed_ms);
+        return {};
     }
-    return serials;
+    (void)fut.get();
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    print(MES::_inf, "<RealSenseCamera> [stage] 枚举设备完成: {} 台，耗时 {}ms",
+          serials_out->size(), elapsed_ms);
+    return *serials_out;
 }
 
 // ==================== 构造 / 析构 ====================
@@ -506,6 +564,28 @@ bool RealSenseCamera::init(const std::string& serial, int fps, bool show) {
             m_impl_->started_ = false;
         }
         return false;
+    } catch (const std::exception& e) {
+        print(MES::_err, "<RealSenseCamera> 初始化时非 SDK 异常: {}", e.what());
+        if (started && m_impl_) {
+            try {
+                m_impl_->pipeline_.stop();
+            } catch (...) {
+                // 回滚停止不允许抛
+            }
+            m_impl_->started_ = false;
+        }
+        return false;
+    } catch (...) {
+        print(MES::_err, "<RealSenseCamera> 初始化时未知异常");
+        if (started && m_impl_) {
+            try {
+                m_impl_->pipeline_.stop();
+            } catch (...) {
+                // 回滚停止不允许抛
+            }
+            m_impl_->started_ = false;
+        }
+        return false;
     }
 
     // ---------- 8 基类状态落位 ----------
@@ -657,6 +737,15 @@ bool RealSenseCamera::cap_ture_frame(cv::Mat& color, cv::Mat& depth) {
         align_enabled = m_impl_->align_enabled_;
     }
 
+    // 沿用原有去重口径：frame_error_logged_ 首次故障打一条，本帧成功即复位。
+    // 异常文本包含阶段名，方便从子进程日志文件定位卡死/崩溃发生在取帧还是拷贝链。
+    auto log_once = [this](const std::string& message) {
+        std::lock_guard<std::mutex> lock(m_state_mutex_);
+        if (!m_impl_ || m_impl_->frame_error_logged_) return;
+        m_impl_->frame_error_logged_ = true;
+        print(MES::_war, "<RealSenseCamera> {}（后续同类故障不再重复打印）", message);
+    };
+
     rs2::frameset frames;
     try {
         // 取一帧时间同步的帧集：四路流各一帧。超时抛 rs2::error，按采集失败返回，
@@ -669,51 +758,81 @@ bool RealSenseCamera::cap_ture_frame(cv::Mat& color, cv::Mat& depth) {
             frames = m_impl_->aligner_.process(frames);
         }
     } catch (const rs2::error& e) {
-        std::lock_guard<std::mutex> lock(m_state_mutex_);
-        if (!m_impl_->frame_error_logged_) {
-            m_impl_->frame_error_logged_ = true;
-            print(MES::_war, "<RealSenseCamera> 取帧失败（后续同类故障不再重复打印）: {}", e.what());
+        log_once("取帧失败: " + std::string(e.what()));
+        return false;
+    } catch (const std::exception& e) {
+        log_once("取帧阶段异常: " + std::string(e.what()));
+        return false;
+    } catch (...) {
+        log_once("取帧阶段未知异常");
+        return false;
+    }
+
+    // 拆帧、空帧校验与拷贝链整体纳入异常防护：get_*_frame / cv::Mat 构造与拷贝
+    // 都可能抛 rs2::error 或 cv::Exception，异常逃出采集线程会直接终止进程。
+    try {
+        const rs2::video_frame color_frame = frames.get_color_frame();
+        const rs2::depth_frame depth_frame = frames.get_depth_frame();
+        const rs2::video_frame ir_left_frame = frames.get_infrared_frame(1);
+        const rs2::video_frame ir_right_frame = frames.get_infrared_frame(2);
+
+        // 四路必须齐全才算有效帧：少任何一路都返回失败，不静默降级成"只有彩色"
+        if (!color_frame || !depth_frame || !ir_left_frame || !ir_right_frame) {
+            char b[160];
+            std::snprintf(b, sizeof(b),
+                          "帧集缺流（彩色 %s 深度 %s 左红外 %s 右红外 %s）",
+                          color_frame ? "有" : "缺", depth_frame ? "有" : "缺",
+                          ir_left_frame ? "有" : "缺", ir_right_frame ? "有" : "缺");
+            log_once(b);
+            return false;
         }
-        return false;
-    }
 
-    const rs2::video_frame color_frame = frames.get_color_frame();
-    const rs2::depth_frame depth_frame = frames.get_depth_frame();
-    const rs2::video_frame ir_left_frame = frames.get_infrared_frame(1);
-    const rs2::video_frame ir_right_frame = frames.get_infrared_frame(2);
-
-    // 四路必须齐全才算有效帧：少任何一路都返回失败，不静默降级成"只有彩色"
-    if (!color_frame || !depth_frame || !ir_left_frame || !ir_right_frame) {
-        std::lock_guard<std::mutex> lock(m_state_mutex_);
-        if (!m_impl_->frame_error_logged_) {
-            m_impl_->frame_error_logged_ = true;
-            print(MES::_war, "<RealSenseCamera> 帧集缺流（彩色 {} 深度 {} 左红外 {} 右红外 {}），后续同类故障不再重复打印",
-                  color_frame ? "有" : "缺", depth_frame ? "有" : "缺",
-                  ir_left_frame ? "有" : "缺", ir_right_frame ? "有" : "缺");
+        cv::Mat color_mat;
+        cv::Mat depth_mat;
+        cv::Mat ir_left_mat;
+        cv::Mat ir_right_mat;
+        copy_bgr8(color_frame, color_mat);
+        copy_depth_meters(depth_frame, m_impl_->depth_scale_, depth_mat);
+        copy_y8(ir_left_frame, ir_left_mat);
+        copy_y8(ir_right_frame, ir_right_mat);
+        if (color_mat.empty() || depth_mat.empty() || ir_left_mat.empty() || ir_right_mat.empty()) {
+            log_once("帧数据拷贝得到空图或非法尺寸（彩色/深度/左红外/右红外）");
+            return false;
         }
-        return false;
-    }
+        // 尺寸与像素格式防护：防止 SDK 降档或异常 stride 把错误口径交给发送定时器
+        if (color_mat.type() != CV_8UC3 || depth_mat.type() != CV_32FC1 ||
+            ir_left_mat.type() != CV_8UC1 || ir_right_mat.type() != CV_8UC1) {
+            log_once("帧数据格式异常（期望彩色 CV_8UC3 / 深度 CV_32FC1 / 红外 CV_8UC1）");
+            return false;
+        }
+        if (align_enabled &&
+            (color_mat.cols != depth_mat.cols || color_mat.rows != depth_mat.rows)) {
+            log_once("对齐开启但深度尺寸与彩色不一致");
+            return false;
+        }
+        // 红外两路坐标系与彩色不同，尺寸可独立（见手册 §3.1），不做同尺寸假设。
 
-    cv::Mat color_mat;
-    cv::Mat depth_mat;
-    cv::Mat ir_left_mat;
-    cv::Mat ir_right_mat;
-    copy_bgr8(color_frame, color_mat);
-    copy_depth_meters(depth_frame, m_impl_->depth_scale_, depth_mat);
-    copy_y8(ir_left_frame, ir_left_mat);
-    copy_y8(ir_right_frame, ir_right_mat);
-    if (color_mat.empty() || depth_mat.empty() || ir_left_mat.empty() || ir_right_mat.empty()) {
+        // 彩色与深度交给基类换入 m_color_image / m_depth_image（基类负责加锁 swap），
+        // 这里只交出局部 Mat。红外两路没有基类缓存位，写本类自己的成员缓存。
+        color = std::move(color_mat);
+        depth = std::move(depth_mat);
+        {
+            std::lock_guard<std::mutex> lock(m_ir_mutex_);
+            m_ir_left_image_ = std::move(ir_left_mat);
+            m_ir_right_image_ = std::move(ir_right_mat);
+        }
+    } catch (const rs2::error& e) {
+        log_once("拆帧/拷贝阶段 SDK 报错: " + std::string(e.what()));
         return false;
-    }
-
-    // 彩色与深度交给基类换入 m_color_image / m_depth_image（基类负责加锁 swap），
-    // 这里只交出局部 Mat。红外两路没有基类缓存位，写本类自己的成员缓存。
-    color = std::move(color_mat);
-    depth = std::move(depth_mat);
-    {
-        std::lock_guard<std::mutex> lock(m_ir_mutex_);
-        m_ir_left_image_ = std::move(ir_left_mat);
-        m_ir_right_image_ = std::move(ir_right_mat);
+    } catch (const cv::Exception& e) {
+        log_once("拷贝阶段 OpenCV 报错: " + std::string(e.what()));
+        return false;
+    } catch (const std::exception& e) {
+        log_once("拆帧/拷贝阶段异常: " + std::string(e.what()));
+        return false;
+    } catch (...) {
+        log_once("拆帧/拷贝阶段未知异常");
+        return false;
     }
 
     // 本帧成功即复位故障日志开关，下次再出故障重新打一条

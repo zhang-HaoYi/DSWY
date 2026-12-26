@@ -110,26 +110,6 @@ namespace directx12 {
         render_pass_create_info m_create_info;
     };
 
-    class dx12_framebuffer : public framebuffer {
-    public:
-        dx12_framebuffer([[maybe_unused]] render_pass* render_pass, extents2d extents)
-            : m_extents(extents) {
-            print(MES::_log, "<DX12_Framebuffer> 创建帧缓冲区: 大小=" + 
-                            std::to_string(extents.width) + "x" + std::to_string(extents.height));
-        }
-
-        ~dx12_framebuffer() override {
-            print(MES::_log, "<DX12_Framebuffer> 销毁帧缓冲区");
-        }
-
-        extents2d get_extents() const override {
-            return m_extents;
-        }
-
-    private:
-        extents2d m_extents;
-    };
-
     class dx12_swapchain : public swapchain {
     public:
         dx12_swapchain(dx12_context* context, void* window_handle, extents2d extents)
@@ -495,6 +475,14 @@ namespace directx12 {
             extents2d extents
         ) override {
             return std::make_unique<dx12_framebuffer>(render_pass, extents);
+        }
+
+        std::unique_ptr<framebuffer> create_framebuffer(
+            render_pass* render_pass,
+            extents2d extents,
+            const framebuffer_create_info& create_info
+        ) override {
+            return std::make_unique<dx12_framebuffer>(render_pass, extents, create_info);
         }
 
         backend_type get_backend_type() const override {

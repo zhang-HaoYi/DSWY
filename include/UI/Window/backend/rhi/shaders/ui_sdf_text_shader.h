@@ -23,6 +23,7 @@ in vec2 v_tex_coord;
 in vec4 v_color;
 
 uniform sampler2D u_texture;
+uniform vec4 u_color;
 uniform float u_sdf_scale;  // SDF 缩放因子（控制清晰度/粗细）
 
 out vec4 frag_color;
@@ -31,7 +32,7 @@ void main() {
     float dist = texture(u_texture, v_tex_coord).a;
     // SDF 渲染：0.5 为边缘，通过 scale 控制粗细
     float alpha = smoothstep(0.5 - u_sdf_scale, 0.5 + u_sdf_scale, dist);
-    frag_color = vec4(v_color.rgb, v_color.a * alpha);
+    frag_color = vec4(u_color.rgb, u_color.a * alpha) * v_color;
 }
 )";
 
@@ -43,13 +44,42 @@ inline std::string ui_sdf_text_combined_glsl() {
 
 // ═══════════════════════════════════════════════════════════════════════════
 // DirectX 12 / HLSL（SM 5.0，原生；顶点复用 k_ui_sdf_vs_hlsl）
+// b0 布局：0..15 u_projection、16..19 u_color、20 u_sdf_scale
 // ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_ui_sdf_text_vs_hlsl = R"(
+cbuffer UISDFTextConstants : register(b0) {
+    row_major float4x4 u_projection;
+    float4 u_color;
+    float  u_sdf_scale;
+    float3 u_pad;
+};
+struct VSInput {
+    float2 position  : POSITION0;
+    float2 tex_coord : TEXCOORD0;
+    float4 color     : COLOR0;
+};
+struct PSInput {
+    float4 position    : SV_Position;
+    float2 tex_coord   : TEXCOORD0;
+    float4 color       : COLOR0;
+};
+PSInput main(VSInput input) {
+    PSInput output;
+    output.position  = mul(u_projection, float4(input.position, 0.0, 1.0));
+    output.tex_coord = input.tex_coord;
+    output.color     = input.color;
+    return output;
+}
+)";
+
 inline const char* k_ui_sdf_text_fs_hlsl = R"(
 Texture2D    u_texture : register(t0);
 SamplerState u_sampler : register(s0);
 
-cbuffer UISDFTextFS : register(b0) {
-    float u_sdf_scale;   // SDF 缩放因子（控制清晰度/粗细）
+cbuffer UISDFTextConstants : register(b0) {
+    row_major float4x4 u_projection;
+    float4 u_color;
+    float  u_sdf_scale;
     float3 u_pad;
 };
 
@@ -62,7 +92,7 @@ struct PSInput {
 float4 main(PSInput input) : SV_Target {
     float dist = u_texture.Sample(u_sampler, input.tex_coord).a;
     float alpha = smoothstep(0.5 - u_sdf_scale, 0.5 + u_sdf_scale, dist);
-    return float4(input.color.rgb, input.color.a * alpha);
+    return float4(u_color.rgb, u_color.a * alpha) * input.color;
 }
 )";
 

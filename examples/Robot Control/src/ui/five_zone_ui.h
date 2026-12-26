@@ -29,6 +29,7 @@
 #include "ros_log.h"
 #include "net/data_source.h"                  // T5：MOCK / REAL 数据源标记
 #include "ui/mock_data.h"
+#include "view/view_format.h"                 // T5：单视图类型
 
 #include <cstdint>
 #include <cstdio>
@@ -56,6 +57,15 @@ public:
     /// 工具栏 Go Home 按钮回调（T5：main 侧接「组播下发 quick_cmd action=go_home」）
     using go_home_handler = std::function<void()>;
     void set_go_home_handler(go_home_handler h) { go_home_handler_ = std::move(h); }
+
+    /// 中央区单视图切换回调（3D / Depth / RGB）
+    using view_mode_handler = std::function<void(view_format::view_kind)>;
+    void set_view_mode_handler(view_mode_handler h) { view_mode_handler_ = std::move(h); }
+
+    /// 人工绑定视图 ↔ 节点回调（kind, node_name, topic）
+    using bind_handler = std::function<void(view_format::view_kind,
+                                            const std::string&, const std::string&)>;
+    void set_bind_handler(bind_handler h) { bind_handler_ = std::move(h); }
 
     /// 中央 3D 视口（窗口坐标，原点左上）—— main 用它刷新视口与取点命中
     ui::rect center_view_rect() const { return center_rect_; }
@@ -163,8 +173,8 @@ public:
         voltage_lbl_ = mk_label(mock::status().voltage, 0x121A22);
 
         // ---------- 左侧页签 ----------
-        const char* left_tabs[3] = {"Basic", "rviz", "Others"};
-        for (int i = 0; i < 3; ++i) {
+        const char* left_tabs[4] = {"Basic", "rviz", "Others", "Nodes"};
+        for (int i = 0; i < 4; ++i) {
             auto* b = scene.add_control_model<button>();
             b->set_text(left_tabs[i]);
             b->set_font_size(14);
@@ -192,12 +202,46 @@ public:
         left_pages_[1].push_back(mk_label("View Settings (mock)"));
         left_pages_[1].push_back(mk_label("Type: Orbit"));
         left_pages_[1].push_back(mk_label("Distance: 12.0"));
-        left_pages_[1].push_back(mk_label("Yaw: 0.200  Pitch: -1.260"));
-        left_pages_[1].push_back(mk_label("Drag: orbit  Wheel: zoom  RMB: pan"));
+        left_pages_[1].push_back(mk_label("Yaw: 0.000  Pitch: -1.260"));
+        left_pages_[1].push_back(mk_label("LMB: pan  Wheel: zoom  Ctrl+LMB: orbit"));
         // 页 2：Others
         left_pages_[2].push_back(mk_label("Other Panels (mock)"));
         left_pages_[2].push_back(mk_label("T4 structure + interaction"));
         left_pages_[2].push_back(mk_label(mock::source_note()));
+
+        // 页 3：Nodes（T5 仿 ROS 节点发现与视图人工绑定）
+        left_pages_[3].push_back(mk_label("Known Nodes (static + mcast)"));
+        nodes_console_ = scene.add_control_model<ui::control::console_output>();
+        nodes_console_->set_show_line_numbers(false);
+        nodes_console_->set_show_timestamp(false);
+        nodes_console_->append("discovering nodes...", ui::control::log_level::info);
+        left_pages_[3].push_back(nodes_console_);
+
+        topic_names_ = {"/robot_control/depth", "/robot_control/image_stereo",
+                        "/robot_control/image_realsense"};
+        node_lbl_ = mk_label("Node: (none)");
+        left_pages_[3].push_back(node_lbl_);
+        node_prev_ = make_bind_button("<", [this] { cycle_index(node_index_, (int)node_names_.size(), -1); });
+        node_next_ = make_bind_button(">", [this] { cycle_index(node_index_, (int)node_names_.size(), +1); });
+        left_pages_[3].push_back(node_prev_);
+        left_pages_[3].push_back(node_next_);
+
+        topic_lbl_ = mk_label("Topic: /robot_control/depth");
+        left_pages_[3].push_back(topic_lbl_);
+        topic_prev_ = make_bind_button("<", [this] { cycle_index(topic_index_, (int)topic_names_.size(), -1); });
+        topic_next_ = make_bind_button(">", [this] { cycle_index(topic_index_, (int)topic_names_.size(), +1); });
+        left_pages_[3].push_back(topic_prev_);
+        left_pages_[3].push_back(topic_next_);
+
+        bind_depth_ = make_bind_button("Bind Depth", [this] { fire_bind(view_format::view_kind::depth); });
+        bind_rgb_   = make_bind_button("Bind RGB",   [this] { fire_bind(view_format::view_kind::rgb); });
+        unbind_     = make_bind_button("Unbind",     [this] { fire_bind(view_format::view_kind::count); });
+        left_pages_[3].push_back(bind_depth_);
+        left_pages_[3].push_back(bind_rgb_);
+        left_pages_[3].push_back(unbind_);
+
+        binding_lbl_ = mk_label("Bindings: none");
+        left_pages_[3].push_back(binding_lbl_);
 
         // ---------- 工具栏（工具 → ui 取点工具状态机，见 set_tool_handler）----------
         const char* tools[6] = {"Move Camera", "Select", "2D Pose Estimate",
@@ -228,6 +272,23 @@ public:
             tool_rects_.push_back(ui::rect());
         }
         set_tool(ui::interaction::pick_tool::move_camera, "Move Camera");
+
+        // 中央区单视图切换（3D / Depth / RGB）
+        const char* view_modes[3] = {"3D View", "Depth", "RGB"};
+        for (int i = 0; i < 3; ++i) {
+            auto* b = scene.add_control_model<button>();
+            b->set_text(view_modes[i]);
+            b->set_font_size(13);
+            b->on_click([this, i] {
+                set_active_view_mode(static_cast<view_format::view_kind>(i));
+                if (view_mode_handler_) {
+                    view_mode_handler_(static_cast<view_format::view_kind>(i));
+                }
+            });
+            view_mode_btns_.push_back(b);
+            view_mode_rects_.push_back(ui::rect());
+        }
+        set_active_view_mode(view_format::view_kind::scene3d);
 
         // ---------- 右侧页签 ----------
         const char* right_tabs[4] = {"Basic Control", "rviz", "Quick Cmds", "Terminal"};
@@ -438,6 +499,13 @@ public:
             tool_btns_[i]->set_bounds(tool_rects_[i]);
             tx += tw + 6;
         }
+        tx += 8;
+        for (size_t i = 0; i < view_mode_btns_.size(); ++i) {
+            const int tw = view_mode_w(i);
+            view_mode_rects_[i] = rect(tx, 74, tw, 26);
+            view_mode_btns_[i]->set_bounds(view_mode_rects_[i]);
+            tx += tw + 6;
+        }
 
         // 面板
         if (left_bg_)  left_bg_->set_bounds(rect(0, body_top, left_w, body_bot - body_top));
@@ -491,9 +559,9 @@ public:
 
     // ===================== 页签切换 =====================
     void set_left_page(int idx) {
-        if (idx < 0 || idx > 2) return;
+        if (idx < 0 || idx > 3) return;
         left_page_ = idx;
-        for (int p = 0; p < 3; ++p) {
+        for (int p = 0; p < 4; ++p) {
             for (auto* c : left_pages_[p]) if (c) c->set_visible(p == left_page_);
         }
         for (size_t i = 0; i < left_tabs_.size(); ++i) {
@@ -601,6 +669,91 @@ public:
         return console_ ? (int)console_->get_line_count() : 0;
     }
 
+    // ===================== T5：单视图切换与节点绑定 =====================
+    void set_active_view_mode(view_format::view_kind kind) {
+        view_mode_ = kind;
+        for (size_t i = 0; i < view_mode_btns_.size(); ++i) {
+            style_tab(view_mode_btns_[i],
+                      static_cast<int>(kind) == static_cast<int>(i));
+        }
+        log("[view] mode -> " + std::string(view_format::view_kind_name(kind)));
+    }
+    view_format::view_kind active_view_mode() const { return view_mode_; }
+    ui::rect view_mode_rect(int i) const {
+        return (i >= 0 && i < static_cast<int>(view_mode_rects_.size()))
+                   ? view_mode_rects_[i] : ui::rect();
+    }
+    ui::rect bind_button_rect(int i) const {
+        auto* b = (i == 0) ? bind_depth_ : ((i == 1) ? bind_rgb_ : unbind_);
+        return b ? b->get_bounds() : ui::rect();
+    }
+    ui::rect node_cycle_rect(int i) const {
+        auto* b = (i == 0) ? node_prev_ : node_next_;
+        return b ? b->get_bounds() : ui::rect();
+    }
+    ui::rect topic_cycle_rect(int i) const {
+        auto* b = (i == 0) ? topic_prev_ : topic_next_;
+        return b ? b->get_bounds() : ui::rect();
+    }
+
+    /// 刷新已知节点清单（静态包 + 运行时发现），同步节点轮选
+    void set_nodes(const std::vector<std::string>& names,
+                   const std::string& detail = std::string()) {
+        const std::string prev = selected_node();
+        node_names_ = names;
+        if (nodes_console_) {
+            nodes_console_->clear();
+            nodes_console_->append("Known Nodes (" + std::to_string(names.size()) + ")",
+                                   ui::control::log_level::info);
+            if (!detail.empty()) {
+                size_t pos = 0;
+                while (pos <= detail.size()) {
+                    const size_t end = detail.find('\n', pos);
+                    const std::string piece = detail.substr(
+                        pos, end == std::string::npos ? end : end - pos);
+                    if (!piece.empty()) {
+                        nodes_console_->append(piece, ui::control::log_level::info);
+                    }
+                    if (end == std::string::npos) break;
+                    pos = end + 1;
+                }
+            }
+            for (const auto& n : names) {
+                nodes_console_->append(" - " + n, ui::control::log_level::info);
+            }
+        }
+        node_index_ = -1;
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (names[i] == prev) { node_index_ = static_cast<int>(i); break; }
+        }
+        if (node_index_ < 0 && !names.empty()) node_index_ = 0;
+        sync_selection();
+    }
+
+    void set_topics(const std::vector<std::string>& topics) {
+        const std::string prev = selected_topic();
+        topic_names_ = topics;
+        topic_index_ = -1;
+        for (size_t i = 0; i < topics.size(); ++i) {
+            if (topics[i] == prev) { topic_index_ = static_cast<int>(i); break; }
+        }
+        if (topic_index_ < 0 && !topics.empty()) topic_index_ = 0;
+        sync_selection();
+    }
+
+    void set_binding_text(const std::string& text) {
+        if (binding_lbl_) binding_lbl_->set_text(text);
+    }
+
+    std::string selected_node() const {
+        return (node_index_ >= 0 && node_index_ < static_cast<int>(node_names_.size()))
+                   ? node_names_[node_index_] : std::string();
+    }
+    std::string selected_topic() const {
+        return (topic_index_ >= 0 && topic_index_ < static_cast<int>(topic_names_.size()))
+                   ? topic_names_[topic_index_] : std::string();
+    }
+
     /// 统一日志：落文件（ros_log）+ 终端页（若已建）
     void log(const std::string& text) {
         log_info(text);
@@ -620,7 +773,7 @@ private:
         // label 手动给暗底规避。
         // 【T5 起】库级缺陷已在 include/UI/Window/control/model/label.h 修复：
         // apply_label_theme 不再回填 bg_color（只回填 text/border 色）。因此下面这行
-        // 规避**不再是必需**，但仍保留 —— 显式暗底让 label 与其所在面板同色，
+        // 规避不再是必需，但仍保留 —— 显式暗底让 label 与其所在面板同色，
         // 视觉与既有截图基线一致（方案硬约束：不为让规避失效而改示例既有行为）。
         l->set_background_color(ui::color::from_hex(bg));
         all_labels_.push_back(l);
@@ -649,6 +802,51 @@ private:
         return widths[i];
     }
 
+    int view_mode_w(int i) const {
+        static const int widths[3] = {76, 64, 56};
+        return widths[i];
+    }
+
+    ui::control::button* make_bind_button(const std::string& text,
+                                          std::function<void()> on_click) {
+        auto* b = scene_->add_control_model<ui::control::button>();
+        b->set_text(text);
+        b->set_font_size(12);
+        b->set_normal_bg(ui::color::from_hex(0x25313D));
+        b->set_hover_bg(ui::color::from_hex(0x31414F));
+        b->set_press_bg(ui::color::from_hex(0x3A5064));
+        b->set_text_color(ui::color::from_hex(0xEAF1F7));
+        b->set_border_color(ui::color::from_hex(0x4A5A6A));
+        b->set_border_width(1);
+        b->on_click([on_click] { on_click(); });
+        return b;
+    }
+
+    static void cycle_index(int& idx, int n, int delta) {
+        if (n <= 0) { idx = -1; return; }
+        idx = (idx + delta + n) % n;
+    }
+
+    void sync_selection() {
+        if (node_lbl_) node_lbl_->set_text("N: " + selected_node());
+        if (topic_lbl_) topic_lbl_->set_text("T: " + selected_topic());
+        log("[bind] selection node=" + selected_node() +
+            " topic=" + selected_topic());
+    }
+
+    void fire_bind(view_format::view_kind kind) {
+        const std::string node = selected_node();
+        const std::string topic = selected_topic();
+        if (kind == view_format::view_kind::count) {
+            log("[bind] unbind all views");
+            if (bind_handler_) bind_handler_(view_format::view_kind::count, node, topic);
+            return;
+        }
+        log("[bind] " + std::string(view_format::view_kind_name(kind)) +
+            " <- " + node + " " + topic);
+        if (bind_handler_) bind_handler_(kind, node, topic);
+    }
+
     int right_tab_w(int i) const {
         static const int widths[4] = {104, 56, 92, 78};   // Basic/rviz/Quick/Terminal
         return widths[i];
@@ -659,6 +857,33 @@ private:
         // 内容从 y=106 起：工具栏占 74..100，label 默认 on_mouse_down 命中即
         // 消费事件（event_handler.h:23），若与工具按钮重叠会吞掉按钮点击。
         int y = 106;
+        if (left_page_ == 3) {
+            const int lx = 10;
+            const int lw = 210;
+            int cy = y;
+            for (auto* c : left_pages_[3]) {
+                if (!c) continue;
+                if (c == nodes_console_) {
+                    c->set_bounds(rect(lx, cy, lw, 190));
+                    cy += 196;
+                } else if (c == node_lbl_ || c == topic_lbl_) {
+                    c->set_bounds(rect(lx, cy, 158, 26));
+                    cy += 30;
+                } else if (c == node_prev_ || c == node_next_ ||
+                           c == topic_prev_ || c == topic_next_) {
+                    const bool first = (c == node_prev_ || c == topic_prev_);
+                    c->set_bounds(rect(lx + (first ? 162 : 188), cy - 30, 24, 26));
+                } else if (c == bind_depth_ || c == bind_rgb_ || c == unbind_) {
+                    const int idx = (c == bind_depth_) ? 0 : (c == bind_rgb_ ? 1 : 2);
+                    c->set_bounds(rect(lx + idx * 70, cy, 66, 26));
+                    if (idx == 2) cy += 32;
+                } else {
+                    c->set_bounds(rect(lx, cy, lw, 24));
+                    cy += 28;
+                }
+            }
+            return;
+        }
         for (auto* c : left_pages_[left_page_]) {
             if (!c) continue;
             c->set_bounds(rect(10, y, 210, 24));
@@ -713,7 +938,7 @@ private:
         return std::string(buf);
     }
 
-    static constexpr const char* kLeftNames[3] = {"Basic", "rviz", "Others"};
+    static constexpr const char* kLeftNames[4] = {"Basic", "rviz", "Others", "Nodes"};
     static constexpr const char* kRightNames[4] = {"Basic Control", "rviz",
                                                    "Quick Cmds", "Terminal"};
 
@@ -742,7 +967,7 @@ private:
     std::vector<ui::rect> right_tab_rects_;
 
     // 页面分组（索引 = 页号；元素为顶层控件，set_visible 切换）
-    std::vector<ui::control::control_base*> left_pages_[3];
+    std::vector<ui::control::control_base*> left_pages_[4];
     std::vector<ui::control::control_base*> right_pages_[4];
 
     // 工具栏
@@ -754,6 +979,29 @@ private:
     ui::control::console_output* console_ = nullptr;
     std::vector<ui::control::button*> quick_btns_;
     std::vector<ui::rect> quick_btn_rects_;
+
+    // ---- T5：单视图切换与节点绑定 ----
+    std::vector<ui::control::button*> view_mode_btns_;
+    std::vector<ui::rect> view_mode_rects_;
+    view_format::view_kind view_mode_ = view_format::view_kind::scene3d;
+    view_mode_handler view_mode_handler_;
+    bind_handler bind_handler_;
+
+    ui::control::console_output* nodes_console_ = nullptr;
+    ui::control::label* node_lbl_ = nullptr;
+    ui::control::label* topic_lbl_ = nullptr;
+    int node_index_ = -1;
+    int topic_index_ = 0;
+    ui::control::button* node_prev_ = nullptr;
+    ui::control::button* node_next_ = nullptr;
+    ui::control::button* topic_prev_ = nullptr;
+    ui::control::button* topic_next_ = nullptr;
+    ui::control::button* bind_depth_ = nullptr;
+    ui::control::button* bind_rgb_ = nullptr;
+    ui::control::button* unbind_ = nullptr;
+    ui::control::label* binding_lbl_ = nullptr;
+    std::vector<std::string> node_names_;
+    std::vector<std::string> topic_names_;
 
     // 底部
     ui::control::label* frame_lbl_ = nullptr;

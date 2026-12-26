@@ -429,7 +429,7 @@ protected:
         // draw_rounded_rect 的填充路径大面积缺墨（SDF 片元覆盖率方向写反，填充区
         // alpha=0，popup_bg=#2B3540 根本没上屏，非悬浮项呈异色 #12124D），②
         // draw_shadow 的多层同尺寸矩形压在弹层内部遮住内容。两处根因已分别修复：
-        // 圆角填充见 src/ui_rhi/rhi_ui_renderer.cpp（几何重写）与
+        // 圆角填充见 src/UI/rhi/rhi_ui_renderer.cpp（几何重写）与
         // include/UI/Window/backend/rhi/shaders/ui_sdf_shader.h（覆盖率）；
         // 阴影改由 draw_shadow 在圆角矩形**外侧**扩边绘制（不再压内部）。
         // 因此这层底衬可以移除，弹层靠自身圆角填充即可正确显色。

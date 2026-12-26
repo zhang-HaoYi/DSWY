@@ -25,6 +25,7 @@
 #include <string>
 #include "rhi/opengl/glew_init.h"
 #include "rhi/opengl/gl_device.h"
+#include "rhi/active_device.h"
 
 #include <debug/test.hpp>
 
@@ -65,6 +66,7 @@ protected:
             if (ready_) {
                 device_ = context_->get_device();
                 ready_ = (device_ != nullptr);
+                if (ready_) rhi::set_active_device(device_.get());
             }
         } catch (const std::exception& e) {
             std::cout << "[rhi 出图探针] GL 上下文初始化异常: " << e.what() << std::endl;
@@ -86,6 +88,10 @@ protected:
             if (!color_tex_) { ready_ = false; return; }
             fbo_ = device_->create_framebuffer(nullptr, rhi::extents2d{kW, kH});
             if (!fbo_) { ready_ = false; return; }
+            rhi::render_pass_create_info rp_info;
+            rp_info.attachments.push_back({});
+            rp_info.attachments[0].format = rhi::texture_format::r8g8b8a8_unorm;
+            render_pass_ = device_->create_render_pass(rp_info);
             auto* gl_fbo = dynamic_cast<rhi::opengl::gl_framebuffer*>(fbo_.get());
             auto* gl_tex = dynamic_cast<rhi::opengl::gl_texture*>(color_tex_.get());
             if (!gl_fbo || !gl_tex) { ready_ = false; return; }
@@ -103,7 +109,9 @@ protected:
 
     void tear_down() override {
         fbo_.reset();
+        render_pass_.reset();
         color_tex_.reset();
+        rhi::set_active_device(nullptr);
         device_.reset();
         if (context_) { context_->shutdown(); context_.reset(); }
     }
@@ -141,6 +149,7 @@ protected:
     std::unique_ptr<rhi::device>             device_;
     std::unique_ptr<rhi::texture>            color_tex_;
     std::unique_ptr<rhi::framebuffer>        fbo_;
+    std::unique_ptr<rhi::render_pass>        render_pass_;
     bool                                     ready_ = false;
 };
 
@@ -160,14 +169,13 @@ DEBUG_TEST_F(gl_fbo_fixture, cross_scissor_draw_not_clipped) {
     glClear(GL_COLOR_BUFFER_BIT);
 
     rhi_ui_renderer r;
-    // 注：initialize(w,h) 走直接 GL 路径；此时设备已存在但**不注入**，
-    //     因为本用例要验的正是 GL 直绘路径的裁剪语义。
-    if (!r.initialize(kW, kH)) {
+    if (!r.initialize(kW, kH, device_.get())) {
         std::cout << "[rhi 出图探针] 渲染器初始化失败，跳过（真空跑）\n";
         ++g_vacuous_case_count;
         rhi::opengl::gl_framebuffer::unbind();
         return;
     }
+    r.set_render_target(render_pass_.get(), fbo_.get());
     r.begin_frame();
 
     // ① 大背景（240x160 @ 20,20），色 = 纯绿。它在 push_scissor **之前**记录。
@@ -261,12 +269,13 @@ DEBUG_TEST_F(gl_fbo_fixture, rounded_fill_pixels_solid) {
     glClear(GL_COLOR_BUFFER_BIT);
 
     rhi_ui_renderer r;
-    if (!r.initialize(kW, kH)) {
+    if (!r.initialize(kW, kH, device_.get())) {
         std::cout << "[rhi 出图探针] 渲染器初始化失败，跳过（真空跑）\n";
         ++g_vacuous_case_count;
         rhi::opengl::gl_framebuffer::unbind();
         return;
     }
+    r.set_render_target(render_pass_.get(), fbo_.get());
     r.begin_frame();
 
     // 按钮量级：93x26，圆角 6，暗底 #2B3540 + 边框 #4A5763（与 property_grid 一致）

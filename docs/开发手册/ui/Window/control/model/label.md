@@ -1,8 +1,8 @@
 # label 开发手册
 
 > 模块文件：`include/UI/Window/control/model/label.h`（声明 + 全部实现内联在该头文件中，无对应 `.cpp`）
-> 职责：文本标签控件，支持对齐、换行、省略号、阴影、粗体/斜体/下划线与主题排版层级。
-> 交叉链接：[README.md](../../README.md)、[button.md](./button.md)、[../../core/style.md](../../core/style.md)
+> 职责：文本标签控件，支持对齐、自动省略号截断（默认 ASCII 三点 ...）、悬浮气泡全文、阴影、粗体/斜体/下划线与主题排版层级。
+> 交叉链接：[README.md](../../README.md)、[button.md](./button.md)、[tooltip.md](./tooltip.md)、[../../core/style.md](../../core/style.md)、[../../../Widget/text_policy.md](../../../Widget/text_policy.md)
 
 目录
 
@@ -50,7 +50,7 @@
 | `font_bold` / `font_italic` / `font_underline` | `bool` | `false` | 字形开关 |
 | `text_align` | `text_align_mode` | `left` | 对齐 |
 | `word_wrap` | `bool` | `false` | 自动换行 |
-| `text_ellipsis` | `bool` | `false` | 超宽省略号 |
+| `text_ellipsis` | `bool` | `true` | 超宽自动省略号截断（默认 ...） |
 | `shadow_offset_x` / `shadow_offset_y` | `int` | `0` | 阴影偏移 |
 
 排版方法：`set_typography_headline()`（20/700）、`set_typography_subtitle()`（16/600）、`set_typography_body()`（14/400）、`set_typography_caption()`（12/400），数值来自 `theme_typography` 默认值；`apply_label_theme()` 写入主题默认**文本色与边框色**（**不回填背景色**，见 §5.1）。
@@ -66,6 +66,10 @@ void set_font_size(int);  void set_font(ui_font*);  ui_font* get_font() const;
 void set_font_family(const std::string&);  void set_font_bold / set_font_italic / set_font_underline(bool);
 void set_text_align(text_align_mode);
 void set_word_wrap(bool);  void set_text_ellipsis(bool);
+void set_text_policy(const ui::widget::TextPolicy&);  const ui::widget::TextPolicy& get_text_policy() const;
+void set_ellipsis_enabled(bool);  void set_ellipsis_text(const std::string&);
+void set_tooltip_text(const std::string&);  void set_tooltip_enabled(bool);  void set_tooltip_delay_ms(int);
+bool is_text_truncated() const override;  std::string effective_tooltip_text() const;
 void set_shadow_color(const color&);  void set_shadow_offset(int x, int y);
 void render(ui_renderer*) override;
 static control_base* create();                // new label()
@@ -79,13 +83,19 @@ int  get_font_size() const;                      const std::string& get_font_fam
 bool get_font_bold() const;                      bool get_font_italic() const;
 bool get_font_underline() const;                 text_align_mode get_text_align() const;
 bool get_word_wrap() const;                      bool get_text_ellipsis() const;
+const std::string& get_tooltip_text() const;     bool get_tooltip_enabled() const;
+int get_tooltip_delay_ms() const;                const std::string& get_ellipsis_text() const;
 const color& get_shadow_color() const;           int  get_shadow_offset_x() const;
 int  get_shadow_offset_y() const;
 ```
 
 ## 5. 行为详解
 
-- `render` 先画圆角背景（背景 alpha 为 0 时跳过），再走内部 `draw_text` 完成对齐、换行、省略与阴影绘制。
+- `render` 先画圆角背景（背景 alpha 为 0 时跳过），再走内部 `draw_text` 完成字体实测宽度截断、对齐与阴影绘制。
+- `word_wrap` 仅为存储字段，`draw_text` 不做自动换行（2026-12-25 实现口径修正）。
+- `text_ellipsis` 默认 `true`，与基类 `text_policy_.ellipsis_enabled` 共同决定是否截断；旧文档「仅为存储字段、无截断」的描述已失效。
+- 宽度按 `ui::text_metrics::text_width(font, s)` 逐 UTF-8 码点实测，默认追加 ASCII 三点 `...`（非表情），超宽文本 `is_text_truncated()` 为真时由 `tooltip_manager` 在悬浮静止 450ms 后显示全文气泡。
+- 覆盖开关：`set_text_ellipsis(false)` 或 `set_ellipsis_enabled(false)` 关闭自动截断；`set_ellipsis_text("..")` 或 `set_text_policy` 覆盖省略号与延时；`set_tooltip_enabled(false)` 关闭气泡；`set_tooltip_text` 指定显式全文。
 - 颜色便捷接口全部转发到 `style_`，与 `style_mixin` 的同名接口一致，可互换调用。
 - `set_font(ui_font*)` 把字体注册进 `font_manager`（家族 + 字号），`get_font()` 用 `style_.get_effective_font()` 解析。
 

@@ -2,7 +2,7 @@
 
 > 模块文件：`include/runtime/periodic_timer.hpp` + `src/runtime/periodic_timer.cpp`
 > 归属：方案 §4.3 反哺归属表「定时/周期采样抽象 → runtime」（T5 引入）
-> 交叉链接：[runtime README](../../README.md)、[03_api_thread_pool.md](./03_api_thread_pool.md)、[04_integration_guide.md](./04_integration_guide.md)
+> 交叉链接：[runtime README](./README.md)、[03_api_thread_pool.md](./03_api_thread_pool.md)、[04_integration_guide.md](./04_integration_guide.md)
 
 目录
 
@@ -33,7 +33,7 @@
 - **独立线程 + 固定节拍**：不在调用方线程排队，不占 UI 帧时间。
 - **绝对时刻调度**：回调耗时小于周期时，长期频率精确等于设定值。
 - **stop 必 join 且幂等**：析构亦调 stop，不留下悬空线程。
-- **不抛异常穿透**：回调异常被吞并计 `errors`，定时线程不能死。
+- **不抛异常穿透**：回调异常被捕获、计入 `errors` 并打可读 `_err` 日志（首错与每 100 次错误，含定时器名、触发次数与异常文本），定时线程不能死。
 
 ## 2. API 参考
 
@@ -101,7 +101,7 @@ loop:
     wait_until(next)                        // 支持中途 set_period → 按新周期重排
     jitter = now - next                     // 正 = 晚，负 = 早
     累积 max_jitter / avg_jitter；|jitter| > period/2 ⇒ late_ticks++
-    调用回调（异常吞并 errors++）；trigger_count++
+    调用回调（异常捕获、errors++ 并按需打可读日志）；trigger_count++
     next += period
     if (now > next)                         // 回调超时
         skipped_ticks += (now - next) / period
@@ -149,7 +149,7 @@ t.start();
 
 - **`stop()` 不可在回调内调用**（会自我 join，死锁）。需要停止请从外部线程调，或在回调里置标志位由外部轮询。
 - 一个 `periodic_timer` 一个线程。需要 N 个频率就建 N 个实例（示例侧 7 个）。
-- 回调异常被吞掉并计 `errors`，但**不要依赖这一点做流程控制**——业务错误应在回调内自行处理。
+- 回调异常被捕获、计 `errors` 并打可读日志（`<periodic_timer> 回调异常 timer=... trigger=... errors=... what=...`），但**不要依赖这一点做流程控制**——业务错误应在回调内自行处理。
 
 ## 6. 完整示例
 

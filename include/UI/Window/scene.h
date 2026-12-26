@@ -36,6 +36,7 @@
 #include "control/model/console_output.h"
 #include "control/model/tree_view.h"
 #include "control/model/property_grid.h"
+#include "control/model/tooltip.h"
 #include "control/canvas.h"
 #include "control/text_input.h"
 #include "core/ui_event.h"
@@ -89,6 +90,7 @@ namespace control {
             reg.register_factory(tree_view::get_static_type(), new factory_impl<tree_view>());
             reg.register_factory(property_grid::get_static_type(), new factory_impl<property_grid>());
             reg.register_factory(canvas::get_static_type(), new factory_impl<canvas>());
+            reg.register_factory(Tooltip::get_static_type(), new factory_impl<Tooltip>());
         });
     }
 
@@ -119,7 +121,11 @@ public:
     void bind_window(window_id id) { m_bound_window = id; }
     window_id bound_window() const { return m_bound_window; }
 
-    void set_size(int w, int h) { m_width = w; m_height = h; }
+    void set_size(int w, int h) {
+        m_width = w;
+        m_height = h;
+        m_tooltip_.set_window_bounds(rect(0, 0, w, h));
+    }
     int width() const { return m_width; }
     int height() const { return m_height; }
 
@@ -132,6 +138,7 @@ public:
         if (m_titlebar) {
             m_titlebar->set_bounds(rect(0, 0, w, m_titlebar->height()));
         }
+        m_tooltip_.set_window_bounds(rect(0, 0, w, h));
         layout_all_controls();
         dispatch_declarative_relayout(w, h);
     }
@@ -170,6 +177,10 @@ public:
     window_titlebar* get_titlebar() { return m_titlebar.get(); }
     window_titlebar* get_titlebar() const { return m_titlebar.get(); }
 
+    // T6: 悬浮气泡调度器访问（宿主可定制窗口边界与气泡属性）
+    control::TooltipManager& get_tooltip_manager() { return m_tooltip_; }
+    const control::TooltipManager& get_tooltip_manager() const { return m_tooltip_; }
+
     // ===== 生命周期 =====
     virtual void on_enter() {
         state_ = scene_state::active;
@@ -195,6 +206,7 @@ public:
         for (auto& model : controls_) {
             model->update(delta_time);
         }
+        m_tooltip_.update(delta_time);
     }
 
     // 核心改动：接受渲染器参数
@@ -206,6 +218,7 @@ public:
                 model->render(renderer);
             }
         }
+        m_tooltip_.render(renderer);
     }
 
     // ===== 控件管理 =====
@@ -272,6 +285,20 @@ public:
     // ===== 事件处理（使用 UI 事件系统） =====
     virtual bool handle_event(ui_event& e) {
         if (state_ != scene_state::active) return false;
+        // T6: 悬浮气泡事件先于控件消费登记，鼠标移动即隐藏并重新计时
+        if (e.mouse()) {
+            if (m_titlebar && m_titlebar->is_title_truncated()) {
+                m_tooltip_.set_external_hover(m_titlebar->get_title_text_rect(),
+                                              m_titlebar->get_title());
+            } else {
+                m_tooltip_.clear_external_hover();
+            }
+            std::vector<control::control_base*> roots;
+            roots.reserve(controls_.size());
+            for (auto& model : controls_)
+                if (model) roots.push_back(model->get_control());
+            m_tooltip_.handle_event(e, roots);
+        }
         // Phase 4: 标题栏优先处理（含边缘缩放）
         if (m_titlebar && m_titlebar->handle_event(e)) return true;
 
@@ -417,6 +444,7 @@ protected:
     // === Phase 4 新增 ===
     std::unique_ptr<window_titlebar> m_titlebar;
     window_context* m_window_context = nullptr;
+    control::TooltipManager m_tooltip_;
 
     // === T1：声明式视图 resize 重排钩子的触发与登记表 ===
     void dispatch_declarative_relayout(int w, int h) {

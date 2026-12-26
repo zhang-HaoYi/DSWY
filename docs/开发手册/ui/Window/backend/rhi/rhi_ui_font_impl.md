@@ -1,6 +1,6 @@
 # rhi_ui_font_impl 模块手册
 
-> 模块文件：include/UI/Window/backend/rhi/rhi_ui_font_impl.h（声明）+ src/ui_rhi/rhi_ui_font_impl.cpp（实现）
+> 模块文件：include/UI/Window/backend/rhi/rhi_ui_font_impl.h（声明）+ src/UI/rhi/rhi_ui_font_impl.cpp（实现）
 > 职责：基于 stb_truetype 的 RHI 字体实现，负责字体加载、字形栅格化、SDF 生成与系统字体扫描。
 > 交叉链接：[core/ui_device.md §3](../../core/ui_device.md)、[glyph_atlas.md §1](glyph_atlas.md)、[rhi_ui_renderer.md §1](rhi_ui_renderer.md)、[rhi_ui_device.md §4](rhi_ui_device.md)
 
@@ -17,7 +17,7 @@
 
 > ⚠️ 使用前须知（以下均经源码逐条核验）
 > 1. 类注释声明的已知限制：不支持 .ttc 字体集合、不支持 WOFF/WOFF2 压缩字体、不支持彩色字体、不支持可变字体。
-> 2. `find_system_default_font()` 的 Windows 首选列表把 msyh.ttc（微软雅黑）排第一，而 src/ui_rhi/rhi_ui_font_impl.cpp 的注释提示 msyh.ttc 可能与 stb_truetype 不兼容，`load_default_font()` 的实现优先尝试 .ttf、其次 .ttc。默认字体能否加载取决于机器上实际存在的字体文件。
+> 2. `find_system_default_font()` 的 Windows 首选列表把 msyh.ttc（微软雅黑）排第一，而 src/UI/rhi/rhi_ui_font_impl.cpp 的注释提示 msyh.ttc 可能与 stb_truetype 不兼容，`load_default_font()` 的实现优先尝试 .ttf、其次 .ttc。默认字体能否加载取决于机器上实际存在的字体文件。
 > 3. `system_font_scanner` 的扩展名过滤接受 .woff/.woff2，扫描结果里会出现加载层并不支持的字体，按其路径 `load()` 会失败。
 > 4. `get_line_height()` 返回 `int(m_font_size * 1.2f)`，小数部分被截断（例如 15 号字体行高 18）。
 > 5. `set_fallback_fonts()` 保存裸指针，备用字体对象的生命周期由调用方保证；悬垂后 `get_glyph()` 会跟随访问。
@@ -158,7 +158,7 @@ bool load(const std::string& font_path, int size);
 | size | int | 字号，写入 `m_font_size` |
 
 - 成功值：`true`。
-- 失败值：文件读取或 stb_truetype 解析失败时 `false`（实现见 src/ui_rhi/rhi_ui_font_impl.cpp）。
+- 失败值：文件读取或 stb_truetype 解析失败时 `false`（实现见 src/UI/rhi/rhi_ui_font_impl.cpp）。
 - 处理流程：读取文件到 `m_font_buffer`，用 stb_truetype 解析出 `m_font_info`，置 `m_initialized`。默认字体回退由 `load_default_font()` 负责（优先 .ttf，其次 .ttc）。
 
 #### `bool load_from_memory(const void* data, size_t data_size, int font_size)`
@@ -185,7 +185,7 @@ bool load_from_memory(const void* data, size_t data_size, int font_size);
 | `int get_font_size() const` | `m_font_size` | 当前字号 |
 | `int get_line_height() const` | `int(m_font_size * 1.2f)` | 行高，小数截断 |
 | `const std::string& get_font_path() const` | `m_font_path` | 加载路径 |
-| `int get_ascent() const` | 基线以上高度 | 实现于 src/ui_rhi/rhi_ui_font_impl.cpp，取自 stbtt 字体度量 |
+| `int get_ascent() const` | 基线以上高度 | 实现于 src/UI/rhi/rhi_ui_font_impl.cpp，取自 stbtt 字体度量 |
 | `int get_descent() const` | 基线以下深度 | 同上 |
 | `void* get_native_handle() const` | `m_font_info`（`stbtt_fontinfo*`） | 未加载时为 `nullptr` |
 
@@ -273,7 +273,7 @@ static std::vector<uint8_t> generate_sdf(
 
 ### 5.4 并发与内存
 
-- 头文件含 `mutable std::mutex m_mutex`，加锁范围以 src/ui_rhi/rhi_ui_font_impl.cpp 为准；`system_font_scanner` 本身无锁，多线程首次调用 `scan()` 依赖静态局部对象初始化的线程安全。
+- 头文件含 `mutable std::mutex m_mutex`，加锁范围以 src/UI/rhi/rhi_ui_font_impl.cpp 为准；`system_font_scanner` 本身无锁，多线程首次调用 `scan()` 依赖静态局部对象初始化的线程安全。
 - `m_font_buffer` 由 `load()` 分配、`cleanup()` 与析构释放；`m_font_info` 指向该缓冲内的解析结果，`get_native_handle()` 的有效性与字体对象相同步。
 - `glyph_atlas` 由 `std::unique_ptr` 持有，`atlas_texture` 为 `std::shared_ptr`。
 

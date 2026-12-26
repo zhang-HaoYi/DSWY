@@ -1,6 +1,6 @@
 # layout_solver 开发手册（declarative）
 
-> 模块文件：`include/UI/declarative/layout_solver.h`（声明）+ `src/ui_core/declarative/layout_solver.cpp`（实现）
+> 模块文件：`include/UI/declarative/layout_solver.h`（声明）+ `src/UI/core/declarative/layout_solver.cpp`（实现）
 > 职责：两趟布局求解器 box_solver——纯函数、无窗口依赖的 measure（测量）+ layout（布局）递归求解，输出「节点指针 → rect」bounds 映射，供 compiler 在编译时写回现有控件（set_bounds）。求解器自身不触碰控件树，可独立单测，也可供后台线程复用。
 > 交叉链接：[ui_node.md](./ui_node.md)、[compiler.md](./compiler.md)、[html_semantic.md](./html_semantic.md)
 

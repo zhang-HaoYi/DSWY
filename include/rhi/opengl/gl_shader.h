@@ -77,6 +77,7 @@ namespace opengl {
                 glDeleteProgram(m_program_id);
                 m_program_id = 0;
 
+                m_compile_log += "link: " + log_str + "\n";
                 compile_error = "着色器程序链接失败: " + log_str;
                 return;
             }
@@ -192,6 +193,21 @@ namespace opengl {
             if (location >= 0) {
                 m_uniform_locations[name] = location;
             }
+            return location;
+        }
+
+        // T4 反哺：抽象 shader 接口实现（编译日志 + 按名查询 uniform 位置）
+        std::string get_compile_log() const override {
+            return m_compile_log;
+        }
+
+        int get_uniform_location(const std::string& name) const override {
+            if (m_program_id == 0) return -1;
+            auto it = m_uniform_locations.find(name);
+            if (it != m_uniform_locations.end()) return it->second;
+            GLint location = -1;
+            gl_post([&] { location = glGetUniformLocation(m_program_id, name.c_str()); });
+            if (location >= 0) m_uniform_locations[name] = location;
             return location;
         }
 
@@ -404,6 +420,7 @@ namespace opengl {
                     default: stage_name = "未知"; break;
                 }
 
+                m_compile_log += stage_name + "着色器编译失败: " + log_str + "\n";
                 glDeleteShader(shader_id);
                 throw rhi_error(stage_name + "着色器编译失败: " + log_str);
             }
@@ -436,7 +453,8 @@ namespace opengl {
 
         GLuint m_program_id;
         bool m_is_linked;
-        std::unordered_map<std::string, GLint> m_uniform_locations;
+        mutable std::unordered_map<std::string, GLint> m_uniform_locations;
+        std::string m_compile_log;
         mutable shader_reflection_data m_reflection_data;
         mutable bool m_reflection_cached = false;
     };

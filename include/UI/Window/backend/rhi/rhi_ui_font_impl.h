@@ -291,8 +291,8 @@ namespace ui {
      * 字体加载流程：
      * 1. load() → 读取 .ttf 字体文件到内存缓冲
      * 2. 使用 stb_truetype 解析字体元信息（度量、字形映射）
-     * 3. get_glyph() → 按需栅格化字形为 OpenGL 纹理
-     * 4. 字形纹理由图元对象管理生命周期（set_owns_texture(false)）
+     * 3. get_glyph() → 按需栅格化字形并打包到 RHI 字形图集
+     * 4. 图集纹理由 glyph_atlas 经 rhi::device 统一上传与释放
      * 
      * @note 已知限制：
      * - 不支持 .ttc 字体集合（TrueType Collection）
@@ -306,8 +306,7 @@ namespace ui {
             // 图集中的位置信息
             atlas_glyph_entry atlas_entry;
             bool in_atlas = false;
-            // 遗留 GL 纹理 ID（降级路径，当图集不可用时使用）
-            void* legacy_gl_texture_id = nullptr;
+            // 图集路径优先；无图集时字形不携带纹理，渲染器自然跳过
             int width = 0;
             int height = 0;
             int x_offset = 0;

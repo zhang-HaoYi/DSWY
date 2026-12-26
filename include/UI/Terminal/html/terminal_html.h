@@ -21,6 +21,7 @@
 #include <UI/Widget/widget_factory.h>
 #include "../control/widget.h"
 #include "../control/widgets.h"
+#include "../control/tooltip.h"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,15 +47,31 @@ public:
     terminal_widget_ptr root;         ///< 根控件（通常为 panel）
     int width = 80;                   ///< 画布宽度
     int height = 24;                  ///< 画布高度
+    TooltipManager tooltip;          ///< 独立悬浮气泡调度器
 
-    /// @brief 帧更新（推进控件动画）
-    void update(int delta_ms) {
-        if (root) root->update(delta_ms);
+    /// @brief 设置窗口边界，供气泡左右/上下避让钳制
+    void set_window_bounds(int w, int h) {
+        width = w;
+        height = h;
+        tooltip.set_window_bounds(rect{0, 0, w, h});
     }
 
-    /// @brief 渲染整棵控件树到画布
-    void render(canvas& cvs) const {
+    /// @brief 帧更新（推进控件动画与悬浮气泡延时）
+    void update(int delta_ms) {
+        if (root) root->update(delta_ms);
+        tooltip.update(delta_ms);
+    }
+
+    /// @brief 渲染整棵控件树到画布，最后叠加悬浮气泡
+    void render(canvas& cvs) {
         if (root && root->is_visible()) root->render(cvs);
+        tooltip.render(cvs);
+    }
+
+    /// @brief 鼠标事件入口：驱动 hover 悬浮态与延时气泡
+    void handle_mouse(const terminal_mouse_event& m) {
+        tooltip.handle_mouse(m, root.get());
+        if (root) root->handle_mouse(m, root->get_bounds());
     }
 
     /// @brief 按键转发：Tab 切换焦点，其余路由到当前焦点控件
@@ -159,6 +176,11 @@ inline void apply_common(terminal_widget* w, const widget_node& node) {
 
     if (auto v = node.attr_bool("visible"); v) w->set_visible(*v);
     if (auto v = node.attr_bool("enabled"); v) w->set_enabled(*v);
+
+    // T6: 与 Window HTML 同名的省略号与悬浮气泡属性
+    const auto parsed = ui::widget::parse_text_policy_attributes(node.attrs);
+    w->set_text_policy(parsed.policy);
+    if (parsed.tooltip_text) w->set_tooltip_text(*parsed.tooltip_text);
 }
 
 /// @brief 解析列表值（items="a,b,c" 或 children <item>）
@@ -305,6 +327,19 @@ inline widget_result<terminal_widget_ptr> build_widget(const widget_node& node) 
         return widget_result<terminal_widget_ptr>::success(w);
     }
 
+    if (tag == "tooltip") {
+        auto w = std::make_shared<terminal::Tooltip>();
+        detail::apply_common(w.get(), node);
+        if (!node.text.empty()) w->set_text(node.text);
+        if (auto v = node.attr("text"); v) w->set_text(*v);
+        if (auto v = node.attr_int("tooltip-delay"); v) w->set_delay_ms(*v);
+        if (auto ww = node.attr_int("window-width"); ww) {
+            const int wh = node.attr_int("window-height").value_or(24);
+            w->set_window_bounds(rect{0, 0, *ww, wh});
+        }
+        return widget_result<terminal_widget_ptr>::success(w);
+    }
+
     if (tag == "status-bar") {
         auto w = std::make_shared<terminal_status_bar>();
         detail::apply_common(w.get(), node);
@@ -403,6 +438,7 @@ inline widget_result<terminal_document> build_document(const widget_tree& tree,
 
     terminal_document doc;
     doc.root = built.value();
+    doc.set_window_bounds(doc.width, doc.height);
 
     // 根尺寸：优先取 width/height 属性，否则取终端尺寸
     if (auto w = root->attr_int("width"); w) doc.width = *w;

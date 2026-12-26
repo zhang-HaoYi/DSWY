@@ -1,6 +1,6 @@
 # window_manager 开发手册
 
-> 模块文件：`include/UI/Window/window_manager.h`（声明）+ `src/ui_core/window_manager.cpp`（实现）
+> 模块文件：`include/UI/Window/window_manager.h`（声明）+ `src/UI/core/window_manager.cpp`（实现）
 > 职责：窗口管理器全局单例，负责窗口生命周期、单事件泵、多窗口事件路由、帧更新与统一渲染。
 > 交叉链接：[README.md](README.md)、[window_context.md](./window_context.md)、[core/ui_types.md](./core/ui_types.md)、[adapter/ui_window_adapter.md](./adapter/ui_window_adapter.md)
 

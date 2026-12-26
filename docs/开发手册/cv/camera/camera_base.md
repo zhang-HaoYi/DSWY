@@ -21,7 +21,7 @@
 | 职责边界 | 采集循环与缓存管理在基类；设备打开由派生类的 `init` 负责；单帧抓取由派生类的 `cap_ture_frame` 负责 |
 | 派生类必须实现 | `init(int, int, bool)`、`cap_ture_frame(cv::Mat&, cv::Mat&)`（均纯虚）；可选重写 `get_depth_image` 与 `on_preview` |
 | 设计要点 1 | 采集任务提交给 `thread::get_pool()`，不是自建线程 |
-| 设计要点 2 | `stop()` 会等待采集循环真正退出（轮询 `m_loop_active`），防调用方随即析构对象导致 UAF |
+| 设计要点 2 | `stop()` 按 `k_stop_timeout_ms` 有界等待采集循环退出（轮询 `m_loop_active`），超时打 `[ERR]` 且禁止 detach / 析构仍访问 this 的采集线程，防 UAF |
 | 设计要点 3 | 帧缓存交换用 `std::swap`（非拷贝）；读取侧 `get_color_image` 返回的是缓存浅拷贝（`Mat` 引用计数共享） |
 | 设计要点 4 | 枚举采用 MF 预筛 + DSHOW 优先 + 单索引 detach 线程 3 秒超时，并有运行时回滚开关 |
 | 设计要点 5 | 预览抽成 protected virtual `on_preview()`，默认实现逐字等于改造前的单窗 imshow 块，派生类可换显示内容而不动采集循环 |
@@ -83,6 +83,7 @@ protected 成员：
 | `m_frame_interval` | `std::chrono::milliseconds` | 未初始化 | 帧间隔，由派生类 `init` 写入 |
 | `m_running` | `std::atomic<bool>` | `false` | 循环开关 |
 | `m_loop_active` | `std::atomic<bool>` | `false` | 循环是否仍在执行（`stop` 等待用） |
+| `m_capture_token_` | `std::unique_ptr<thread::task_token<void>>` | 空 | 采集任务令牌（`stop` 有界收尾用；超时不释放） |
 | `m_show_flag` | `std::atomic<bool>` | `false` | 预览开关 |
 | `m_color_image` / `m_depth_image` | `cv::Mat` | 空 | 缓存 |
 | `m_color_mutex` / `m_depth_mutex` | `std::mutex` | — | 分别保护两个缓存 |
@@ -93,6 +94,7 @@ protected 成员：
 |---|---|---|
 | `k_use_fast_probe` | `inline bool` | `true`。回滚开关：置 `false` 关闭 MF 预筛（探测上界回到 `max_probe`），MSMF 提速、读帧异常接、超时保险仍生效。刻意做成非 constexpr 全局变量，便于调试器/运行时翻转 |
 | `k_probe_timeout_ms` | `inline constexpr int` | `3000`。单索引探测超时 |
+| `k_stop_timeout_ms` | `inline int` | `5000`。`stop()` 有界等待总超时（可调运行时变量，单测可缩短） |
 | `struct probe_out` | `{ bool exists; bool has_frame; }` | 均默认 `false` |
 
 ### 3.3 枚举辅助函数
@@ -197,7 +199,7 @@ bool start();
 | `!m_is_initialized` | `false` | `_err` "<CameraBase> 未初始化" |
 | 已在运行 | `true`（幂等） | `_war` "<CameraBase> 已经在运行" |
 
-流程：三项前置检查 → `m_running = true` → `thread::get_pool().submit([this]{ cap_ture_loop(); })` → 返回 `true`。
+流程：三项前置检查 → `m_running = true` → `m_loop_active = true` → `thread::get_pool().submit([this]{ cap_ture_loop(); })` 并保存 `m_capture_token_` → 返回 `true`。提交失败（异常/任务丢弃）时复位两个标志并返回 `false`。
 
 > ⚠️ `start()` 返回 `true` 只表示任务已提交，不表示循环已开始或设备可读。
 
@@ -211,9 +213,12 @@ void stop();
 
 1. `!is_running()` → 直接返回（不打日志）。
 2. `m_running = false`。
-3. `while (m_loop_active.load()) sleep_for(1ms);` —— 等待循环退出。
+3. 以 1 ms 轮询 `m_loop_active` 等待循环退出，总预算 `k_stop_timeout_ms`（默认 5000ms，运行时可调）；超时打 `<CameraBase> [ERR] stop() 等待采集循环退出超时（Nms）` 并直接返回，**不清除** `m_loop_active`、**不重置** `m_capture_token_`、**不 detach** 采集线程。
+4. 循环已退出且仍有剩余预算时才 `m_capture_token_->wait()` 并释放令牌；绝不对令牌做无界等待。
 
-> 💡 等待时长上界约一帧间隔（循环按 `m_frame_interval` 休眠后检查 `m_running`）。`m_loop_active = false` 在循环函数最末设置，保证 `stop()` 返回时对象不再被采集线程访问。
+> 💡 等待时长通常约一帧间隔（循环按 `m_frame_interval` 休眠后检查 `m_running`）。`m_loop_active` 由 `cap_ture_loop` 的退出守卫在 normal 与异常路径都有保证地清零，保证正常路径 `stop()` 返回时对象不再被采集线程访问。
+
+> ⚠️ **超时口径（严禁 UAF）**：采集线程若卡在设备 SDK/驱动里，`stop()` 超时返回并不代表它已结束，仍可能访问 `this`。调用方必须保持相机对象存活直至采集线程自然退出，或由进程退出一并终止；**不得在超时后析构对象，也不得 detach 采集线程**。`~CameraBase()` 在发现 `m_loop_active` 仍为真时会再打一条 `[ERR]` 提示 UAF 风险。
 
 ### 4.3 `get_color_image`
 
@@ -245,7 +250,8 @@ bool get_color_image(cv::Mat& output);
    3. `!depth.empty()` → 加锁 `std::swap(m_depth_image, depth)`。
    4. `on_preview()`——虚钩子，默认实现即改造前的单窗 imshow 块（见 §4.6）。
    5. 帧率控制：`elapsed < m_frame_interval` → `sleep_for(m_frame_interval - elapsed)`；更新 `last_time`。
-3. `_inf` "采集线程退出"；`m_loop_active = false`。
+3. `_inf` "采集线程退出 frames=N"；退出守卫清 `m_running = false` 与 `m_loop_active = false`。
+4. 整个循环体包在 `try/catch(cv::Exception / std::exception / ...)` 内：异常捕获后打 `_err`，含当前阶段名（启动 / cap_ture_frame / 更新图像缓存 / on_preview / 帧率控制）、已采集帧数与异常文本，不再静默终止进程；退出守卫保证 `stop()` 可退出。
 
 > ⚠️ `imshow` 在采集线程里执行。OpenCV 的 `cv::imshow`/`waitKey` 需要 GUI 后端且与调用线程绑定，跨线程使用在某些后端（如 Qt、Win32）行为受限。生产环境建议 `show=false`，自行在主线程取帧显示。
 
@@ -284,7 +290,7 @@ virtual void on_preview() {
 | ESC 关窗 | 实现应保持 `waitKey(1) == 27` → `destroyWindow` + `set_show(false)` 语义，否则用户无法关闭预览 |
 | 窗口名 | 一律基于 `m_window_name` 派生，避免多实例互相覆盖 |
 | 缓存加锁 | 默认实现沿用改造前**不加锁**读 `m_color_image` 的写法（既有行为，刻意不变）。覆写方若要一致性快照需自行加 `m_color_mutex` / `m_depth_mutex` |
-| 异常 | 抛出的异常会逃出采集线程入口导致进程终止，覆写方需自行兜底 |
+| 异常 | 抛出的异常会被 `cap_ture_loop` 捕获并写可读 `_err` 日志后结束采集循环；覆写方仍应自行兜底以免中断采集 |
 
 与 `cap_ture_loop` 的调用关系：
 
@@ -478,7 +484,7 @@ std::vector<int> snapshot = fresh;
 可能（MF 与 DSHOW 枚举口径差异）。`k_use_fast_probe = false` 可关闭预筛，回到按 `max_probe` 全量探测；`n + 1` 的余量已考虑常见差异。
 
 **`stop()` 会阻塞多久？**
-通常不超过一帧间隔（当前帧处理完 + 休眠到点）。派生类的 `cap_ture_frame` 若内部阻塞（如设备驱动卡死），`stop()` 会随之阻塞。
+通常不超过一帧间隔（当前帧处理完 + 休眠到点）。派生类的 `cap_ture_frame` 若内部阻塞（如设备驱动卡死），`stop()` 最多等待 `k_stop_timeout_ms`（默认 5000ms），随后打 `[ERR]` 取证；此时采集线程仍在访问 `this`，必须保持对象存活并由进程退出结束，绝不可析构或 detach（UAF）。
 
 **想换成四面板 / 多窗口预览，要改 `cap_ture_loop` 吗？**
 不用。覆写 protected virtual 的 `on_preview()` 即可，采集循环、缓存交换与帧率控制都不动。记得保留 `m_show_flag` 判断与 ESC 关窗语义，读缓存自行加锁（见 §4.6）。

@@ -10,6 +10,9 @@
 #include "../../utils/color.h"
 #include "../../core/font_manager.h"
 #include "../../core/style.h"
+#include "../../core/text_metrics.h"
+#include "../../../Widget/text_policy.h"
+#include <algorithm>
 #include <string>
 
 namespace ui {
@@ -31,7 +34,7 @@ struct label_style : public style {
     bool font_underline = false;
     text_align_mode text_align = text_align_mode::left;
     bool word_wrap = false;
-    bool text_ellipsis = false;
+    bool text_ellipsis = true;   // 默认超宽自动省略号截断（ASCII 三点 ...）
     int shadow_offset_x = 0;
     int shadow_offset_y = 0;
 
@@ -149,8 +152,25 @@ public:
     void set_word_wrap(bool wrap) { style_.word_wrap = wrap; }
     bool get_word_wrap() const { return style_.word_wrap; }
 
-    void set_text_ellipsis(bool ellipsis) { style_.text_ellipsis = ellipsis; }
+    void set_text_ellipsis(bool ellipsis) {
+        style_.text_ellipsis = ellipsis;
+        text_policy_.ellipsis_enabled = ellipsis;
+    }
     bool get_text_ellipsis() const { return style_.text_ellipsis; }
+
+    void set_text_policy(const ui::widget::TextPolicy& policy) {
+        control_base::set_text_policy(policy);
+        style_.text_ellipsis = policy.ellipsis_enabled;
+    }
+    void set_ellipsis_enabled(bool enabled) { set_text_ellipsis(enabled); }
+
+    bool is_text_truncated() const override {
+        auto* font = style_.get_effective_font();
+        auto width_of = [font](const std::string& s) {
+            return text_metrics::text_width(font, s);
+        };
+        return ui::widget::is_text_truncated(text_, text_max_width(), text_policy_, width_of);
+    }
 
     // ===== 阴影效果 =====
     void set_shadow_color(const color& c) { style_.shadow_color = c; }
@@ -194,45 +214,49 @@ public:
 protected:
     label_style style_;
 
+    int text_max_width() const { return (std::max)(0, bounds_.width - 8); }
+
     // 绘制文本
     void draw_text(ui_renderer* renderer) {
         if (!renderer) return;
 
-        // 计算文本位置
+        ui_font* font = style_.get_effective_font();
+        const auto width_of = [font](const std::string& s) {
+            return text_metrics::text_width(font, s);
+        };
+        ui::widget::TextPolicy policy = text_policy_;
+        policy.ellipsis_enabled = policy.ellipsis_enabled && style_.text_ellipsis;
+        const std::string display = ui::widget::truncate_with_ellipsis(
+            text_, text_max_width(), policy, width_of);
+        const int text_width = width_of(display);
+
         // 使用字体度量（ascent/descent）计算真实文本高度，而非仅用 font_size。
-        // ascent: baseline 到字形顶部的距离；descent: baseline 到字形底部的距离（正值）。
-        int text_width = static_cast<int>(text_.length() * 7);  // 估算宽度
-        int font_ascent = style_.font_size;   // 回退值
+        int font_ascent = style_.font_size;
         int font_descent = 0;
-        if (auto* font = style_.get_effective_font()) {
+        if (font) {
             font_ascent = font->get_ascent();
-            font_descent = -font->get_descent();  // descent 为负值，取反得到正数
+            font_descent = -font->get_descent();
         }
         int text_height = font_ascent + font_descent;
         int text_x = bounds_.x + 4;
-        // 垂直居中：用真实文本高度（ascent+descent）居中，baseline 在居中位置 + ascent 处
         int text_y = bounds_.y + (bounds_.height - text_height) / 2;
 
-        // 根据对齐方式调整 x 坐标
         if (style_.text_align == text_align_mode::center) {
             text_x = bounds_.x + (bounds_.width - text_width) / 2;
         } else if (style_.text_align == text_align_mode::right) {
             text_x = bounds_.x + bounds_.width - text_width - 4;
         }
 
-        // 确保文本在边界内
         if (text_x < bounds_.x) text_x = bounds_.x + 2;
         if (text_y < bounds_.y) text_y = bounds_.y + 2;
 
-        // 绘制阴影
         if (style_.shadow_color.a > 0) {
             point shadow_pos(text_x + style_.shadow_offset_x, text_y + style_.shadow_offset_y);
-            renderer->draw_text(text_, shadow_pos, style_.get_effective_font(), style_.shadow_color);
+            renderer->draw_text(display, shadow_pos, font, style_.shadow_color);
         }
 
-        // 绘制文本
         point text_pos(text_x, text_y);
-        renderer->draw_text(text_, text_pos, style_.get_effective_font(), style_.text_color);
+        renderer->draw_text(display, text_pos, font, style_.text_color);
     }
 };
 

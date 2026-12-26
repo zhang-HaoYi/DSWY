@@ -1,6 +1,6 @@
 # window_titlebar 开发手册
 
-> 模块文件：`include/UI/Window/window_titlebar.h`（声明）+ `src/ui_core/window_titlebar.cpp`（实现）
+> 模块文件：`include/UI/Window/window_titlebar.h`（声明）+ `src/UI/core/window_titlebar.cpp`（实现）
 > 职责：跨平台自绘标题栏控件，负责窗口拖拽、双击最大化、最小化/最大化/关闭按钮与无边框窗口边缘缩放。
 > 交叉链接：[README.md](README.md)、[window_theme.md](./window_theme.md)、[window_context.md](./window_context.md)、[control/base.md](./control/base.md)
 
@@ -159,7 +159,7 @@ void attach_titlebar(scene& sc, window_context* ctx) {
 
 预期输出：无（标题栏在渲染帧中绘制）。
 
-> 示例未编译运行，调用序列按 `src/ui_core/window_titlebar.cpp` 与 `scene.h` 推导。
+> 示例未编译运行，调用序列按 `src/UI/core/window_titlebar.cpp` 与 `scene.h` 推导。
 
 ## 8. 常见问题
 

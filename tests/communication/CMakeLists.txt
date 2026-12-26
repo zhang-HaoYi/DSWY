@@ -14,6 +14,22 @@ mylib_add_simple_test(test_adb            communication_adb debug_test)
 # ProcessPipe detach 句柄继承白名单回归（T7 修复轮：常驻子进程不继承父捕获管道）
 mylib_add_simple_test(test_process_pipe_detach communication debug_test)
 mylib_add_simple_test(test_python         python)
+# 2026-12-25 T2：yolov8pose 依赖判定（关键模块实测导入 / 噪音行拒绝 /
+# stderr+退出码捕获 / Python 入口 Traceback 落盘）回归
+mylib_add_simple_test(test_robot_package_deps debug_test communication message file parser python)
+target_include_directories(test_robot_package_deps PRIVATE
+    "${CMAKE_SOURCE_DIR}/include"
+    "${CMAKE_SOURCE_DIR}/examples/Robot Control/src"
+)
+target_compile_definitions(test_robot_package_deps PRIVATE
+    ROBOT_CONTROL_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+# 2026-12-26 T1/T2：独立控制台 + 日志双写中继回归（常驻排空 / Job Object 回收）
+mylib_add_simple_test(test_robot_console_relay debug_test communication message file parser python)
+target_include_directories(test_robot_console_relay PRIVATE
+    "${CMAKE_SOURCE_DIR}/include"
+    "${CMAKE_SOURCE_DIR}/examples/Robot Control/src"
+)
 mylib_add_simple_test(test_ffmpeg         ffmpeg)
 mylib_add_simple_test(test_ffmpeg_error   ffmpeg)
 mylib_add_simple_test(test_docker_ipc     docker debug_test)

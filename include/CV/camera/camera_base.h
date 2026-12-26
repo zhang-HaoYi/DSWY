@@ -7,6 +7,7 @@
 #include <mutex>
 #include <atomic>
 #include <chrono>
+#include <exception>    // 采集线程异常捕获与可读文本落盘
 #include <future>       // probe_index_with_timeout：promise/future 超时保险
 #include <algorithm>    // std::min / std::sort（预筛上界收缩 + 结果防御性排序）
 #include <memory>       // shared_ptr：detach 线程与主线程共享 probe_out/promise
@@ -35,6 +36,10 @@
 #endif
 
 namespace CV {
+
+// stop() 有界等待总超时（ms）：刻意做成可调运行时变量（同 k_use_fast_probe 口径），
+// 单测可缩短以验证超时取证路径。超时后禁止 detach/析构仍访问 this 的采集线程。
+inline int k_stop_timeout_ms = 5000;
 
 // ========== 相机内参与深度单位（两个深度相机共用的公共类型） ==========
 
@@ -108,7 +113,14 @@ public:
     /**
      * @brief 析构函数，停止采集并释放资源
      */
-    virtual ~CameraBase() { stop(); }
+    virtual ~CameraBase() {
+        stop();
+        if (m_loop_active.load()) {
+            print(MES::_err, "<CameraBase> [ERR] 析构时采集循环仍未退出（stop() 已超时）："
+                  "采集线程仍可能访问 this，存在 UAF 风险；"
+                  "按 stop() 口径应在超时后保持对象存活并由进程退出结束");
+        }
+    }
 
     /**
      * @brief 初始化相机设备
@@ -146,24 +158,69 @@ public:
         }
         // 启动采集线程
         m_running = true;
-        thread::get_pool().submit([this]() { this->cap_ture_loop(); });
+        // 先置活跃标志再提交任务：避免 stop() 在任务尚未进入循环时抢先返回，
+        // 令随后析构的对象被仍排队的采集任务访问（UAF）。
+        m_loop_active = true;
+        try {
+            m_capture_token_ = std::make_unique<thread::task_token<void>>(
+                thread::get_pool().submit([this]() { this->cap_ture_loop(); }));
+        } catch (const std::exception& e) {
+            m_running = false;
+            m_loop_active = false;
+            m_capture_token_.reset();
+            print(MES::_err, "<CameraBase> 采集线程提交失败: {}", e.what());
+            return false;
+        } catch (...) {
+            m_running = false;
+            m_loop_active = false;
+            m_capture_token_.reset();
+            print(MES::_err, "<CameraBase> 采集线程提交失败（未知异常）");
+            return false;
+        }
         return true;
     }
 
     /**
      * @brief 停止采集线程
      *
-     * 停止相机采集线程，并等待采集循环真正退出后返回，
-     * 释放相关资源。
+     * 置停标志并有界等待采集循环真正退出，超时打 [ERR] 取证。
+     * 超时口径（严禁 UAF）：绝不 detach 仍访问 this 的采集线程，也不清除
+     * m_loop_active 或释放 m_capture_token_ 伪装成"已退出"；调用方必须保持本对象存活
+     * 直至采集线程自然结束，或由进程退出一并终止，不得在超时后析构本对象。
      */
     void stop() {
         if (!is_running()) return;
         m_running = false;
         // 等待采集循环真正退出：stop 仅置标志，若调用方随即析构本对象，
         // 采集线程仍可能访问悬空 this（UAF），导致后续相机异常退出/卡死。
-        // 采集循环按帧间隔轮询 m_running，此等待通常不超过一帧时间
-        while (m_loop_active.load()) {
+        // 采集循环按帧间隔轮询 m_running，此等待通常不超过一帧时间；
+        // 异常路径由循环 RAII 守卫清 m_loop_active，故不会永久自旋。
+        // k_stop_timeout_ms 是可调的运行时上限（与 k_probe_timeout_ms 同款口径），
+        // 同时约束 m_loop_active 轮询与令牌收尾，绝不做无界 wait()。
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(k_stop_timeout_ms);
+        while (m_loop_active.load() && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (m_loop_active.load()) {
+            print(MES::_err,
+                  "<CameraBase> [ERR] stop() 等待采集循环退出超时（{}ms）："
+                  "采集线程仍可能访问 this，严禁 detach 或析构本对象；"
+                  "请保持对象存活并由进程退出结束，或排除 SDK/驱动阻塞后重试 stop()",
+                  k_stop_timeout_ms);
+            // 保留 m_capture_token_ 与 m_loop_active 作为仍在运行的见证：
+            // 不 detach、不 reset、不伪装退出，防止调用方误判为安全析构时机（UAF）。
+            return;
+        }
+        // 循环退出守卫已在 cap_ture_loop 末尾清 m_loop_active，任务函数即将返回；
+        // 仅在有剩余预算时 wait() 收尾（确认异常路径也已完全结束），不做无界等待。
+        if (m_capture_token_ && std::chrono::steady_clock::now() < deadline) {
+            try {
+                m_capture_token_->wait();
+            } catch (...) {
+                // 任务从未真正入队时 future 无效，wait 会抛；不影响退出
+            }
+            m_capture_token_.reset();
         }
     }
 
@@ -248,7 +305,8 @@ protected:
      *  - 读取缓存需自行加锁：默认实现沿用改造前不加锁读 m_color_image 的
      *    写法（既有行为，刻意不变），覆写方若需要一致性快照应自行加
      *    m_color_mutex / m_depth_mutex；
-     *  - 本函数抛出的异常会逃出采集线程入口导致进程终止，覆写方需自行兜底。
+     *  - 本函数抛出的异常会被 cap_ture_loop 捕获并记录可读日志后结束采集循环，
+     *    覆写方仍应自行兜底以免中断采集。
      */
     virtual void on_preview() {
         // 显示预览窗口
@@ -270,45 +328,73 @@ protected:
     void cap_ture_loop() {
         print(MES::_inf, "<CameraBase> 采集线程启动");
         m_loop_active = true;   // 供 stop() 等待本循环退出（防 UAF）
+        // 退出守卫：正常退出与任意异常路径都清活跃标志并落运行状态，
+        // 保证 stop() 不会因异常路径永久自旋。
+        struct loop_exit_guard {
+            CameraBase* self;
+            ~loop_exit_guard() {
+                self->m_running = false;
+                self->m_loop_active = false;
+            }
+        } exit_guard{this};
+
         using clock = std::chrono::steady_clock;
         auto last_time = clock::now();
+        const char* stage = "启动";
+        std::uint64_t frame_count = 0;
 
-        // 主循环
-        while (m_running) {
-            cv::Mat color, depth;
-            // 采集一帧图像
-            if (!cap_ture_frame(color, depth)) {
-                // 采集失败，短暂休眠后重试
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                continue;
+        try {
+            // 主循环
+            while (m_running) {
+                cv::Mat color, depth;
+                stage = "cap_ture_frame";
+                // 采集一帧图像
+                if (!cap_ture_frame(color, depth)) {
+                    // 采集失败，短暂休眠后重试
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
+                }
+
+                stage = "更新图像缓存";
+                // 更新彩色图像缓存
+                if (!color.empty()) {
+                    std::lock_guard<std::mutex> lock(m_color_mutex);
+                    std::swap(m_color_image, color); // 使用交换避免拷贝，提高性能
+                }
+
+                // 更新深度图像缓存
+                if (!depth.empty()) {
+                    std::lock_guard<std::mutex> lock(m_depth_mutex);
+                    std::swap(m_depth_image, depth); // 使用交换避免拷贝，提高性能
+                }
+
+                stage = "on_preview";
+                // 预览：交给虚钩子，默认实现即改造前的单窗 imshow 块
+                on_preview();
+
+                stage = "帧率控制";
+                // 帧率控制
+                auto now = clock::now();
+                auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_time);
+                if (elapsed < m_frame_interval) {
+                    // 休眠以控制帧率
+                    std::this_thread::sleep_for(m_frame_interval - elapsed);
+                }
+                last_time = clock::now();
+                ++frame_count;
+                stage = "下一帧";
             }
-
-            // 更新彩色图像缓存
-            if (!color.empty()) {
-                std::lock_guard<std::mutex> lock(m_color_mutex);
-                std::swap(m_color_image, color); // 使用交换避免拷贝，提高性能
-            }
-
-            // 更新深度图像缓存
-            if (!depth.empty()) {
-                std::lock_guard<std::mutex> lock(m_depth_mutex);
-                std::swap(m_depth_image, depth); // 使用交换避免拷贝，提高性能
-            }
-
-            // 预览：交给虚钩子，默认实现即改造前的单窗 imshow 块
-            on_preview();
-
-            // 帧率控制
-            auto now = clock::now();
-            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_time);
-            if (elapsed < m_frame_interval) {
-                // 休眠以控制帧率
-                std::this_thread::sleep_for(m_frame_interval - elapsed);
-            }
-            last_time = clock::now();
+        } catch (const cv::Exception& e) {
+            print(MES::_err, "<CameraBase> 采集线程异常 stage={} frames={} type=cv::Exception: {}",
+                  stage, frame_count, e.what());
+        } catch (const std::exception& e) {
+            print(MES::_err, "<CameraBase> 采集线程异常 stage={} frames={} type=std::exception: {}",
+                  stage, frame_count, e.what());
+        } catch (...) {
+            print(MES::_err, "<CameraBase> 采集线程未知异常 stage={} frames={}",
+                  stage, frame_count);
         }
-        print(MES::_inf, "<CameraBase> 采集线程退出");
-        m_loop_active = false;  // 最后清除：保证 stop() 返回时本对象仍有效
+        print(MES::_inf, "<CameraBase> 采集线程退出 frames={}", frame_count);
     }
 
     bool m_is_initialized = false;     ///< 相机是否初始化
@@ -318,6 +404,7 @@ protected:
     std::atomic<bool> m_running{false}; ///< 采集线程是否运行
     std::atomic<bool> m_loop_active{false}; ///< 采集循环是否仍在执行（stop 等待用，防 UAF）
     std::atomic<bool> m_show_flag{false}; ///< 是否显示预览窗口
+    std::unique_ptr<thread::task_token<void>> m_capture_token_; ///< 采集任务令牌（stop 等待任务结束）
 
     cv::Mat m_color_image; ///< 彩色图像缓存
     cv::Mat m_depth_image; ///< 深度图像缓存

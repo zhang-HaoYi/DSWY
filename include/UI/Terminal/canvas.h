@@ -325,6 +325,16 @@ public:
         draw_text(x, y, text_utils::truncate_utf32(text, max_width), fg, bg, flags);
     }
 
+    /// @brief 带省略号策略的定宽文本绘制（UTF-8 安全，默认追加 ASCII 三点 ...）
+    void draw_text_ellipsis(int x, int y, int max_width, std::string_view text,
+                            const ui::widget::TextPolicy& policy = ui::widget::TextPolicy{},
+                            const terminal_color& fg = terminal_color::default_color(),
+                            const terminal_color& bg = terminal_color::default_color(),
+                            cell_flags flags = cell_flags::none) {
+        draw_text(x, y, text_utils::truncate_utf8_with_ellipsis(text, max_width, policy),
+                  fg, bg, flags);
+    }
+
     void draw_text_in_rect(const rect& area, std::string_view text,
                            const terminal_color& fg = terminal_color::default_color(),
                            const terminal_color& bg = terminal_color::default_color(),

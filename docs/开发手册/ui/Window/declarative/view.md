@@ -1,6 +1,6 @@
 # view 开发手册（declarative）
 
-> 模块文件：`src/ui_core/declarative/view.cpp`（实现），接口见 `include/UI/declarative/view.h`
+> 模块文件：`src/UI/core/declarative/view.cpp`（实现），接口见 `include/UI/declarative/view.h`
 > 职责：可重排声明式视图——mount 编译挂载（记录 node→控件快照）、relayout 幂等重排（box_solver 复用）、标题栏视口抹除、scene resize 自动挂接；T2 增量：set_state 响应式绑定回填；T3 增量：主题切换失效刷新（refresh_theme）。
 > 交叉链接：[data_binding.md](./data_binding.md)、[theme_tokens.md](./theme_tokens.md)、[compiler.md](./compiler.md)、[layout_solver.md](./layout_solver.md)、[../scene.md](../scene.md)
 

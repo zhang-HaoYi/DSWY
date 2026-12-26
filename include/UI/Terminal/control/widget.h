@@ -26,6 +26,7 @@
 #include "../animation.h"
 #include "../primitives.h"
 #include "../text_utils.h"
+#include "../../Widget/text_policy.h"
 #include "mixin/mixin_entry.h"
 #include <string>
 #include <vector>
@@ -107,6 +108,31 @@ public:
     // ===== 焦点管理（对齐 Window） =====
     virtual bool is_focusable() const { return false; }
 
+    // ===== 通用省略号与悬浮气泡属性（与 Window 侧对称） =====
+    void set_text_policy(const ui::widget::TextPolicy& policy) { text_policy_ = policy; }
+    const ui::widget::TextPolicy& get_text_policy() const { return text_policy_; }
+    void set_tooltip_text(const std::string& text) { tooltip_text_ = text; }
+    const std::string& get_tooltip_text() const { return tooltip_text_; }
+    void set_tooltip_enabled(bool enabled) { text_policy_.tooltip_enabled = enabled; }
+    bool get_tooltip_enabled() const { return text_policy_.tooltip_enabled; }
+    void set_tooltip_delay_ms(int delay_ms) {
+        text_policy_.tooltip_delay_ms = (std::max)(0, delay_ms);
+    }
+    int get_tooltip_delay_ms() const { return text_policy_.tooltip_delay_ms; }
+    void set_ellipsis_enabled(bool enabled) { text_policy_.ellipsis_enabled = enabled; }
+    bool get_ellipsis_enabled() const { return text_policy_.ellipsis_enabled; }
+    void set_ellipsis_text(const std::string& text) { text_policy_.ellipsis_text = text; }
+    const std::string& get_ellipsis_text() const { return text_policy_.ellipsis_text; }
+
+    virtual bool is_text_truncated() const { return false; }
+
+    std::string effective_tooltip_text() const {
+        if (!get_tooltip_enabled()) return std::string();
+        if (!tooltip_text_.empty()) return tooltip_text_;
+        if (is_text_truncated()) return get_text();
+        return std::string();
+    }
+
     // ===== 层级 / 遍历 / 查找 =====
 
     /// @brief 子控件列表（真实持有，避免 hierarchy_mixin 的 static-empty 占位）
@@ -171,6 +197,8 @@ private:
     }
 
     const terminal_palette* palette_ = nullptr;
+    ui::widget::TextPolicy text_policy_;
+    std::string tooltip_text_;
     std::vector<terminal_widget_ptr> children_;   // 真实子控件列表（所有控件共享此基类持有）
 };
 

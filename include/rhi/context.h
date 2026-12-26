@@ -47,6 +47,8 @@
 
 namespace rhi {
 
+    class window_attachment;
+
     /**
      * @brief RHI 渲染上下文（抽象基类）
      * 
@@ -134,6 +136,18 @@ namespace rhi {
          * DX12/Vulkan 无上下文亲和约束，基类默认实现直接返回 true。
          */
         virtual bool make_current_on_thread() { return true; }
+
+        /// 以窗口附件初始化上下文（T4 反哺：UI 窗口适配器仅依赖抽象 context）
+        /// GL 后端覆写以绑定外部窗口的 GL 上下文；其余后端默认返回 false。
+        virtual bool initialize_with_attachment(const window_attachment& /*attachment*/) {
+            return false;
+        }
+
+        /// 将上下文切绑到当前线程（GL 上下文线程亲和；其余后端默认空操作）
+        virtual bool make_current() { return true; }
+
+        /// 解除当前线程的上下文绑定（GL 上下文线程亲和；其余后端默认空操作）
+        virtual bool done_current() { return true; }
 
         /**
          * @brief 配置上下文帧数（T5：帧槽/交换链回缓冲数量；DX12 原硬编码 2 改可配）

@@ -365,8 +365,8 @@ namespace opengl {
             // 同构造函数：本路径不经 gl_bind_cached，故须在两端修正镜像中
             // (texture, target, **当前活跃单元**) 这一条目（绑端擦除 / 解绑端登记 0），
             // 否则活跃单元上的旧镜像条目会让后继 gl_bind_cached 误判命中而跳过 bind。
-            // 本路径是活路径：调用点见 src/ui_rhi/glyph_atlas.cpp 与
-            // src/ui_rhi/rhi_ui_renderer.cpp 的纹理创建后上传。
+            // 本路径是活路径：调用点见 src/UI/rhi/glyph_atlas.cpp 与
+            // src/UI/rhi/rhi_ui_renderer.cpp 的纹理创建后上传。
 
             // 隐含前提同构造函数（须保持）：本区间内无 glActiveTexture、无重入。
             // GL 唯一执行线程：上传整段投递；活跃单元在闭包内读取才与实际一致。
@@ -467,6 +467,88 @@ namespace opengl {
         texture_usage m_usage;
         GLuint m_texture_id;
         GLenum m_gl_target;
+    };
+
+    // OpenGL帧缓冲区实现
+    class gl_framebuffer : public framebuffer {
+    public:
+        gl_framebuffer([[maybe_unused]] render_pass* render_pass, extents2d extents,
+                       const framebuffer_create_info& create_info = framebuffer_create_info())
+            : m_extents(extents), m_fbo_id(0) {
+            
+            gl_post([&] { glGenFramebuffers(1, &m_fbo_id); });
+            if (m_fbo_id == 0) {
+                throw rhi_error("创建OpenGL帧缓冲区失败");
+            }
+
+            // T4 反哺：按抽象附件描述挂载颜色/深度模板附件（整段在 GL 执行线程）
+            if (!create_info.color_attachments.empty() ||
+                create_info.depth_stencil_attachment.tex != nullptr) {
+                gl_post([&] {
+                    glBindFramebuffer(GL_FRAMEBUFFER, m_fbo_id);
+                    for (size_t i = 0; i < create_info.color_attachments.size(); ++i) {
+                        const auto& att = create_info.color_attachments[i];
+                        auto* tex = dynamic_cast<gl_texture*>(att.tex);
+                        if (tex) {
+                            glFramebufferTexture2D(GL_FRAMEBUFFER,
+                                                   GL_COLOR_ATTACHMENT0 + static_cast<GLenum>(i),
+                                                   tex->get_gl_target(), tex->get_gl_texture(),
+                                                   static_cast<GLint>(att.mip_level));
+                        }
+                    }
+                    if (auto* ds_tex = dynamic_cast<gl_texture*>(create_info.depth_stencil_attachment.tex)) {
+                        GLenum attach = (ds_tex->get_format() == texture_format::d32_float ||
+                                         ds_tex->get_format() == texture_format::d16_unorm)
+                                            ? GL_DEPTH_ATTACHMENT
+                                            : GL_DEPTH_STENCIL_ATTACHMENT;
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, attach,
+                                               ds_tex->get_gl_target(), ds_tex->get_gl_texture(),
+                                               static_cast<GLint>(create_info.depth_stencil_attachment.mip_level));
+                    }
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                });
+            }
+
+            print(MES::_log, "<OpenGL_Framebuffer> 创建帧缓冲区: ID=" + std::to_string(m_fbo_id) +
+                            ", 大小=" + std::to_string(extents.width) + "x" + std::to_string(extents.height));
+        }
+
+        ~gl_framebuffer() override {
+            if (m_fbo_id != 0) {
+                gl_post([&] { glDeleteFramebuffers(1, &m_fbo_id); });
+                print(MES::_log, "<OpenGL_Framebuffer> 销毁帧缓冲区: ID=" + std::to_string(m_fbo_id));
+            }
+        }
+
+        extents2d get_extents() const override {
+            return m_extents;
+        }
+
+        void bind() const {
+            gl_post([&] { glBindFramebuffer(GL_FRAMEBUFFER, m_fbo_id); });
+        }
+
+        static void unbind() {
+            gl_post([] { glBindFramebuffer(GL_FRAMEBUFFER, 0); });
+        }
+
+        void attach_texture(GLenum attachment, gl_texture* texture, uint32_t level = 0) {
+            // 整段投递（含 bind/unbind），绑定自洽。
+            gl_post([&] {
+                glBindFramebuffer(GL_FRAMEBUFFER, m_fbo_id);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, attachment,
+                                       texture->get_gl_target(), texture->get_gl_texture(), level);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            });
+        }
+
+        GLuint get_fbo() const {
+            return m_fbo_id;
+        }
+
+    private:
+        extents2d m_extents;
+        GLuint m_fbo_id;
     };
 
     // OpenGL采样器实现

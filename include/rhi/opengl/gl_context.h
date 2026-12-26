@@ -103,7 +103,7 @@ namespace opengl {
         }
 
         // 使用已有窗口初始化上下文
-        bool initialize_with_attachment(const window_attachment& attachment) {
+        bool initialize_with_attachment(const window_attachment& attachment) override {
             if (m_initialized) {
                 print(MES::_war, "<OpenGL_Context> 上下文已经初始化");
                 return true;
@@ -179,9 +179,14 @@ namespace opengl {
         }
 
         // 使本上下文成为当前上下文
-        bool make_current() {
+        bool make_current() override {
             if (m_attachment.is_valid()) {
-                return m_attachment.make_current();
+                if (!m_attachment.make_current()) return false;
+                // 外部窗口（SDL2）附件路径：每次重新绑定上下文时同步接管 GL 提交
+                // 执行线程，与 done_current() 的 release_ownership() 配对；否则
+                // 第二帧起 gl_post 投递被拒，导致缓冲区映射失败。
+                gl_submit_executor::instance().assume_ownership();
+                return true;
             }
 #ifdef USE_GLFW
             if (m_window) {
@@ -193,7 +198,7 @@ namespace opengl {
         }
 
         // 解除本上下文（同时交还执行权：排队任务保持排队，等待下一位执行线程）
-        bool done_current() {
+        bool done_current() override {
             gl_submit_executor::instance().release_ownership();
             if (m_attachment.is_valid()) {
                 return m_attachment.done_current();

@@ -63,7 +63,7 @@ ui_backend_registry 是后端解耦的枢纽。SDL2、RHI 等后端在静态初�
 
 创建失败的语义是抛出 ui_error 而不是返回空指针，消息里带类型数值。调用方若希望降级，先用 is_context_creator_registered 判断。
 
-注册的生命周期问题：sdl2 与 RHI 的注册器写成静态全局对象，本仓库实际的注册代码在 src/ui_sdl2/sdl2_backend_register.cpp 与 src/ui_rhi/rhi_backend_register.cpp（构建目标 mylib_ui_sdl2 与 mylib_ui_rhi），两个文件的注释都要求 WHOLE_ARCHIVE 链接选项，否则静态变量不进链接、注册不会发生。rhi/rhi_backend.h 与 sdl2/sdl2_backend.h 里也有同类静态注册器，且是头文件内的 static 对象，每个包含它们的翻译单元都会执行一次注册（覆盖同键，无功能差异但启动开销随包含方数量增长）。
+注册的生命周期问题：sdl2 与 RHI 的注册器写成静态全局对象，本仓库实际的注册代码在 src/UI/sdl2/sdl2_backend_register.cpp 与 src/UI/rhi/rhi_backend_register.cpp（构建目标 mylib_ui_sdl2 与 mylib_ui_rhi），两个文件的注释都要求 WHOLE_ARCHIVE 链接选项，否则静态变量不进链接、注册不会发生。rhi/rhi_backend.h 与 sdl2/sdl2_backend.h 里也有同类静态注册器，且是头文件内的 static 对象，每个包含它们的翻译单元都会执行一次注册（覆盖同键，无功能差异但启动开销随包含方数量增长）。
 
 register_all_backends 注释提到的 sdl2_backend.cpp、opengl_backend.cpp、webui_backend.cpp 在仓库中不存在，该函数实际什么都不做，注册完全依赖静态初始化。
 

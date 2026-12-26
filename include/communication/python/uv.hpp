@@ -79,4 +79,25 @@ MYLIB_API python_result<void> set_uv_path(std::filesystem::path path);
  */
 MYLIB_API std::string uv(std::string cmd);
 
+/**
+ * @brief uv 命令捕获结果（stdout / stderr / 退出码）
+ * @details 2026-12-25 T2 新增：供依赖安装与探测失败时输出明确原因与退出码。
+ */
+struct UvCommandResult {
+    std::string stdout_text;   ///< 标准输出原文
+    std::string stderr_text;   ///< 标准错误原文
+    long exit_code = -1;       ///< 进程退出码；启动失败为 -1
+};
+
+/**
+ * @brief 执行 uv 命令并捕获 stdout、stderr 与真实退出码
+ * @param cmd 命令参数（不包含 uv 本身）
+ * @return 含 stdout、stderr 与退出码的结果；uv 不可用时 exit_code=-1
+ *
+ * Windows 下经绝对路径 powershell.exe -EncodedCommand 执行，并显式
+ * exit $LASTEXITCODE 把 uv 的真实退出码带回 ProcessPipe；stderr 由
+ * ProcessPipe 的独立错误管道捕获，避免 uv 报错信息丢失。
+ */
+MYLIB_API UvCommandResult uv_run(std::string cmd);
+
 } // namespace python

@@ -1,7 +1,7 @@
 # rhi_ui_renderer 模块手册
 
 > 模块文件：include/UI/Window/backend/rhi/rhi_ui_renderer.h
-> 实现文件：src/ui_rhi/rhi_ui_renderer.cpp
+> 实现文件：src/UI/rhi/rhi_ui_renderer.cpp
 > 职责：RHI 后端的 ui_renderer 实现，图元批渲染（直接 GL 路径与 RHI-only 路径双模式）
 > 交叉链接：[../../core/ui_renderer.md §4](../../core/ui_renderer.md)、[shaders/ui_main_shader.md §5](shaders/ui_main_shader.md)、[rhi_ui_context.md §5](rhi_ui_context.md)
 
@@ -93,7 +93,7 @@ SDF 路径：draw_sdf_rounded_rect 在着色器可用时单 drawcall 绘制（m_
 - 实测表现为属性树底部工具栏条（位于 content 裁剪区之外）落在未绘制的清屏色上，出现**深色带**；
   几何本身自洽（grid bounds 底=770、content 底=736、toolbar 740..766），不是布局问题。
 
-**修复后的契约**（`src/ui_rhi/rhi_ui_renderer.cpp` 的 `push_scissor` / `pop_scissor`）：
+**修复后的契约**（`src/UI/rhi/rhi_ui_renderer.cpp` 的 `push_scissor` / `pop_scissor`）：
 
 1. 裁剪在**记录期**绑定。`push_scissor` 在改变栈之前，若在途顶点非空且新旧裁剪不同，
    先 `flush_batch()` 把在途顶点按**旧裁剪**提交；此后记录的顶点才归属新裁剪。
@@ -110,7 +110,7 @@ SDF 路径：draw_sdf_rounded_rect 在着色器可用时单 drawcall 绘制（m_
 底衬（共 4 处绕过），均已在根因修复后移除（行底衬于 2026-11-29 修复轮移除，
 A/B 取证见 §6 ④）。
 
-判定这些条件的纯函数抽在 `src/ui_rhi/ui_rhi_draw_state.h`（`nested_scissor` /
+判定这些条件的纯函数抽在 `src/UI/rhi/ui_rhi_draw_state.h`（`nested_scissor` /
 `effective_scissor` / `needs_flush_before_scissor_switch`），生产路径与
 `tests/rhi/test_ui_rhi_batch.cpp` 共用同一份实现，避免测试另写一套逻辑导致假绿。
 

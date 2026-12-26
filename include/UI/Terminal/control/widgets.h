@@ -64,6 +64,14 @@ public:
     void set_multiline(bool m) { multiline_ = m; }
     void set_flags(cell_flags f) { flags_ = f; }
 
+    bool is_text_truncated() const override {
+        const rect& b = get_bounds();
+        if (b.is_empty() || multiline_) return false;
+        return ui::widget::is_text_truncated(
+            get_text(), b.width, get_text_policy(),
+            [](const std::string& s) { return text_utils::string_width(s); });
+    }
+
     void render(canvas& cvs) override {
         if (!is_visible()) return;
         const auto& pal = palette();
@@ -84,7 +92,8 @@ public:
             primitives::draw_multiline_text(cvs, b, get_text(), fg, bg, flags_);
         else
             primitives::draw_aligned_text(cvs, b, get_text(), h_align_,
-                                          vertical_align::center, fg, bg, flags_);
+                                          vertical_align::center, fg, bg, flags_,
+                                          get_text_policy());
     }
 
 private:
@@ -105,6 +114,14 @@ public:
     void set_on_click(std::function<void()> cb) { on_click_ = std::move(cb); }
     void set_pressed(bool p) { pressed_ = p; }
     bool is_pressed() const { return pressed_; }
+
+    bool is_text_truncated() const override {
+        const rect& b = get_bounds();
+        if (b.is_empty()) return false;
+        return ui::widget::is_text_truncated(
+            get_text(), b.width, get_text_policy(),
+            [](const std::string& s) { return text_utils::string_width(s); });
+    }
 
     void update(int delta_ms) override {
         terminal_widget::update(delta_ms);
@@ -132,7 +149,8 @@ public:
         rect draw_b = b;
         if (offset > 0) draw_b.y += 1;
 
-        primitives::draw_button(cvs, draw_b, get_text(), fg, bg, pressed_ || offset > 0);
+        primitives::draw_button(cvs, draw_b, get_text(), fg, bg,
+                                pressed_ || offset > 0, get_text_policy());
     }
 
     bool is_focusable() const override { return true; }
@@ -215,8 +233,8 @@ public:
 
         std::string label = " " + get_text();
         int max_w = b.width - 2;
-        cvs.draw_text_bounded(x + 2, y, max_w, label,
-                              accent ? pal.accent : fg, bg);
+        cvs.draw_text_ellipsis(x + 2, y, max_w, label, get_text_policy(),
+                               accent ? pal.accent : fg, bg);
     }
 
     bool is_focusable() const override { return true; }
@@ -468,7 +486,7 @@ public:
 
         std::string display = selected_text();
         if (display.empty()) display = get_text();
-        cvs.draw_text_bounded(b.x, b.y, b.width - 2, display, fg, bg);
+        cvs.draw_text_ellipsis(b.x, b.y, b.width - 2, display, get_text_policy(), fg, bg);
         cvs.draw_text(b.x + b.width - 2, b.y, open_ ? U"▲" : U"▼", pal.dim, bg);
 
         // 展开选项列表（动画滑动）
@@ -487,7 +505,7 @@ public:
                 int max_width = (std::max)(b.width, 1);
                 for (int x = b.x; x < b.x + max_w; ++x)
                     cvs.set_cell(x, opt_y, cell{U' ', of, ob});
-                cvs.draw_text_bounded(b.x, opt_y, max_w, text, of, ob);
+                cvs.draw_text_ellipsis(b.x, opt_y, max_w, text, get_text_policy(), of, ob);
             }
         }
     }
@@ -572,7 +590,8 @@ public:
         for (int x = b.x; x < b.x + b.width; ++x)
             cvs.set_cell(x, b.y, cell{U' ', fg, bg});
 
-        cvs.draw_text_bounded(b.x + 1, b.y, b.width - 2, get_text(), fg, bg);
+        cvs.draw_text_ellipsis(b.x + 1, b.y, b.width - 2, get_text(),
+                               get_text_policy(), fg, bg);
     }
 };
 
@@ -752,6 +771,7 @@ public:
 
     void render(canvas& cvs) override {
         if (!is_visible()) return;
+        inner_.get_config().text_policy = get_text_policy();
         inner_.render(cvs, get_bounds());
     }
 
@@ -799,6 +819,7 @@ public:
 
     void render(canvas& cvs) override {
         if (!is_visible()) return;
+        inner_.get_config().text_policy = get_text_policy();
         inner_.render(cvs, get_bounds());
     }
 

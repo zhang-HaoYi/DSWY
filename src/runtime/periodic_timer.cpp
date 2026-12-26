@@ -7,6 +7,9 @@
 
 #include <cmath>
 #include <cstdio>
+#include <exception>
+
+#include "message/print.hpp"
 
 namespace runtime {
 
@@ -195,10 +198,26 @@ void periodic_timer::loop() {
         }
 
         if (cb) {
+            // 回调异常不得穿透定时线程，也不得完全静默：首错与每 100 次错误打
+            // 一条可读日志（含定时器名、触发次数与异常文本），其余由 errors_ 计数。
             try {
                 cb();
+            } catch (const std::exception& e) {
+                const std::uint64_t err_count = errors_.fetch_add(1) + 1;
+                if (err_count == 1 || err_count % 100 == 0) {
+                    print(MES::_err,
+                          "<periodic_timer> 回调异常 timer={} trigger={} errors={} what={}",
+                          label.empty() ? std::string("-") : label,
+                          trigger_count_.load(), err_count, e.what());
+                }
             } catch (...) {
-                errors_.fetch_add(1);
+                const std::uint64_t err_count = errors_.fetch_add(1) + 1;
+                if (err_count == 1 || err_count % 100 == 0) {
+                    print(MES::_err,
+                          "<periodic_timer> 回调未知异常 timer={} trigger={} errors={}",
+                          label.empty() ? std::string("-") : label,
+                          trigger_count_.load(), err_count);
+                }
             }
         }
         trigger_count_.fetch_add(1);

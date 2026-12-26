@@ -7,7 +7,7 @@
 //     /robot_control/depth          米制深度图（depth_msg）
 //     /robot_control/pointcloud     点云（cloud_msg，米制深度经 engine 反投影，
 //                                    发布前光学系→机体系转轴：+X前/+Y左/+Z上）
-//     /robot_control/image_stereo   左目彩色图（image_msg，原始 BGR 字节）
+//     /robot_control/image_stereo   左目彩色图（image_msg，JPEG q90 压缩，失败回退 raw）
 //
 // D12 红线（2026-12-03 库更新后的口径）：
 //   库内置标定默认有效，get_depth_image 直出公制米（无效 0.0f，有效判据 z > 0）。
@@ -44,6 +44,8 @@
 #include "CV/camera/stereo_camera.h"            // CV::StereoCamera（D12 新口径）
 #include "engine/core/depth_backproject_cv.h"   // 米制深度 -> 点云（CV 内参重载）
 
+#include <opencv2/imgcodecs.hpp>                // cv::imencode：image JPEG q90 压缩
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -51,6 +53,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -75,6 +78,8 @@
 using namespace robot_control;
 
 namespace {
+
+constexpr std::size_t kMaxImageBytes = 1u << 26;    // 64 MB 彩色/JPEG 字节（与 realsense_camera_node 同口径）
 
 /// 命令行选项：全部带默认值，与 --help 打印的参数表逐项对应
 struct node_options {
@@ -722,43 +727,103 @@ int main(int argc, char** argv) {
         }
     }, "depth+cloud");
 
-    // 左目 image：原始 BGR 字节，全分辨率发布（D11 靠降频，默认 5Hz）
+    // 左目 image：JPEG q90 压缩（codec=1）全分辨率发布，失败回退 raw（codec=0）。
+    // 复用 im / jpeg_buf 缓冲避免每帧分配；异常防护与 realsense_camera_node 对齐。
+    std::atomic<bool> jpeg_err_logged{false};
+    image_msg im;
+    std::size_t im_capacity = 0;
+    std::vector<unsigned char> jpeg_buf;
     runtime::periodic_timer image_timer(opt.image_rate_hz, [&]() {
-        cv::Mat left;
-        if (!cam.get_left_image(left) || left.empty()) {
+        try {
+            cv::Mat left;
+            if (!cam.get_left_image(left) || left.empty()) {
+                ++skip_image;
+                return;
+            }
+            if (left.dims != 2 || left.cols <= 0 || left.rows <= 0 ||
+                left.type() != CV_8UC3 || left.elemSize() != 3) {
+                log_line(now_stamp() + " [ERR] [image] 左目彩色图非法（type/dims/size），跳过本帧");
+                ++skip_image;
+                return;
+            }
+            const bool continuous = left.isContinuous();
+            const std::size_t step = static_cast<std::size_t>(left.cols) * left.channels();
+            const std::size_t need = step * static_cast<std::size_t>(left.rows);
+            if (need == 0 || need > kMaxImageBytes || (!continuous && left.step[0] < step)) {
+                log_line(now_stamp() + " [ERR] [image] 缓冲步长/尺寸非法，跳过本帧");
+                ++skip_image;
+                return;
+            }
+            if (!continuous) left = left.clone();
+
+            im.seq = ++seq;
+            im.width = static_cast<std::uint32_t>(left.cols);
+            im.height = static_cast<std::uint32_t>(left.rows);
+            im.channels = static_cast<std::uint32_t>(left.channels());
+            im.step = static_cast<std::uint32_t>(step);
+            // 仅容量不足时扩容；上帧 jpeg 码流较短会使 size 小于 need，需恢复 size 承接 memcpy
+            if (im_capacity < need) {
+                im.data.resize(need);
+                im_capacity = need;
+            } else if (im.data.size() != need) {
+                im.data.resize(need);
+            }
+            if (im.data.size() != need) {
+                log_line(now_stamp() + " [ERR] [image] 缓冲分配不符，跳过本帧");
+                ++skip_image;
+                return;
+            }
+            std::memcpy(im.data.data(), left.data, need);
+
+            // JPEG q90 压缩（与 realsense_camera_node 同口径）：在 memcpy 之后、
+            // hash/probe/publish 之前完成。宽/高/通道/step 保持解压后原始尺寸
+            // （1280x720x3, step=3840），与深度逐像素对齐；编码失败回退 raw 并限流打一次 [ERR]。
+            im.codec = 0;
+            jpeg_buf.clear();
+            try {
+                if (cv::imencode(".jpg", left, jpeg_buf,
+                                 {cv::IMWRITE_JPEG_QUALITY, 90}) && !jpeg_buf.empty()) {
+                    im.data.assign(jpeg_buf.begin(), jpeg_buf.end());
+                    im.codec = 1;
+                }
+            } catch (const cv::Exception&) {
+                jpeg_buf.clear();
+            }
+            if (im.codec == 0 && !jpeg_err_logged.exchange(true)) {
+                log_line(now_stamp() + " [ERR] image JPEG 编码失败，回退 raw 原始 BGR（本轮只报一次）");
+            }
+            if (im.data.empty() || im.data.size() > kMaxImageBytes) {
+                log_line(now_stamp() + " [ERR] [image] 发送载荷为空或超限，跳过本帧");
+                ++skip_image;
+                return;
+            }
+
+            // 指纹在编码后计算，哈希覆盖实际发送字节，确保 RX 自订阅探针 tx_match 成立
+            const std::uint32_t h = fnv1a32(im.data.data(), im.data.size());
+            image_ring.push(im.seq, h);
+            image_pub.publish(im);
+            ++tx_image;
+
+            if (!opt.quiet) {
+                // 24 字节头（6 个 u32）+ 实际发送字节
+                const std::size_t bytes = im.data.size() + 24;
+                char b[360];
+                std::snprintf(b, sizeof(b),
+                              "{\"seq\":%u,\"w\":%u,\"h\":%u,\"ch\":%u,"
+                              "\"codec\":%u,\"bytes\":%zu,\"frags\":%zu,"
+                              "\"hash\":\"%s\"}",
+                              im.seq, im.width, im.height, im.channels, im.codec, bytes,
+                              (bytes + message::node::kMaxFragmentBody - 1) /
+                                  message::node::kMaxFragmentBody,
+                              hex32(h).c_str());
+                log_tx(cfg.topic_image_stereo, b);
+            }
+        } catch (const cv::Exception& e) {
+            log_line(now_stamp() + std::string(" [ERR] [image] OpenCV 异常，跳过本帧: ") + e.what());
             ++skip_image;
-            return;
-        }
-        if (!left.isContinuous()) left = left.clone();
-
-        image_msg im;
-        im.seq = ++seq;
-        im.width = static_cast<std::uint32_t>(left.cols);
-        im.height = static_cast<std::uint32_t>(left.rows);
-        im.channels = static_cast<std::uint32_t>(left.channels());
-        im.step = im.width * im.channels;
-        im.data.resize(static_cast<std::size_t>(im.step) * im.height);
-        for (std::uint32_t r = 0; r < im.height; ++r) {
-            std::memcpy(im.data.data() + static_cast<std::size_t>(r) * im.step,
-                        left.ptr(static_cast<int>(r)), im.step);
-        }
-
-        const std::uint32_t h = fnv1a32(im.data.data(), im.data.size());
-        image_ring.push(im.seq, h);
-        image_pub.publish(im);
-        ++tx_image;
-
-        if (!opt.quiet) {
-            const std::size_t bytes = im.data.size() + 20;
-            char b[320];
-            std::snprintf(b, sizeof(b),
-                          "{\"seq\":%u,\"w\":%u,\"h\":%u,\"ch\":%u,\"bytes\":%zu,"
-                          "\"frags\":%zu,\"hash\":\"%s\"}",
-                          im.seq, im.width, im.height, im.channels, bytes,
-                          (bytes + message::node::kMaxFragmentBody - 1) /
-                              message::node::kMaxFragmentBody,
-                          hex32(h).c_str());
-            log_tx(cfg.topic_image_stereo, b);
+        } catch (const std::exception& e) {
+            log_line(now_stamp() + std::string(" [ERR] [image] 异常，跳过本帧: ") + e.what());
+            ++skip_image;
         }
     }, "image");
 

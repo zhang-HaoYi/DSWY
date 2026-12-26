@@ -1,6 +1,6 @@
 # compiler 开发手册（declarative）
 
-> 模块文件：`src/ui_core/declarative/compiler.cpp`（实现），接口见 `include/UI/declarative/compiler.h`
+> 模块文件：`src/UI/core/declarative/compiler.cpp`（实现），接口见 `include/UI/declarative/compiler.h`
 > 职责：把 ui_node 声明树编译为现有控件树——类型映射经 factory_registry 创建控件、属性求值（`@{state}` 绑定 + `${pal.xxx}` 主题令牌）、几何/文本/名称与类型化属性映射、布局求解写回、递归挂载。
 > 交叉链接：[ui_node.md](./ui_node.md)、[html_semantic.md](./html_semantic.md)、[../control/model/button.md](../control/model/button.md)、[../scene.md](../scene.md)
 

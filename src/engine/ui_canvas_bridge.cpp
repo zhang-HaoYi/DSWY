@@ -271,7 +271,7 @@ struct uiCanvasBridge::impl {
         hue += k_hue_step_deg;
     }
 
-    // ── rhi 资源创建（照 src/ui_rhi/rhi_ui_renderer.cpp initialize_rhi_resources 母本）──
+    // ── rhi 资源创建（照 src/UI/rhi/rhi_ui_renderer.cpp initialize_rhi_resources 母本）──
     bool init_rhi_resources() {
         try {
             const bool is_dx = dev->get_backend_type() == rhi::backend_type::directx12;
@@ -747,7 +747,7 @@ void uiCanvasBridge::shutdown() {
     // make_current（同 opengl_window_adapter::render_ui 口径），释放后恢复
     // done_current，避免在无 current 上下文下删 GL 对象（对象泄漏/误删）。
 #ifdef MYLIB_RHI_HAS_OPENGL
-    rhi::opengl::gl_context* gl_ctx = nullptr;
+    rhi::context* gl_ctx = nullptr;
     if (im.is_gl && im.adapter) {
         auto* gl_ad = dynamic_cast<ui::opengl_window_adapter*>(im.adapter);
         if (gl_ad) gl_ctx = gl_ad->get_gl_context();

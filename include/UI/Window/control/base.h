@@ -13,8 +13,10 @@
 #include "../core/ui_event.h"
 #include "../core/ui_renderer.h"
 #include "../core/animation.h"
+#include "../../Widget/text_policy.h"
 #include "mixin/mixin_entry.h"
 #include "../../../message/print.hpp"
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <string>
@@ -31,6 +33,10 @@ class control_base
       public mixin::event_handler<control_base>,       // 事件处理
       public mixin::hierarchy_mixin<control_base>,     // 层级结构
       public mixin::animation_mixin<control_base> {    // 动画系统
+
+protected:
+    ui::widget::TextPolicy text_policy_;
+    std::string tooltip_text_;
 
 public:
     control_base() = default;
@@ -84,6 +90,33 @@ public:
     // ===== 字体管理 =====
     virtual void set_font(ui_font* /*font*/) {}
     virtual ui_font* get_font() const { return nullptr; }
+
+    // ===== 通用省略号与悬浮气泡属性（与 Terminal 侧对称）=====
+    void set_text_policy(const ui::widget::TextPolicy& policy) { text_policy_ = policy; }
+    const ui::widget::TextPolicy& get_text_policy() const { return text_policy_; }
+    void set_tooltip_text(const std::string& text) { tooltip_text_ = text; }
+    const std::string& get_tooltip_text() const { return tooltip_text_; }
+    void set_tooltip_enabled(bool enabled) { text_policy_.tooltip_enabled = enabled; }
+    bool get_tooltip_enabled() const { return text_policy_.tooltip_enabled; }
+    void set_tooltip_delay_ms(int delay_ms) {
+        text_policy_.tooltip_delay_ms = (std::max)(0, delay_ms);
+    }
+    int get_tooltip_delay_ms() const { return text_policy_.tooltip_delay_ms; }
+    void set_ellipsis_enabled(bool enabled) { text_policy_.ellipsis_enabled = enabled; }
+    bool get_ellipsis_enabled() const { return text_policy_.ellipsis_enabled; }
+    void set_ellipsis_text(const std::string& text) { text_policy_.ellipsis_text = text; }
+    const std::string& get_ellipsis_text() const { return text_policy_.ellipsis_text; }
+
+    // 控件当前文本是否因超出自身显示区而被省略；由具体控件覆写
+    virtual bool is_text_truncated() const { return false; }
+
+    // 显式 tooltip 优先；否则仅对已截断文本返回全文
+    std::string effective_tooltip_text() const {
+        if (!get_tooltip_enabled()) return std::string();
+        if (!tooltip_text_.empty()) return tooltip_text_;
+        if (is_text_truncated()) return get_text();
+        return std::string();
+    }
 
     // ===== 层级管理（在 control_base 中实现，不依赖 hierarchy_mixin）=====
     /// 深度优先遍历所有子控件（递归）

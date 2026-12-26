@@ -213,7 +213,7 @@ int main() {
 | 展开位置 | 库目标 | 宏 |
 |---|---|---|
 | `src/CV/io/stb_image.cpp` | `mylib_CV` | `STB_IMAGE_IMPLEMENTATION` + `STB_IMAGE_WRITE_IMPLEMENTATION` |
-| `src/ui_rhi/stb_impl.cpp` | `mylib_ui_rhi` | `STB_IMAGE_IMPLEMENTATION` + `STB_TRUETYPE_IMPLEMENTATION` |
+| `src/UI/rhi/stb_impl.cpp` | `mylib_ui_rhi` | `STB_IMAGE_IMPLEMENTATION` + `STB_TRUETYPE_IMPLEMENTATION` |
 
 两处都展开 `STB_IMAGE_IMPLEMENTATION`，而 stb_image 的公开函数默认非 static（`STBIDEF`）。两个静态库若被同一可执行文件同时链接，可能触发符号重复（MSVC 下 `LNK2005`）。静态库的按需抽取特性使该冲突并非必然发生，取决于最终链接了哪些目标文件。
 

@@ -2,7 +2,7 @@
 
 C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容层、UI 六大模块。
 
-**更新日期**: 2026-12-24（最新 Unreleased 条目；版本未升号）
+**更新日期**: 2026-12-26（最新 Unreleased 条目；版本未升号）
 
 ## 当前状态
 
@@ -17,6 +17,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **Robot Control 专项 bug 调优与 UI 反哺 RHI 化（2026-12-26）** | ✅ 完成（T1/T2/T2B/T3/T4/T5/T6/T7 全部质量轮与修复审查轮通过） | RealSense 同步枚举阻塞 detach 超时加固、yolov8pose 关键包实测导入与自动补装、双路 RGB 择一与双目 JPEG q90；3D 初始 yaw=0/pitch=-1.26 与左键 pan/滚轮 zoom/Ctrl+左键 orbit/eye.z>=0；UI 侧裸 GL 276→0、RHI 抽象补齐 GL/DX12 双后端；仿 ROS 动态绑定与格式不匹配弹窗、双侧 tooltip 对称；T5 回归 0x1282 与三视图 GL 状态泄漏修复、T1/T2 包子进程独立可见控制台与日志双写恢复；定向 CTest 14/14、t5-smoke 620 帧 0x1282=0。真机挂账见「已知问题」。方案 `docs/compose/plans/2026-12-25-2026-12-25-robot-control专项bug调优与UI反哺RHI化.md`，详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-26 条目。 |
 | **v3 训练器专项三阶段三：混合精度与 DX12 工具链（T13–T20，2026-12-24）** | ✅ 完成（T13–T16/T10/T18-residual/materialize/T19/T20 各质量轮通过；T17 blocked：驱动 621.40 < 635.05） | E1 ≤100 必达达成（清洁窗中位 64.3408 ms/图；新 exe 非严格清洁窗 94.696 ms/图）；fp16 路线 A/B、RHI 描述符共享 slab 池 + 大缓存、Agility 1.621 + DXC 1.10 静态准备、纯拷贝消除 + GPU→Tensor 直写接管；SM 6.10 LinAlg 硬件矩阵核未引入（驱动门）；LICENSE=MITNC-1.0；publish.bat 删除待 GitHub Actions 打包；库改名与 My_lib 前缀迁移待做。方案 `docs/compose/plans/2026-12-19-v3训练器专项三-性能线10图1s.md`，详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-24 条目。 |
 | **灵枢专项 TUI 构造与模型参数分目录（2026-12-24）** | ✅ 完成（T1–T9 + T8 最终质量轮 + T10 七项修复与修复审查轮通过；P1–P4 根文档补记完成） | 五页终端 TUI 与鼠标反哺（不引入 Window UI 构型）、--TUI 入口、Ctrl 键码与 Ctrl+D 下载覆盖层、每模型参数分目录、设置页靠齐 LM Studio 与搜索页量化变体；灵枢 ctest 31/31、C1–C10 与 STANDARDS §7 十项通过。方案 `docs/compose/plans/2026-12-22-2026-12-22-灵枢专项TUI构造与模型参数分目录.md`，载体 `docs/compose/checkpoints/s-a1cb615e76/`，详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-24 条目。 |
 | **灵枢 task 接口与 llama 多后端安装增强（2026-12-22）** | ✅ 完成（T1–T6 各质量轮通过） | 修复 install 10s 误报后端不可达：后端异步投递 + GET /api/task 只读实时快照（10s 轮询、40min 预算、同指令去重续接），download/build 进度统一字段；--cuda/--rocm/--vk/--cpu 四强制后端开关 + llama_backend 键 + 独立 build_<backend> 与 bin/llama_<backend>/；comm::git 进度回调反哺。方案 `docs/compose/plans/2026-12-22-2026-12-22-灵枢task接口与llama多后端安装-md.md`，详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-22 条目。 |
@@ -184,6 +185,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 ## 已知问题
 
 ### 未修
+- **Robot Control 真机挂账（2026-12-26）**：用户原话「但RealSense 彩色流设备侧依然存在问题，当前在线的是双目相机。」——RealSense 彩色流在 Windows 相机程序亦读不出，判为设备色彩流侧问题（代码未改）；T1 真机复现门、T5 深度/RGB 真机像素与 camera_info 源匹配、yolov8-pose 全量 torch 2.9.1+cu128 补装与 `rocore --run yolov8-pose` 均待用户环境确认，不得冒充通过。详载 [CHANGELOG.md](CHANGELOG.md) 2026-12-26 条目。
 - **v3 训练器专项三阶段三挂账（2026-12-24）**：T17 SM 6.10 LinAlg 硬件矩阵核 blocked（NVIDIA 驱动 32.0.16.2140 = 621.40 < 635.05；未引入，未改 SM 6.9 CoopVector；用户备注微软称纯 DX12 在 AI 负载仅能发挥硬件实例 5–10%）；E1 新 exe 非严格清洁窗中位 94.696 ms/图、相邻读数漂移约 30 ms 未归因（清洁窗 64.3408）；materialize 直写 Vulkan/debug 仅代码审计（Vulkan 被 compute_context 排除）；supports_capability 未缓存/部署广度登记；库将改名（新名待定）与 My_lib 前缀迁移、GitHub Actions 打包脚本待补（publish.bat 已删）。
 - **灵枢 TUI 人工验收与历史遗留挂账（2026-12-24 T10 最终质量轮）**：对话界面问题按用户原话第 5 项「对话界面，有些问题，后续在说」待用户补充具体现象，本任务未改 Chat 业务行为；真机控制台鼠标/视觉与真实魔搭网络验收归用户按 [tui.md](docs/开发手册/examples/灵枢/tui.md) §9.2 等清单确认；`test_terminal_list_view` 历史 LNK2019（2026-08-22 未链 ui_terminal）、10 条额外手册历史死链（HEAD 既有、新增 0）、POSIX `enable_raw_mode` 恒 false、覆盖层 10s 轮询最坏卡帧约 5s、VT 鼠标 ssh/ConPTY 未实测、量化/变体缓存无失效入口；`LINGSHU_BUILD_UI=ON` 全量独立树未建（用户裁定「不要全量构建，只构建你更改过的测试内容」，由 gate_on/gate_off 门禁代替）。详载 [CHANGELOG.md](CHANGELOG.md) 2026-12-24 条目。
 - **v3 GPU 批训练 3× 预期未达（2026-12-19 T5/T6 挂账）**：缺省 batch 档实测 180.10–187.12 ms/图（≈2.47–2.65× T1 基线 462–478 ms/图），达 ≥2× 硬线、未达 3×（≤157 ms/图）、未进 <1s/批；继续方向见 train.md §13.19（c2f/detect_head 内核、GPU 批路径 BN 统计/命令批合并与输出下载削减）。另 BN mini-batch 语义（用户裁定接受）使 GPU 批路径训练轨迹与逐样本臂不同（epoch-0 loss 约 +0.7%）；回退档 `MYLIB_V3_TRAIN_BATCH_GPU=0`（1391–2471 ms/图）性能受窗口负载影响大，仅作 A/B 能力保留。详载 CHANGELOG 2026-12-19 条目。

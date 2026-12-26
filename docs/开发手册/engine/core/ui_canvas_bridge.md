@@ -218,7 +218,7 @@ const rhi::context* native_context() const;
 ### 5.1 GL 渲染链路
 
 1. **着色器**（内嵌字符串，无外部资源）：GL 组合源码 `"#vertex\n" + vs + "\n#fragment\n" + fs`（每段自带 `#version 460 core`，经 `gl_shader::parse_shader_code` 按标记切分，同 `ui_main_shader.h` 口径）——顶点直通 `gl_Position`，颜色 varying 传递；DX12 为 VS/PS 独立 HLSL、入口 `main`、语义 `POSITION0/COLOR0`（同 ui 口径）。
-2. **管线**（母本 `src/ui_rhi/rhi_ui_renderer.cpp::initialize_rhi_resources`）：RGBA8 render pass（`color_load_op=load`——三角形前的清屏由适配器负责）、`triangle_list`、`cull_mode=none`、深度关、alpha 混合开、viewport = 画布全尺寸；资源 create 时一次建好、跨帧复用。
+2. **管线**（母本 `src/UI/rhi/rhi_ui_renderer.cpp::initialize_rhi_resources`）：RGBA8 render pass（`color_load_op=load`——三角形前的清屏由适配器负责）、`triangle_list`、`cull_mode=none`、深度关、alpha 混合开、viewport = 画布全尺寸；资源 create 时一次建好、跨帧复用。
 3. **顶点**：`bridge_vertex { float x,y; float r,g,b,a; }`（stride 24 字节），三角形 NDC 基形 A`(0,0.70)` / B`(-0.68,-0.55)` / C`(0.68,-0.55)`；每帧 `upload_triangle()` 用 `hsv_pure_rgb(hue + 120°·i)` 填三顶点色，`map` 重传后 `hue += 18°`。
 4. **录制提交**：`begin → set_viewport → bind_pipeline → [DX12: begin_ui_render_pass 带 clear] → bind_vertex_buffer → draw(3) → [DX12: end_ui_render_pass → PRESENT] → end → submit_and_wait`；成功 `draw_count++`，失败 `error_count++` 打 `_err`。
 

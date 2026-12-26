@@ -36,7 +36,9 @@
 
 内部 impl 关键成员：`subs_`（id→`sub_entry{topic, binary, text_cb, bin_cb}`）、`reasm_`（重组器）、`stats_`（与重组器**共用同一张统计表**）、socket 句柄、`tx_dest`（启动期解析的发送目标）、`joined`（入组成败）、`seq`（发送序号）、故障注入参数。
 
-内部常量：接收轮询 100 ms、收/发缓冲各 4 MB、单次 recv 缓冲 2048 B。
+内部常量：接收轮询 100 ms、收/发缓冲各 4 MB、单次 recv 缓冲 2048 B、单片发送超时 `kSendTimeoutMs=1000ms`、整帧发送预算 `kSendBatchBudgetMs=3000ms`。
+
+命名空间：本实现 TU 以嵌套别名 `namespace MES::node = message::node` 对齐 STANDARDS §1.4/§7 的 `MES::node` 口径，头文件声明的历史命名空间 `message::node` 保持不变，不扩大其他 TU 的违规面（§0 渐进整改）。
 
 ## 4. API 参考
 
@@ -80,7 +82,7 @@ void set_tx_fault(double drop_rate, bool reorder);
 
 | 函数 | 行为 |
 |---|---|
-| `start` | ① `prepare_tx_dest` 解析组播地址（失败=启动失败）；② `resolve_iface_addr`（显式接口时解析，失败=启动失败）；③ `open_sender`（LOOP/TTL、SO_SNDBUF、显式接口时 `IP_MULTICAST_IF` **失败即拒启动**）；④ `open_receiver`（SO_REUSEADDR、SO_RCVBUF、bind、`IP_ADD_MEMBERSHIP`——**入组失败非致命**，`joined=false`）；⑤ 起接收线程 |
+| `start` | ① `prepare_tx_dest` 解析组播地址（失败=启动失败）；② `resolve_iface_addr`（显式接口时解析，失败=启动失败）；③ `open_sender`（LOOP/TTL、`SO_SNDTIMEO=1000ms` **失败即拒启动**、SO_SNDBUF、显式接口时 `IP_MULTICAST_IF` **失败即拒启动**）；④ `open_receiver`（SO_REUSEADDR、SO_RCVBUF、bind、`IP_ADD_MEMBERSHIP`——**入组失败非致命**，`joined=false`）；⑤ 起接收线程 |
 | `shutdown` | `running=false` → join 接收线程（100 ms tick 内返回）→ 关 socket → `purge` + `clear_pending`；幂等 |
 | `publish`（JSON） | `data.size() > 1368` → 计 `malformed` + `print(_war, …)` 后**丢弃**（JSON 不分片）；否则 `fragment_message(binary=false)` 逐片发送，`add_tx`（`message_done = ok==片数`） |
 | `publish_binary` | 任意长度自动分片（128 KB → 96 片）；逐片发送 + `add_tx` |
@@ -103,6 +105,10 @@ void set_tx_fault(double drop_rate, bool reorder);
 | `set_multicast_interface` 迟调 | `running` 为 true 时直接 return（不生效、不报错） |
 | 故障注入 | 仅影响发送路径（`send_batch`），默认全关；用于复现乱序/丢片下重组与超时计数 |
 | 性能注释 | 674 片突发耗时与订阅方数量正相关（回环扇出复制），与 SO_SNDBUF 无关（源码注释实测口径） |
+| 发送链防卡死（T1） | `SO_SNDTIMEO=1000ms` 给单片 `sendto` 上界；`sock_mtx_` 串行化 `send_datagram` 与 `close_sockets`，避免 shutdown 与发送线程并发时关闭/复用句柄；`seq` 为原子自增，四定时器并发 publish 安全；协议与分片格式不变 |
+| 发送失败取证（修复轮） | `send_datagram` 失败（含 `SO_SNDTIMEO` 超时 / socket 未打开 / 预算耗尽）从 MLFG 头解出 `msg_seq`、`frag_idx/frag_count`，打 `[ERR]` 含 socket 错误文本并记入 `last_error()`；日志形如 `<udp_mcast> [ERR] 发送失败 msg_seq=... frag=.../... reason=...` |
+| 整帧发送预算（修复轮） | `send_batch` 起算 `kSendBatchBudgetMs=3000ms` 总预算传给 `send_datagram`；预算尾段在 `sock_mtx_` 内收紧单片 `SO_SNDTIMEO` 并在发后恢复，超预算即停本帧余下分片，避免 674 片逐片各 1000ms 造成最坏 674s；持锁顺序与 MLFG 协议不变 |
+| `open_sender` 竞态（修复轮） | 发送 socket 的全部 `setsockopt`（含 `SO_SNDTIMEO` / `SO_SNDBUF` / `IP_MULTICAST_IF`）与句柄赋值都在 `sock_mtx_` 内完成；失败路径在锁内直接关闭本句柄（不调 `close_sockets()` 以免重入死锁）；`open_receiver` 同样纳入 `sock_mtx_` |
 
 ## 6. 完整示例
 

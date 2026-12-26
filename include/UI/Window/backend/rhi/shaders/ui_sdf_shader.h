@@ -99,12 +99,20 @@ inline std::string ui_sdf_combined_glsl() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// DirectX 12 / HLSL（SM 5.0，原生）
-// b0 与 GLSL uniform 一一对应；border_width>0 走边框分支
+// DirectX 12 / HLSL（SM 5.0，原生；VS/PS 共享 b0 根常量块）
+// b0 布局（32 位浮点偏移，与 include/rhi/types.h 的统一约定一致）：
+//   0..15  u_projection、16..19 u_rect、20 u_radius、21 u_border_width、
+//   24..27 u_color、28..31 u_border_color
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_ui_sdf_vs_hlsl = R"(
-cbuffer UISDFVS : register(b0) {
+cbuffer UISDFConstants : register(b0) {
     row_major float4x4 u_projection;
+    float4 u_rect;
+    float  u_radius;
+    float  u_border_width;
+    float2 u_pad;
+    float4 u_color;
+    float4 u_border_color;
 };
 
 struct VSInput {
@@ -129,12 +137,13 @@ PSInput main(VSInput input) {
 )";
 
 inline const char* k_ui_sdf_fs_hlsl = R"(
-cbuffer UISDFFS : register(b0) {
-    float4 u_rect;          // x, y, width, height
-    float  u_radius;        // 圆角半径
+cbuffer UISDFConstants : register(b0) {
+    row_major float4x4 u_projection;
+    float4 u_rect;
+    float  u_radius;
     float  u_border_width;
-    float  u_pad0;
-    float4 u_color;         // 填充颜色
+    float2 u_pad;
+    float4 u_color;
     float4 u_border_color;
 };
 
@@ -144,7 +153,6 @@ struct PSInput {
     float4 color       : COLOR0;
 };
 
-// 有符号距离场：圆角矩形
 float sdRoundedBox(float2 p, float2 b, float r) {
     float2 q = abs(p) - b + float2(r, r);
     return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0, 0.0))) - r;
@@ -154,9 +162,6 @@ float4 main(PSInput input) : SV_Target {
     float2 p = input.tex_coord * 2.0 - 1.0;
     float2 half_size = u_rect.zw * 0.5;
     float dist = sdRoundedBox(p * half_size, half_size, u_radius);
-
-    // 覆盖率：内部(dist<0) ⇒ 1，边界 1px 反走样后到外部 0（与 GLSL 变体同式，
-    // 旧实现的 smoothstep 方向反了 ⇒ 填充区 alpha=0，见 GLSL 段注释）
     float cov_outer = 1.0 - smoothstep(-1.0, 0.0, dist);
 
     if (u_border_width > 0.0) {

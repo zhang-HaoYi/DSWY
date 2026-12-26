@@ -8,7 +8,7 @@
 
 - **控件裁剪矩形**（`control/model.h`）：`control::model` 新增可选裁剪 `set_clip_rect(rect)` / `clear_clip_rect()`——渲染时压入/弹出 scissor（`push_scissor`/`pop_scissor`），用于滚动区域内的控件避免越界绘制（如聊天气泡限制在消息区内，不再覆盖输入框）
 - **scene 滚轮兜底回调**（`scene.h`）：新增公共成员 `on_wheel`（`std::function<bool(ui_event&)>`）——`handle_event` 中控件层无人消费滚轮事件（如自由气泡布局的消息区）时调用，回调返回 `true` 表示已消费；滚轮值位于 `event.mouse()->wheel_y`
-- **IME 候选窗修复**（`src/ui_core/window_manager.cpp`）：`create_window` 创建原生 SDL 窗口前设置 `SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1")`，修复 Windows 下 SDL2 窗口中文输入法候选窗不显示（仅 composition 输入生效）的问题
+- **IME 候选窗修复**（`src/UI/core/window_manager.cpp`）：`create_window` 创建原生 SDL 窗口前设置 `SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1")`，修复 Windows 下 SDL2 窗口中文输入法候选窗不显示（仅 composition 输入生效）的问题
 
 ---
 
@@ -43,7 +43,7 @@ WindowUI 是 My_lib 的跨平台窗口 GUI 子系统，采用四层架构：
 - **控件组合**: 支持 `panel` 嵌套任意子控件
 - **双主题**: Fluent Design + Material Design 开箱即用
 - **事件统一**: `ui_event` 统一封装鼠标/键盘/窗口事件，携带 `source_window_id` 溯源
-- **声明式布局引擎 (S2)**: `include/UI/declarative/layout.h` + `layout_solver.h`（`src/ui_core/declarative/layout_solver.cpp`）
+- **声明式布局引擎 (S2)**: `include/UI/declarative/layout.h` + `layout_solver.h`（`src/UI/core/declarative/layout_solver.cpp`）
   提供约束驱动、两趟（measure + layout）求解的 flex 布局引擎——`layout_descriptor` 描述容器（row/column、主/次轴
   对齐、gap、padding、子级 flex 权重、min/max、百分比）与叶子（尺寸/弹性/边距/align_self）；`box_solver` 纯函数
   求解整棵 `ui_node` 树为「节点 → bounds」映射，编译期由编译器 `set_bounds` 写回控件，替代绝对坐标硬编码。
@@ -538,7 +538,7 @@ scene.init(sdl_adapter);
   - `control/model/property_grid.h` 增补：`set_button_visible` / `button_visible` / `button_rect` 逐按钮显隐（按目标图隐藏 Duplicate）；渲染侧标签省略号截断、折叠标记 ASCII 化（`v`/`>`）、工具栏暗底浅字配色（#2B3540/#E9F0F6）
   - 手册：`docs/开发手册/ui/Window/render/{layer_state,view_scene_data,view_renderer,README}.md`、`docs/开发手册/ui/Window/interaction/pick_tool.md`，`control/model/property_grid.md` 同步增补
 - **v3.12.0 (2026-11-27)**：`property_grid` 属性表格控件（反哺入库，T2）
-  - 新增 `control/model/property_grid.h`（声明）+ `src/ui_core/property_grid.cpp` / `property_grid_render.cpp`（实现，已登记进 `src/ui_core/CMakeLists.txt`）：rviz Displays 风格属性树——扁平行数据（`id/parent_id`）+ DFS 可见列表 + 展开/折叠/展开全部/折叠全部 + 六种值列行内控件（label/text/checkbox/dropdown/spinbox/color，复用库内既有控件与 `color_picker`，**零新第三方依赖**）+ 底部 Add/Duplicate/Remove/Rename 按钮组（使能随选中联动，禁用配色由网格自改）
+  - 新增 `control/model/property_grid.h`（声明）+ `src/UI/core/property_grid.cpp` / `property_grid_render.cpp`（实现，已登记进 `src/UI/core/CMakeLists.txt`）：rviz Displays 风格属性树——扁平行数据（`id/parent_id`）+ DFS 可见列表 + 展开/折叠/展开全部/折叠全部 + 六种值列行内控件（label/text/checkbox/dropdown/spinbox/color，复用库内既有控件与 `color_picker`，**零新第三方依赖**）+ 底部 Add/Duplicate/Remove/Rename 按钮组（使能随选中联动，禁用配色由网格自改）
   - `control_type` 枚举新增 `property_grid`（位于 `custom` 前，仿 `canvas` 先例），`scene::ensure_builtin_controls` 自动注册工厂；**整体覆盖 `handle_event`**（基类 switch 无 `mouse_wheel` 分支），滚轮/键盘/文本/弹层转发全走此入口
   - 回声安全：程序化 `set_row_value`/`select_row`/`expand_*` 一律不触发回调（`suppress_callbacks_` 抑制行内控件 `set_*` 自身的回调转发）；用户交互路径正常触发 `on_value_changed/on_value_commit/on_select/on_expand_changed`
   - 内联改名（Enter/失焦提交，`set_on_rename_request` 为逃生口）、取色器内联展开、spinbox 步进三角与滚轮步进、纵向滚动条、TAB/焦点经 `children()` 暴露给 scene
@@ -549,7 +549,7 @@ scene.init(sdl_adapter);
 - **v3.11.7 (2026-09-18)**：控件裁剪矩形 + scene 滚轮兜底 + IME 候选窗修复
   - `control::model`（`control/model.h`）新增可选裁剪矩形 `set_clip_rect(rect)` / `clear_clip_rect()`：渲染时压入/弹出 scissor，滚动区域内控件不越界绘制（灵枢聊天气泡限制在消息区内）
   - `scene`（`scene.h`）新增公共滚轮兜底回调 `on_wheel`（`std::function<bool(ui_event&)>`）：`handle_event` 中 `dispatch_to_controls` 未消费且事件为 `mouse_wheel` 时调用，返回 `true` 即已消费；滚轮值在 `event.mouse()->wheel_y`
-  - `window_manager::create_window`（`src/ui_core/window_manager.cpp`）：创建原生 SDL 窗口前 `SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1")`，修复 Windows 下 SDL2 窗口中文输入法候选窗不显示
+  - `window_manager::create_window`（`src/UI/core/window_manager.cpp`）：创建原生 SDL 窗口前 `SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1")`，修复 Windows 下 SDL2 窗口中文输入法候选窗不显示
 
 - **v3.11.5 (2026-09-12)**：内置 `canvas` 控件 + `sw_framebuffer` 公共工具
   - 新增 `control/canvas.h`：调用者自行绘制的空白画布，**纯回调设计（无虚基类）**；`control_type` 枚举新增 `canvas`（位于 `custom` 前），`scene::ensure_builtin_controls` 自动注册工厂；`control_type::custom` 标记为「实验槽位」（单槽位谁注册谁独占，新代码改用 canvas）
@@ -563,11 +563,11 @@ scene.init(sdl_adapter);
 - **v3.11.4 (2026-09-12)**：render_backend 分发 + 平台适配器工厂钩子
   - `ui_config`（`core/ui_types.h`）与 `frameless_spec`（`declarative/frameless_window.h`）新增 `render_backend` 字段（`ui_backend_type`，缺省 `sdl2` 保持历史行为），`make_ui_config` 直映
   - `window_manager` 新增平台适配器工厂钩子 `set_platform_adapter_factory()/has_platform_adapter_factory()`：`create_window` 按 `render_backend` 分发；SDL2 为内置缺省路径，opengl/directx12 等由后端模块注册工厂后启用，**未注册时告警回退 SDL2**（解耦 ui_core 与 GLEW/HLSL 实现）
-  - `ui_rhi` 静态注册器（`src/ui_rhi/rhi_backend_register.cpp`）注册 opengl 适配器工厂（`create_opengl_adapter`）；`opengl_window_adapter::shutdown` 补齐 `owns_window=true` 时销毁原生窗口的所有权语义（对齐 `sdl2_window_adapter`）
+  - `ui_rhi` 静态注册器（`src/UI/rhi/rhi_backend_register.cpp`）注册 opengl 适配器工厂（`create_opengl_adapter`）；`opengl_window_adapter::shutdown` 补齐 `owns_window=true` 时销毁原生窗口的所有权语义（对齐 `sdl2_window_adapter`）
   - examples/大庚剑阵：命令行 `--gl`/`--opengl` 切 GL 后端（标题栏加 `[OpenGL]` 后缀），CMakeLists 追加 WHOLE_ARCHIVE 链接 `mylib_ui_rhi`；画布渲染走 `ui_device/ui_texture/ui_renderer` 抽象本就后端无关，无需改动；SDL2 与 GL 两模式验证通过
 
 - **v3.11.3 (2026-09-12)**：GL/RHI 窗口缩放响应 + 文本基线修复
-  - `rhi_ui_context::set_size`：由头文件内联改为 cpp 实现（`src/ui_rhi/rhi_ui_context.cpp`）——外部 SDL 窗口存在时同步调用 `SDL_SetWindowSize` 同步 OS 窗口尺寸；尺寸实际变化回投 `SDL_WINDOWEVENT_RESIZED` → window_manager 路由 → `window_context::on_resize` → 场景重排，与 SDL2 后端行为对齐（此前自绘标题栏边缘拖拽缩放只改投影、OS 窗口不动）
+  - `rhi_ui_context::set_size`：由头文件内联改为 cpp 实现（`src/UI/rhi/rhi_ui_context.cpp`）——外部 SDL 窗口存在时同步调用 `SDL_SetWindowSize` 同步 OS 窗口尺寸；尺寸实际变化回投 `SDL_WINDOWEVENT_RESIZED` → window_manager 路由 → `window_context::on_resize` → 场景重排，与 SDL2 后端行为对齐（此前自绘标题栏边缘拖拽缩放只改投影、OS 窗口不动）
   - `rhi_ui_renderer::draw_text`：标准/SDF 两条路径统一 `y = p.y + font->get_ascent()`（参数 p 为文本顶部；stbtt 的 `glyph.y_offset` 为基线相对偏移、负值=基线上方），修复 GL 文本整体上飘约一个 ascent
   - 文档：根目录新增 `DX12_已知缺损问题.md`（SDF 退化几何三角化 / scissor 未下发 / 图集 handle 悬空回退白纹理 / resize 后交换链未重建及验收方式）
 
@@ -577,18 +577,18 @@ scene.init(sdl_adapter);
   - **遗留**：DX12 下 SDF 圆角矩形/SDF 文本降级几何三角化；scissor 仅维护栈未下发生效；每批次 submit_and_wait（正确性优先）；图集增长旧句柄可能悬空（回退白纹理不崩溃）。v3.11.1 的「DX12 UI 覆盖层仍为 OpenGL 实现、demo SEH 优雅退出」遗留项已解决
 
 - **v3.11.1 (2026-09-03)**：声明式重构验收修补 T1–T3
-  - **T1 声明式 view 视图**：新增 `include/UI/declarative/view.h` + `src/ui_core/declarative/view.cpp`（`ui::declarative::view`）——把编译完成的声明式 `ui_node` 挂载到 scene 上可视、`relayout(viewport)` 复用 S2 `box_solver` 重算并回填控件 bounds、窗口 resize 自动重排；`content_viewport` 扣除自绘标题栏高（代码层抹除占画布）；scene 新增 `add_declarative_relayout`/`remove` 钩子 + `lifetime_token`（防 scene 先析构悬垂）；`unmount()` 卸载；compiler 的 `compile` 增加可选 `node_control_list` 快照出口、`window_titlebar` 新增 `height()`；`tests/ui/test_window_ui_declarative.cpp`（17 用）
+  - **T1 声明式 view 视图**：新增 `include/UI/declarative/view.h` + `src/UI/core/declarative/view.cpp`（`ui::declarative::view`）——把编译完成的声明式 `ui_node` 挂载到 scene 上可视、`relayout(viewport)` 复用 S2 `box_solver` 重算并回填控件 bounds、窗口 resize 自动重排；`content_viewport` 扣除自绘标题栏高（代码层抹除占画布）；scene 新增 `add_declarative_relayout`/`remove` 钩子 + `lifetime_token`（防 scene 先析构悬垂）；`unmount()` 卸载；compiler 的 `compile` 增加可选 `node_control_list` 快照出口、`window_titlebar` 新增 `height()`；`tests/ui/test_window_ui_declarative.cpp`（17 用）
   - **T2 sdl2 资源析构安全**：`sdl2_context` 新增 `m_owns_renderer`（消 renderer 二次释放，宿主复用不重复销毁、initialize 成功显式 owns）；`sdl2_device` 析构回调改捕获共享 `sdl2_device_stats`（shared_ptr + atomic，消 device 悬垂、font/texture 晚析构仍安全）；`window_context` 析构先 `m_scene.reset()` 再 `adapter->shutdown()`；`set_borderless` owns 守卫 + re-init 不泄漏；`tests/ui/test_sdl2_destructor_safety.cpp`（命令行真后端集成验证，未注册 CTest）
   - **T3 window_ui_demo 验收程序**：新增 `tests/ui/window_ui_demo.cpp`（终端选后端 SDL2/OpenGL/DX12），端到端体现声明式 UI（view+布局+resize 重排+标题栏抹除）、frameless 无边框外壳、控件、主题令牌+T 键切换、async 后台任务+回投、数据绑定、干净退出
   - **遗留**：DX12 后端 UI 覆盖层仍为 OpenGL 实现（`rhi_ui_context`/`rhi_ui_renderer` 依赖 GL 上下文，DX12 窗口无 GL → 无法真正渲染 UI，demo 的 DX12 分支 SEH 检测后优雅退出、不作为 DX12 UI 渲染验收，改造留待后续）；尾端线程池访问早析构日志的无害静态析构崩溃不改
 
 - **v3.11.0 (2026-09-03)**：声明式 + 无阻塞重构（S0–S4.5 交付，详 `docs/开发手册/ui/window_ui/10_declarative.md`）
-  - **S0 主题令牌**：`declarative/theme_tokens.h` + `src/ui_core/declarative/theme_resolver.cpp`——`resolve(token)→token_resolve{color,hit}`、未知令牌透明回退、主题切换订阅 `add_theme_listener`；`test_theme_tokens` 通过
+  - **S0 主题令牌**：`declarative/theme_tokens.h` + `src/UI/core/declarative/theme_resolver.cpp`——`resolve(token)→token_resolve{color,hit}`、未知令牌透明回退、主题切换订阅 `add_theme_listener`；`test_theme_tokens` 通过
   - **S1 声明式地基**：`declarative/ui_node.h`（IR）+ `dsl.h`（代码内联 builder）+ `data_binding.h`（绑定骨架）+ `compiler.{h,cpp}`（`compile`/`materialize`），编译为现有控件树；`test_declarative_basic` 通过
   - **S2 声明式布局引擎**：`declarative/layout.h` + `layout_solver.{h,cpp}`（`box_solver` 约束+两趟求解）替代绝对坐标硬编码；`test_declarative_layout` 通过
-  - **S3 无阻塞异步**：`declarative/async.h` + `src/ui_core/declarative/async.cpp`——后台调度（解析/编译/布局）+ 线程安全回投 `post_to_ui`/`drain_ui_tasks` + `mount_view`/`mount_async`，主循环去忙等；`test_declarative_async` 通过
+  - **S3 无阻塞异步**：`declarative/async.h` + `src/UI/core/declarative/async.cpp`——后台调度（解析/编译/布局）+ 线程安全回投 `post_to_ui`/`drain_ui_tasks` + `mount_view`/`mount_async`，主循环去忙等；`test_declarative_async` 通过
   - **S4 HTML 语义＋JS 绑定**：`declarative/html_semantic.h`（语义 HTML → IR，与 DSL 同 IR 同编译器）+ `declarative/js_binding.h`（JS 声明式绑定 `js:expr`）；`test_html_semantic` 通过
-  - **S4.5 无边框外壳**：`declarative/frameless_window.h` + `src/ui_core/declarative/frameless_window.cpp`（窗口壳/无边框布局声明式工厂 + RHI 窗口属性补齐）；`test_frameless_window` 通过
+  - **S4.5 无边框外壳**：`declarative/frameless_window.h` + `src/UI/core/declarative/frameless_window.cpp`（窗口壳/无边框布局声明式工厂 + RHI 窗口属性补齐）；`test_frameless_window` 通过
   - 控件库对外接口零改动；旧坐标快照 HTML（`html/ui_html_loader.h`、`ui_html_serializer.h`、`js_animation_bridge.h` 等）已移除（迁移至语义声明 `html_semantic` + JS 声明式绑定）
 
 - **v3.10.0 (2026-07-13)**：HTML 文本化布局保存/加载器
@@ -670,7 +670,7 @@ scene.init(sdl_adapter);
   - 实现 RHI 存根：`rhi_ui_context` 窗口属性占位实现
   - `theme_manager` 集成：`set_active()` 自动选择匹配的 `window_theme`
   - `scene` 集成：`bind_window()`、`init_titlebar()`、标题栏优先渲染/事件
-  - 新增 `src/ui_core/` 模块 + `mylib_ui_core` 静态库
+  - 新增 `src/UI/core/` 模块 + `mylib_ui_core` 静态库
   - 新增 `examples/test_multi_window.cpp` 多窗口演示示例
   - 构建系统：为 MSVC 添加 `/FS` 全局编译选项，修复 PDB 竞争 C1041
 

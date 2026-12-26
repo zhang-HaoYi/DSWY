@@ -34,6 +34,33 @@ else()
 endif()
 
 # ------------------------------------------------------------------------------
+# T3 相机初始水平 / 操作模式 / 地面与 90° 上限测试
+#   test_orbit_camera：engine/core/orbit_camera.h 通用语义 + 可选地面约束
+#   test_camera_input：examples/Robot Control 的 camera_pose / camera_input
+# 两者均为 header-only（glm + debug::test + ui_event），无需 GL / 窗口后端；
+# 测试目标 include examples/Robot Control/src 以复用示例真实初值口径。
+# ------------------------------------------------------------------------------
+if(TARGET glm::glm)
+    foreach(_t3_cam_test test_orbit_camera test_camera_input)
+        mylib_add_executable(
+            NAME ${_t3_cam_test}
+            SOURCES ${_t3_cam_test}.cpp
+            DEPENDS debug_test
+        )
+        target_link_libraries(${_t3_cam_test} PRIVATE glm::glm)
+        target_include_directories(${_t3_cam_test} PRIVATE
+            "${CMAKE_SOURCE_DIR}/examples/Robot Control/src")
+        add_test(NAME ${_t3_cam_test} COMMAND ${_t3_cam_test})
+    endforeach()
+    unset(_t3_cam_test)
+else()
+    message(WARNING
+        "glm 未找到，T3 相机初值 / 输入模式测试被跳过："
+        "tests/engine 不配置 test_orbit_camera / test_camera_input 目标。")
+endif()
+
+
+# ------------------------------------------------------------------------------
 # r2 上下文宿主探针（spike）：GL share group / 线程独占 + DX12 双 device vs
 # 单 device 双交换链，原始 API 直测驱动实况（不触 rhi 工厂，无需后端补链）
 # ------------------------------------------------------------------------------

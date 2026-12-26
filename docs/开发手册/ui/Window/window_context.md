@@ -1,6 +1,6 @@
 # window_context 开发手册
 
-> 模块文件：`include/UI/Window/window_context.h`（声明）+ `src/ui_core/window_context.cpp`（实现）
+> 模块文件：`include/UI/Window/window_context.h`（声明）+ `src/UI/core/window_context.cpp`（实现）
 > 职责：单窗口全状态容器，持有窗口适配器、场景、独立事件队列、焦点/悬停控件与可选 JS 上下文。
 > 交叉链接：[README.md](README.md)、[window_manager.md](./window_manager.md)、[scene.md](./scene.md)、[adapter/ui_window_adapter.md](./adapter/ui_window_adapter.md)
 
@@ -47,7 +47,7 @@ window_context.h
 └── 前向声明 parser::html::js_context（JS 引擎，不引入头文件）
 ```
 
-标准库依赖：`<deque>`、`<mutex>`、`<memory>`。链接目标：`mylib_ui_core`（见 `src/ui_core/CMakeLists.txt`）。
+标准库依赖：`<deque>`、`<mutex>`、`<memory>`。链接目标：`mylib_ui_core`（见 `src/UI/core/CMakeLists.txt`）。
 
 ## 3. 类型定义
 
@@ -192,7 +192,7 @@ void pump(window_context& ctx) {
 
 预期输出：无（本示例驱动窗口事件与渲染，控制台不产生输出）。
 
-> 示例未编译运行，调用序列按 `src/ui_core/window_context.cpp` 推导。`ui_event` 的构造细节见 [core/ui_event.md](./core/ui_event.md)。
+> 示例未编译运行，调用序列按 `src/UI/core/window_context.cpp` 推导。`ui_event` 的构造细节见 [core/ui_event.md](./core/ui_event.md)。
 
 ## 8. 常见问题
 

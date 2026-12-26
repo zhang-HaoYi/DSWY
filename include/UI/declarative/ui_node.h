@@ -63,6 +63,7 @@ namespace declarative {
         console_output,     // <console_output>
         tree_view,          // <tree_view>
         property_grid,      // <property_grid>
+        tooltip,            // <tooltip> 独立悬浮气泡提示控件
         canvas              // <canvas>
     };
 
@@ -142,6 +143,7 @@ namespace declarative {
             case node_type::console_output:   return "console_output";
             case node_type::tree_view:        return "tree_view";
             case node_type::property_grid:    return "property_grid";
+            case node_type::tooltip:          return "tooltip";
             case node_type::canvas:           return "canvas";
             default:                          return "undefined";
         }
@@ -185,6 +187,7 @@ namespace declarative {
         if (name == "console_output")            return node_type::console_output;
         if (name == "tree_view")                 return node_type::tree_view;
         if (name == "property_grid")             return node_type::property_grid;
+        if (name == "tooltip")                   return node_type::tooltip;
         if (name == "canvas")                    return node_type::canvas;
         return node_type::undefined;
     }

@@ -483,6 +483,52 @@ namespace directx12 {
         D3D12_RESOURCE_STATES m_state = D3D12_RESOURCE_STATE_COMMON;  // 当前资源状态跟踪
     };
 
+    class dx12_framebuffer : public framebuffer {
+    public:
+        dx12_framebuffer([[maybe_unused]] render_pass* render_pass, extents2d extents,
+                         const framebuffer_create_info& create_info = framebuffer_create_info())
+            : m_extents(extents) {
+            for (const auto& att : create_info.color_attachments) {
+                m_color_attachments.push_back(dynamic_cast<dx12_texture*>(att.tex));
+            }
+            m_depth_attachment = dynamic_cast<dx12_texture*>(create_info.depth_stencil_attachment.tex);
+            print(MES::_log, "<DX12_Framebuffer> 创建帧缓冲区: 大小=" +
+                            std::to_string(extents.width) + "x" + std::to_string(extents.height) +
+                            " 附件=" + std::to_string(m_color_attachments.size()));
+        }
+
+        ~dx12_framebuffer() override {
+            print(MES::_log, "<DX12_Framebuffer> 销毁帧缓冲区");
+        }
+
+        extents2d get_extents() const override {
+            return m_extents;
+        }
+
+        bool has_attachments() const { return !m_color_attachments.empty() || m_depth_attachment != nullptr; }
+
+        size_t color_attachment_count() const { return m_color_attachments.size(); }
+
+        D3D12_CPU_DESCRIPTOR_HANDLE get_rtv_handle(size_t index = 0) const {
+            if (index < m_color_attachments.size() && m_color_attachments[index] &&
+                m_color_attachments[index]->has_rtv()) {
+                return m_color_attachments[index]->get_rtv_handle();
+            }
+            return D3D12_CPU_DESCRIPTOR_HANDLE{};
+        }
+
+        bool has_dsv() const { return m_depth_attachment && m_depth_attachment->has_dsv(); }
+
+        D3D12_CPU_DESCRIPTOR_HANDLE get_dsv_handle() const {
+            return has_dsv() ? m_depth_attachment->get_dsv_handle() : D3D12_CPU_DESCRIPTOR_HANDLE{};
+        }
+
+    private:
+        extents2d m_extents;
+        std::vector<dx12_texture*> m_color_attachments;
+        dx12_texture* m_depth_attachment = nullptr;
+    };
+
     class dx12_sampler : public sampler {
     public:
         dx12_sampler(ID3D12Device* /*device*/, filter_mode mag_filter, filter_mode min_filter,

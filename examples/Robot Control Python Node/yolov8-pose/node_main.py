@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """yolov8-pose 官方 python 节点入口。
 
-职责链：MLFG 组播二进制轨收流（depth/image）加 camera_info 路径 B 订阅缓存内参，
+职责链：MLFG 组播二进制轨收流（depth + image_realsense/image_stereo 双路择一）
+加 camera_info 路径 B 按来源缓存内参，
 复用 realtime.py 的推理与门控管线（LetterBox 640、七步后处理、三维门控、
 window_frames 时序、保护作物跟踪），再按 rtv2.0 协议经路径 A 发布到
 /sub/list 的订阅者，cv2 窗口实时显示，异常打印 traceback 后非零退出。
@@ -29,24 +30,39 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import src._bootstrap as _bootstrap
+# 2026-12-25 T2：顶层第三方依赖导入在 main() 与 try/except 之外，缺库/DLL 时
+# Python 只把 Traceback 打到 stderr，若 stderr 未落盘即「零日志直接崩溃」。
+# 这里在入口最前捕获引导期导入异常，把完整 Traceback 同时写到 stdout 与 stderr
+# （rocore T1 已将两者重定向到包日志），明确列出缺失模块后再非零退出。
+try:
+    import src._bootstrap as _bootstrap
 
-CONFIG_DIR = _bootstrap.ensure_ultralytics_config_dir()
+    CONFIG_DIR = _bootstrap.ensure_ultralytics_config_dir()
 
-import cv2
-import numpy as np
-import torch
+    import cv2
+    import numpy as np
+    import torch
 
-import realtime as rt
+    import realtime as rt
+    import dual_rgb as dr
+except BaseException:
+    _import_failure = (
+        "[node] 启动依赖导入失败（缺失模块或 DLL 加载失败，"
+        "请检查 rocore 依赖安装日志与 venv）\n" + traceback.format_exc()
+    )
+    print(_import_failure, file=sys.stdout, flush=True)
+    print(_import_failure, file=sys.stderr, flush=True)
+    sys.exit(1)
 
 MCAST_GROUP = "239.255.42.97"
 MCAST_PORT = 14550
 # 组播入组/出口接口：强制回环，与 C++ 侧 IP_MULTICAST_IF 同口径。
 # 不显式指定时由内核按默认路由选接口，本机多网卡下可能落到物理网卡进入局域网。
 MCAST_IFACE = os.environ.get("ROBOT_CONTROL_MCAST_IFACE", "127.0.0.1")
-TOPIC_DEPTH = "robot_control/depth"
-TOPIC_IMAGE = "robot_control/image_realsense"
-TOPIC_CAM_INFO = "robot_control/camera_info"
+TOPIC_DEPTH = dr.TOPIC_DEPTH
+TOPIC_IMAGE = dr.TOPIC_IMAGE                    # realsense 彩色图
+TOPIC_IMAGE_STEREO = dr.TOPIC_IMAGE_STEREO      # 双目左目图（JPEG q90）
+TOPIC_CAM_INFO = dr.TOPIC_CAM_INFO
 TOPIC_TRACKS = "robot_control/rtv2_tracks"
 
 MLFG_MAGIC = 0x4D4C4647
@@ -78,19 +94,9 @@ PUBLISH_QUEUE_MAX = 64
 PUBLISH_POST_TIMEOUT_S = 1.0
 
 
-def fnv1a32(text: str) -> int:
-    """FNV-1a 32 位，与 C++ fragment_codec.cpp 的 topic_hash 同口径（先去前导斜杠）。"""
-    h = 2166136261
-    for b in text.encode("ascii"):
-        h ^= b
-        h = (h * 16777619) & 0xFFFFFFFF
-    return h
-
-
-WANT_TOPIC_HASH = {
-    fnv1a32(TOPIC_DEPTH),
-    fnv1a32(TOPIC_IMAGE),
-}
+fnv1a32 = dr.fnv1a32
+# 白名单覆盖 depth + 两路 image（realsense / stereo），由 dual_rgb 统一维护
+WANT_TOPIC_HASH = dr.WANT_TOPIC_HASH
 
 
 class TopicPublisher:
@@ -298,9 +304,12 @@ class MulticastFrameSource:
         # 收帧队列有界为 1，下游慢时只保留最新帧，防止旧帧无限积压造成帧延迟随时间累积。
         self._frame_q: queue.Queue[Any] = queue.Queue(maxsize=1)
         self._depth_slot: tuple[int, Any] | None = None
-        self._image_slot: tuple[int, Any] | None = None
-        self._paired_img_seq: int | None = None
-        self._cam_payload: dict[str, Any] | None = None
+        # 按话题分槽：realsense 与 stereo 各自独立保存 (seq, color, arrived_monotonic)
+        self._image_slots: dict[str, tuple[int, Any, float]] = {}
+        self._paired_img_seq: dict[str, int] = {}
+        self._last_image_origin: str | None = None
+        # camera_info 按 camera 字段分槽，绝不让 stereo 内参套到 realsense 图或反之
+        self._cam_payloads: dict[str, dict[str, Any]] = {}
         self._httpd: ThreadingHTTPServer | None = None
         self._started = False
         self._frames_built = 0
@@ -311,12 +320,16 @@ class MulticastFrameSource:
         self._cam_logged = False
         self._reg_logged = False
         self._reg_fail_logged = False
+        self._codec_warned = False
+        self._jpeg_warned = False
         self._t_start = time.monotonic()
         self._last_stats = time.monotonic()
         self._stats: dict[str, int] = {
             "rx": 0, "ok": 0, "crc_fail": 0, "timeout": 0, "malformed": 0,
             "other_topic": 0, "len_mismatch": 0, "bad_payload": 0, "no_depth": 0,
             "jpeg_ok": 0, "jpeg_fail": 0,
+            "img_realsense": 0, "img_stereo": 0,
+            "pair_realsense": 0, "pair_stereo": 0,
         }
 
     def __enter__(self) -> "MulticastFrameSource":
@@ -404,6 +417,9 @@ class MulticastFrameSource:
             f"整消息超时={s['timeout']} 畸形={s['malformed']} 他题={s['other_topic']} "
             f"长度不符={s['len_mismatch']} 载荷坏={s['bad_payload']} "
             f"无深度弃像={s['no_depth']} jpeg成功={s['jpeg_ok']} jpeg失败={s['jpeg_fail']} "
+            f"图像realsense={s['img_realsense']} 图像stereo={s['img_stereo']} "
+            f"配对realsense={s['pair_realsense']} 配对stereo={s['pair_stereo']} "
+            f"当前来源={self._last_image_origin or '无'} "
             f"建帧={self._frames_built} 读出={self._frames_read}"
             f" 弃旧帧={self._frames_dropped}"
         )
@@ -494,10 +510,12 @@ class MulticastFrameSource:
         elapsed = max(now - self._t_start, 1e-6)
         fps = self._frames_built / elapsed
         depth = self._depth_slot
-        image = self._image_slot
         dwh = f"{depth[1].shape[1]}x{depth[1].shape[0]}" if depth else "无"
-        iwh = f"{image[1].shape[1]}x{image[1].shape[0]}" if image else "无"
-        cam = "是" if self._cam_payload else "否"
+        iwh = ",".join(
+            f"{dr.IMAGE_ORIGIN[t]}:{slot[1].shape[1]}x{slot[1].shape[0]}"
+            for t, slot in self._image_slots.items() if slot[1] is not None
+        ) or "无"
+        cam = ",".join(sorted(self._cam_payloads)) or "无"
         print(f"[node] 收流 {self.describe()} 深度={dwh} 图像={iwh} "
               f"内参缓存={cam} 均速={fps:.2f}fps", flush=True)
 
@@ -505,7 +523,9 @@ class MulticastFrameSource:
         if topic_hash == fnv1a32(TOPIC_DEPTH):
             self._on_depth(blob)
         else:
-            self._on_image(blob)
+            topic = dr.TOPIC_HASH_TO_IMAGE.get(topic_hash)
+            if topic is not None:
+                self._on_image(topic, blob)
 
     def _on_depth(self, blob: bytes) -> None:
         if len(blob) < 20:
@@ -519,90 +539,53 @@ class MulticastFrameSource:
         self._depth_slot = (int(_seq), arr.reshape(h, w).copy())
         self._try_pair()
 
-    def _on_image(self, blob: bytes) -> None:
+    def _on_image(self, topic: str, blob: bytes) -> None:
         # payload 头 6 个 u32（24 字节）：seq/w/h/channels/step/codec。
         # width/height/channels/step 恒为解压后的原始图像尺寸，与深度严格逐像素对齐；
         # codec=0 走 raw 原始 BGR，codec=1 走 JPEG 码流（imdecode 还原同尺寸 BGR）。
-        if len(blob) < 24:
+        origin = dr.IMAGE_ORIGIN[topic]
+        res = dr.decode_image_payload(blob)
+        if res.reason is not None or res.packet is None:
             self._stats["bad_payload"] += 1
-            return
-        seq, w, h, channels, step, codec = struct.unpack("<6I", blob[:24])
-        if w == 0 or h == 0:
-            self._stats["bad_payload"] += 1
-            return
-
-        if codec == 1:
-            # JPEG 码流：剩余全部字节为 jpeg，按头部原始尺寸解码还原同尺寸 BGR。
-            arr = np.frombuffer(blob, dtype=np.uint8, offset=24)
-            color = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-            if color is None:
+            if res.reason == "jpeg_fail":
                 self._stats["jpeg_fail"] += 1
-                self._stats["bad_payload"] += 1
-                return
-            if color.shape[0] != h or color.shape[1] != w:
-                # 解码尺寸与头声明不符，防错丢弃
-                self._stats["jpeg_fail"] += 1
-                self._stats["bad_payload"] += 1
-                return
+                if not self._jpeg_warned:
+                    self._jpeg_warned = True
+                    print(f"[node] [ERR] image JPEG 解码失败（来源={origin}），整帧丢弃（只报一次）",
+                          flush=True)
+            elif res.codec not in (0, 1, None):
+                if not self._codec_warned:
+                    self._codec_warned = True
+                    print(f"[node] [ERR] 未知 image codec={res.codec}（来源={origin}），"
+                          f"整帧丢弃（只报一次）", flush=True)
+            return
+        pkt = res.packet
+        if pkt.codec == 1:
             self._stats["jpeg_ok"] += 1
-            self._image_slot = (int(seq), color)
-            self._try_pair()
-            return
-
-        if codec != 0:
-            # 未知 codec：限流打印一次并判坏载荷
-            if not getattr(self, "_codec_warned", False):
-                self._codec_warned = True
-                print(f"[node] [ERR] 未知 image codec={codec}，整帧丢弃（只报一次）", flush=True)
-            self._stats["bad_payload"] += 1
-            return
-
-        # raw 原始 BGR：偏移 24、按 step*h 校验并逐行还原
-        if (channels == 0 or step == 0 or step > w * channels
-                or len(blob) < 24 + step * h):
-            self._stats["bad_payload"] += 1
-            return
-        buf = np.frombuffer(blob, dtype=np.uint8, count=step * h, offset=24).reshape(h, step)
-        view = buf[:, :w * channels].reshape(h, w, channels)
-        if channels == 3:
-            color = view.copy()
-        elif channels == 1:
-            color = cv2.cvtColor(view, cv2.COLOR_GRAY2BGR)
-        elif channels == 4:
-            color = cv2.cvtColor(view, cv2.COLOR_BGRA2BGR)
-        else:
-            self._stats["bad_payload"] += 1
-            return
-        self._image_slot = (int(seq), color)
+        self._stats["img_" + origin] += 1
+        # 仅校验通过的载荷写入对应话题槽，附带到达单调时刻供新鲜度择一
+        self._image_slots[topic] = (pkt.seq, pkt.color, time.monotonic())
         self._try_pair()
 
     def _try_pair(self) -> None:
-        image = self._image_slot
         depth = self._depth_slot
-        if image is None or depth is None:
-            if image is not None and depth is None:
+        topic = dr.choose_image_source(self._image_slots)
+        if depth is None:
+            if topic is not None:
                 self._stats["no_depth"] += 1
             return
-        img_seq, color = image
-        if img_seq == self._paired_img_seq:
+        if topic is None:
+            # 两路图像均无有效数据，不崩溃、不建帧
+            return
+        img_seq, color, _arrived = self._image_slots[topic]
+        if self._paired_img_seq.get(topic) == img_seq:
             return
         depth_seq, depth_arr = depth
         ih, iw = color.shape[:2]
-        cam = self._cam_payload
-        fx = fy = cx = cy = None
-        if isinstance(cam, dict):
-            try:
-                cam_w = float(cam["width"])
-                cam_h = float(cam["height"])
-                sx = iw / cam_w if cam_w > 0 else 1.0
-                sy = ih / cam_h if cam_h > 0 else 1.0
-                fx = float(cam["fx"]) * sx
-                fy = float(cam["fy"]) * sy
-                cx = float(cam["cx"]) * sx
-                cy = float(cam["cy"]) * sy
-            except (KeyError, TypeError, ValueError):
-                fx = fy = cx = cy = None
-        # 深度权威尺寸来自 depth_msg 载荷的 w/h，按比例换算到彩色像素系
+        origin = dr.IMAGE_ORIGIN[topic]
+        # 内参只取所选 RGB 来源自己的 camera_info，缺失时整体 None 而不跨来源借用
+        fx, fy, cx, cy = dr.intrinsics_for(self._cam_payloads, origin, iw, ih)
+        # 深度权威尺寸来自 depth_msg 载荷的 w/h，按比例换算到所选来源的原始彩色像素系
         if depth_arr.shape[0] != ih or depth_arr.shape[1] != iw:
             depth_arr = cv2.resize(depth_arr, (iw, ih), interpolation=cv2.INTER_NEAREST)
         frame = rt.Frame(
@@ -610,20 +593,22 @@ class MulticastFrameSource:
             depth=depth_arr,
             depth_fx=fx,
             frame_index=self._frames_built,
-            source="multicast",
+            source=f"multicast:{origin}",
             timestamp=time.time(),
             depth_fy=fy,
             depth_cx=cx,
             depth_cy=cy,
             depth_scale=1.0,
         )
-        self._paired_img_seq = img_seq
+        self._paired_img_seq[topic] = img_seq
+        self._last_image_origin = origin
+        self._stats["pair_" + origin] += 1
         self._frames_built += 1
         if not self._first_logged:
             self._first_logged = True
             inner = "有" if fx is not None else "无"
-            print(f"[node] 首帧配对：color={iw}x{ih} depth={depth_arr.shape[1]}x"
-                  f"{depth_arr.shape[0]} 内参={inner}", flush=True)
+            print(f"[node] 首帧配对：来源={origin} color={iw}x{ih} "
+                  f"depth={depth_arr.shape[1]}x{depth_arr.shape[0]} 内参={inner}", flush=True)
         # 队列容量 1，满时丢掉旧帧塞入最新帧（drop-oldest）；延迟因此有上限，
         # 代价是下游慢时偶发跳帧，符合实时追踪优先语义。
         while True:
@@ -635,11 +620,19 @@ class MulticastFrameSource:
         self._frame_q.put_nowait(frame)
 
     def _set_cam_payload(self, payload: dict[str, Any]) -> None:
-        self._cam_payload = payload
+        origin = dr.camera_of_payload(payload)
+        if origin is None:
+            # camera 字段缺失或不可识别：不缓存，避免把一路内参误用到另一路 RGB
+            if not self._cam_logged:
+                self._cam_logged = True
+                print(f"[node] [ERR] camera_info 缺少可识别 camera 字段，忽略内参缓存 "
+                      f"camera={payload.get('camera')!r}", flush=True)
+            return
+        self._cam_payloads[origin] = payload
         if not self._cam_logged:
             self._cam_logged = True
-            print(f"[node] camera_info 缓存：fx={payload.get('fx')} fy={payload.get('fy')} "
-                  f"cx={payload.get('cx')} cy={payload.get('cy')} "
+            print(f"[node] camera_info 缓存：camera={origin} fx={payload.get('fx')} "
+                  f"fy={payload.get('fy')} cx={payload.get('cx')} cy={payload.get('cy')} "
                   f"尺寸={payload.get('width')}x{payload.get('height')} "
                   f"depth={payload.get('depth_width')}x{payload.get('depth_height')} "
                   f"stride={payload.get('stride')} unit={payload.get('depth_unit')} "

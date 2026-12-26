@@ -26,6 +26,7 @@
 #include "engine/core/orbit_camera.h"
 #include "engine/core/pick_math.h"
 
+#include "view/camera_pose.h"
 #include "view/view_data.h"
 
 #include <GL/glew.h>
@@ -46,32 +47,29 @@ struct view_pick {
 
 class scene_view {
 public:
-    // ---- T5 默认机位（弧度/米）：小角度俯视，见构造函数注释 ----
-    static constexpr float kDefaultYaw = 0.20f;
-    static constexpr float kDefaultPitch = -1.26f;
-    static constexpr float kDefaultDistance = 12.0f;
+    // ---- T3 默认机位（弧度/米）：水平摆正，17° 俯角不变，见构造函数注释 ----
+    static constexpr float kDefaultYaw = camera_pose_defaults::kYaw;
+    static constexpr float kDefaultPitch = camera_pose_defaults::kPitch;
+    static constexpr float kDefaultDistance = camera_pose_defaults::kDistance;
 
-    // ===================== T5 默认机位（2026-11-29 人工验收反馈）=====================
+    // ===================== T3 默认机位与地面约束（用户裁定）=====================
     // orbit_camera 语义（include/engine/core/orbit_camera.h）：
     //   eye = target + distance·(cos(pitch)·sin(yaw), sin(pitch), cos(pitch)·cos(yaw))，
     //   世界上方向 kUpAxis = +Y；而本示例场景地面为 z=0（ROS 口径：网格/地图/
     //   TF 都在 z=0 平面上、Z 轴竖直向上）。两者轴向不一致，故「俯/仰」必须按
     //   本场景的实际投影判定，不能望文生义：
-    //     · pitch > 0 → eye.y > 0（相机站到 +Y 侧）→ 地面远端投影落到屏幕下方，
-    //       地面读作「天花板」= 仰视（用户反馈「似仰头」的根因，旧默认
-    //       pitch=0.785 即此态）；
+    //     · pitch > 0 → eye.y > 0（相机站到 +Y 侧）→ 地面读作「天花板」= 仰视；
     //     · pitch < 0 → eye.y < 0（相机站到 -Y 侧）→ 地面向上退远、Z 轴立起
-    //       = 俯视；
-    //     · 同时 cos(yaw) > 0 → eye.z > 0：相机高于地面、视线向下（f_z < 0）。
-    // 初值取 yaw 0.20 / pitch -1.26 / distance 12：视线对地面俯角 ≈17°
-    // （10°~25° 小角度俯视区间）、相机高度 ≈3.45 m（略高于地面），位于 -Y 侧
-    // 略偏 +X（yaw 取小值以压低画面滚转角，X/Z 轴接近横平竖直）。
-    // 只改本初值，orbit 拖拽/缩放/平移与取点逻辑零改动。
+    //       = 俯视；yaw = 0 时屏幕右轴 = +X、上轴 ≈ +Z，画面水平无滚转。
+    // 初值取 yaw 0 / pitch -1.26 / distance 12：视线对地面俯角 ≈17.8°
+    // （17° 俯角不变）、相机高度 ≈3.67 m，位于 -Y 侧且无横向倾斜（roll = 0）。
+    // 用户裁定「相机初始不水平」即旧 yaw=0.20 引起的横向滚转，改为 0 摆正。
+    // 同时启用 orbit_camera 地面约束（camera_pose_defaults::apply）：
+    //   · 以水平为基准，仰角最多向上反转 90°，绕地面竖直轴 +Z 左右不限；
+    //   · target.z >= 0 且 eye.z >= 0，修正旧 yaw 绕绿轴 (+Y) 旋转可将相机
+    //     带入地面以下的问题；pan 下压同样夹紧在地面之上。
     scene_view() {
-        camera_.yaw = kDefaultYaw;
-        camera_.pitch = kDefaultPitch;
-        camera_.distance = kDefaultDistance;
-        camera_.target = glm::vec3(0.0f);
+        camera_pose_defaults::apply(camera_);
     }
     scene_view(const scene_view&) = delete;
     scene_view& operator=(const scene_view&) = delete;

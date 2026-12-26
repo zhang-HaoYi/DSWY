@@ -216,6 +216,27 @@ namespace rhi {
             extents2d extents
         ) = 0;
 
+        /// 创建附件化帧缓冲区（T4 反哺：跨后端统一附件描述）
+        /// 默认实现忽略 create_info 并转发到两参旧接口；GL 与 DX12 覆写以实际
+        /// 挂载颜色/深度模板附件；Vulkan 本轮暂不实现附件挂载（保持编译通过）。
+        virtual std::unique_ptr<framebuffer> create_framebuffer(
+            render_pass* render_pass,
+            extents2d extents,
+            const framebuffer_create_info& /*create_info*/
+        ) {
+            return create_framebuffer(render_pass, extents);
+        }
+
+        /// 查询着色器命名 uniform 的后端位置（T4 反哺，转发到 shader 接口）
+        virtual int get_uniform_location(const shader& sh, const std::string& name) const {
+            return sh.get_uniform_location(name);
+        }
+
+        /// 查询着色器编译/链接日志（T4 反哺，转发到 shader 接口）
+        virtual std::string get_shader_compile_log(const shader& sh) const {
+            return sh.get_compile_log();
+        }
+
         // 获取设备特性
         virtual backend_type get_backend_type() const = 0;
         virtual bool supports_feature(const std::string& feature) const = 0;

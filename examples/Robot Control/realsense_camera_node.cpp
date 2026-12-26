@@ -62,6 +62,7 @@
 #include <opencv2/imgcodecs.hpp>                // cv::imencode：image JPEG q90 压缩
 
 #include <algorithm>   // std::find（序列号在枚举结果里定位）
+#include <exception>   // 定时器回调异常捕获与可读文本落盘
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -237,6 +238,45 @@ void downsample_depth(const cv::Mat& src, int stride, float max_range, cv::Mat& 
     }
 }
 
+/// 载荷上界保护：超限直接拒绝发送，避免异常尺寸引发超大分配或分片洪水
+constexpr std::size_t kMaxDepthPixels = 1u << 24;   // 16M 像素 = 64 MB 浮点深度
+constexpr std::size_t kMaxImageBytes = 1u << 26;    // 64 MB 彩色/JPEG 字节
+
+/// 发布回调统一异常落盘：带定时器名、阶段、回调帧计数与异常文本，
+/// 不受 quiet 抑制；异常不穿透定时线程，也不静默吞掉。
+template <typename Fn>
+bool run_publish_stage(const char* timer_name, std::string& stage,
+                       std::atomic<std::uint64_t>& frame_counter,
+                       std::atomic<std::uint64_t>& error_counter, Fn&& fn) {
+    stage = "入口";
+    const std::uint64_t frame = frame_counter.fetch_add(1) + 1;
+    try {
+        fn();
+        return true;
+    } catch (const cv::Exception& e) {
+        const std::uint64_t n = error_counter.fetch_add(1) + 1;
+        if (n == 1 || n % 100 == 0) {
+            log_line(now_stamp() + " [ERR] [" + timer_name + "] 回调异常 stage=" + stage +
+                     " frame=" + std::to_string(frame) + " errors=" + std::to_string(n) +
+                     " type=cv::Exception: " + e.what());
+        }
+    } catch (const std::exception& e) {
+        const std::uint64_t n = error_counter.fetch_add(1) + 1;
+        if (n == 1 || n % 100 == 0) {
+            log_line(now_stamp() + " [ERR] [" + timer_name + "] 回调异常 stage=" + stage +
+                     " frame=" + std::to_string(frame) + " errors=" + std::to_string(n) +
+                     " type=std::exception: " + e.what());
+        }
+    } catch (...) {
+        const std::uint64_t n = error_counter.fetch_add(1) + 1;
+        if (n == 1 || n % 100 == 0) {
+            log_line(now_stamp() + " [ERR] [" + timer_name + "] 回调未知异常 stage=" + stage +
+                     " frame=" + std::to_string(frame) + " errors=" + std::to_string(n));
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -285,6 +325,9 @@ int main(int argc, char** argv) {
     log_info("线程池已初始化 (runtime::get_pool().init())");
 
     // ---- 设备预检（D14：失败必须可读 + 非零退出，不降级常驻）----
+    // 定界行：若卡在「线程池已初始化」之后，下一条日志必须是本行；若本行后无
+    // [enumerate] 汇总，则由库内 [ERR] 枚举设备超时定界（绝不无限挂起）。
+    log_info("[stage] 即将调用 CV::enumerate_realsense_devices()（独立线程+有界等待）");
     // 降级构建（未编入 realsense2 SDK）同样返回空列表，故空列表一条提示覆盖两种成因。
     const std::vector<std::string> serials = CV::enumerate_realsense_devices();
     {
@@ -332,12 +375,14 @@ int main(int argc, char** argv) {
                  " -> 序列号 " + (use_serial.empty() ? "(无序列号信息)" : use_serial));
     }
 
+    log_info("[stage] 设备预检完成，即将 network::init()");
     if (!network::init()) {
         log_line(now_stamp() + " [ERR] network::init() 失败，组播通道不可用");
         return 1;
     }
 
     // ---- 相机初始化（D13 PIMPL / D14 失败即非零退出）----
+    log_info("[stage] 即将构造 CV::RealSenseCamera 并调用 init()（SDK 上下文与四路流协商）");
     CV::RealSenseCamera cam;
     const bool inited = use_serial.empty()
         ? cam.init(opt.device, opt.fps, false)
@@ -348,6 +393,7 @@ int main(int argc, char** argv) {
                  "——按 D14 以非零退出码结束，不降级常驻");
         return 1;
     }
+    log_info("[stage] init() 完成，即将 cam.start()（提交采集循环）");
     if (!cam.start()) {
         log_line(now_stamp() + " [ERR] 采集循环启动失败（线程池或初始化状态异常）");
         return 1;
@@ -466,6 +512,14 @@ int main(int argc, char** argv) {
     std::atomic<std::uint64_t> skip_image{0};
     std::atomic<std::uint64_t> unit_reject{0};
     std::atomic<bool> jpeg_err_logged{false};   ///< JPEG 编码失败限流：只打一次 [ERR]
+    std::atomic<std::uint64_t> depth_frames{0};
+    std::atomic<std::uint64_t> cloud_frames{0};
+    std::atomic<std::uint64_t> image_frames{0};
+    std::atomic<std::uint64_t> info_frames{0};
+    std::atomic<std::uint64_t> depth_errs{0};
+    std::atomic<std::uint64_t> cloud_errs{0};
+    std::atomic<std::uint64_t> image_errs{0};
+    std::atomic<std::uint64_t> info_errs{0};
 
     // ---- 深度快照（点云异步解耦的桥）----
     // 取帧语义核实：get_depth_image / get_color_image 每次加锁从基类缓存深拷贝返回，
@@ -484,17 +538,25 @@ int main(int argc, char** argv) {
 
     // depth：每拍只做 取帧 -> 降采样 -> 发布 -> 存快照（点云计算已移出本定时器）
     // 与 image 共用 image_rate_hz，depth 与实时视频流同频对齐
+    std::string depth_stage;
     runtime::periodic_timer depth_timer(opt.image_rate_hz, [&]() {
+        run_publish_stage("depth", depth_stage, depth_frames, depth_errs, [&]() {
+        depth_stage = "get_depth_image";
         cv::Mat depth_full;
         if (!cam.get_depth_image(depth_full) || depth_full.empty()) {
             ++skip_depth;
             return;
         }
-        if (depth_full.type() != CV_32FC1) {
-            log_line(now_stamp() + " [ERR] 深度图非 CV_32FC1，跳过本帧");
+        depth_stage = "深度格式与尺寸校验";
+        if (depth_full.type() != CV_32FC1 || depth_full.dims != 2 ||
+            !depth_full.isContinuous() || depth_full.cols <= 0 || depth_full.rows <= 0 ||
+            depth_full.total() > kMaxDepthPixels) {
+            log_line(now_stamp() + " [ERR] [depth] 深度图非法（type/dims/size），跳过本帧 frame=" +
+                     std::to_string(depth_frames.load()));
             ++skip_depth;
             return;
         }
+        depth_stage = "depth_unit校验";
         if (cam.depth_unit() != CV::DepthUnit::meters) {
             if (++unit_reject == 1) {
                 log_line(now_stamp() +
@@ -509,8 +571,17 @@ int main(int argc, char** argv) {
         k.height = depth_full.rows;
 
         // ---- depth 话题：按 stride 降采样，超量程按无效 0.0f（与点云同口径）----
+        depth_stage = "downsample_depth";
         cv::Mat ds;
         downsample_depth(depth_full, opt.stride, opt.max_range, ds);
+        depth_stage = "depth载荷校验";
+        if (ds.empty() || ds.type() != CV_32FC1 || !ds.isContinuous() ||
+            ds.cols <= 0 || ds.rows <= 0 || ds.total() > kMaxDepthPixels) {
+            log_line(now_stamp() + " [ERR] [depth] 降采样结果非法，跳过本帧 frame=" +
+                     std::to_string(depth_frames.load()));
+            ++skip_depth;
+            return;
+        }
 
         depth_msg dm;
         dm.seq = ++seq;
@@ -519,6 +590,12 @@ int main(int argc, char** argv) {
         dm.max_range = opt.max_range;
         dm.data.assign(ds.ptr<float>(0),
                        ds.ptr<float>(0) + static_cast<std::size_t>(ds.total()));
+        if (dm.data.size() != ds.total()) {
+            log_line(now_stamp() + " [ERR] [depth] 载荷尺寸不符，跳过本帧 frame=" +
+                     std::to_string(depth_frames.load()));
+            ++skip_depth;
+            return;
+        }
 
         cv::Mat mask = ds > 0.0f;
         double z_min = 0.0, z_max = 0.0;
@@ -528,6 +605,7 @@ int main(int argc, char** argv) {
         // 指纹环先入再发：RX 回调可能在 publish 返回前就到达
         depth_ring.push(dm.seq, fnv1a32(dm.data.data(), dm.data.size() * sizeof(float)));
 
+        depth_stage = "depth_pub.publish";
         depth_pub.publish(dm);
         ++tx_depth;
 
@@ -553,6 +631,7 @@ int main(int argc, char** argv) {
                               message::node::kMaxFragmentBody);
             log_tx(cfg.topic_depth, b);
         }
+        });
     }, "depth");
 
     // ---- 点云：独立异步定时器（用户裁定「点云可以不同步，但 py 侧需要实时深度做
@@ -561,7 +640,10 @@ int main(int argc, char** argv) {
     // 取帧语义核实——get_depth_image 是「加锁深拷贝基类缓存」，不消费帧队列，
     // 故第二个取帧者本身不抢帧；但两次独立取帧会落到不同帧，点云就不再与
     // 最近一次 depth 同源。复用快照同时把反投影开销从 depth 线程移出。
+    std::string cloud_stage;
     runtime::periodic_timer cloud_timer(opt.cloud_rate_hz, [&]() {
+        run_publish_stage("cloud", cloud_stage, cloud_frames, cloud_errs, [&]() {
+        cloud_stage = "读取深度快照";
         DepthSnapshot snap;
         bool ready = false;
         {
@@ -573,7 +655,15 @@ int main(int argc, char** argv) {
             ++skip_cloud;   // 快照未就绪（首拍或 depth 尚未成功出帧）
             return;
         }
-        if (snap.depth_full.empty() || snap.depth_full.type() != CV_32FC1) {
+        cloud_stage = "快照格式校验";
+        if (snap.depth_full.empty() || snap.depth_full.type() != CV_32FC1 ||
+            snap.depth_full.dims != 2 || !snap.depth_full.isContinuous() ||
+            snap.depth_full.total() > kMaxDepthPixels) {
+            ++skip_cloud;
+            return;
+        }
+        if (snap.downsampled.empty() || snap.downsampled.type() != CV_32FC1 ||
+            snap.downsampled.dims != 2 || !snap.downsampled.isContinuous()) {
             ++skip_cloud;
             return;
         }
@@ -602,6 +692,7 @@ int main(int argc, char** argv) {
             cm.xyz[i * 3 + 2] = -pts[i].y;    // 光学下 → 机体系 -Z（+Z 为上）
         }
 
+        cloud_stage = "cloud_pub.publish";
         cloud_ring.push(cm.seq, fnv1a32(cm.xyz.data(), cm.xyz.size() * sizeof(float)));
         cloud_pub.publish(cm);
         const auto nc = ++tx_cloud;
@@ -672,6 +763,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        });
     }, "cloud");
 
     // 彩色 image：原始 BGR 字节，全分辨率发布（D11 靠降频，默认 27Hz）
@@ -685,20 +777,38 @@ int main(int argc, char** argv) {
     //   故下一拍覆盖 im.data 不会改动已发出的数据，无需 double-buffer 轮换。
     image_msg im;
     std::size_t im_capacity = 0;
+    std::string image_stage;
     runtime::periodic_timer image_timer(opt.image_rate_hz, [&]() {
+        run_publish_stage("image", image_stage, image_frames, image_errs, [&]() {
+        image_stage = "get_color_image";
         cv::Mat color;
         if (!cam.get_color_image(color) || color.empty()) {
             ++skip_image;
             return;
         }
+        image_stage = "彩色格式与尺寸校验";
+        if (color.dims != 2 || color.cols <= 0 || color.rows <= 0 ||
+            color.type() != CV_8UC3 || color.elemSize() != 3) {
+            log_line(now_stamp() + " [ERR] [image] 彩色图非法（type/dims/size），跳过本帧 frame=" +
+                     std::to_string(image_frames.load()));
+            ++skip_image;
+            return;
+        }
         const bool continuous = color.isContinuous();
+        const std::size_t step = static_cast<std::size_t>(color.cols) * color.channels();
+        const std::size_t need = step * static_cast<std::size_t>(color.rows);
+        if (need == 0 || need > kMaxImageBytes || (!continuous && color.step[0] < step)) {
+            log_line(now_stamp() + " [ERR] [image] 缓冲步长/尺寸非法，跳过本帧 frame=" +
+                     std::to_string(image_frames.load()));
+            ++skip_image;
+            return;
+        }
 
         im.seq = ++seq;
         im.width = static_cast<std::uint32_t>(color.cols);
         im.height = static_cast<std::uint32_t>(color.rows);
         im.channels = static_cast<std::uint32_t>(color.channels());
-        im.step = im.width * im.channels;
-        const std::size_t need = static_cast<std::size_t>(im.step) * im.height;
+        im.step = static_cast<std::uint32_t>(step);
         // 仅容量不足时扩容；尺寸不变时不再触碰分配器。
         // 上帧 jpeg 码流较短会使 size 小于 need，需恢复 size 以承接本帧 memcpy
         // （容量已够，resize 不触发重分配）。
@@ -707,6 +817,13 @@ int main(int argc, char** argv) {
             im_capacity = need;
         } else if (im.data.size() != need) {
             im.data.resize(need);
+        }
+        image_stage = "拷贝BGR缓冲";
+        if (im.data.size() != need) {
+            log_line(now_stamp() + " [ERR] [image] 缓冲分配不符，跳过本帧 frame=" +
+                     std::to_string(image_frames.load()));
+            ++skip_image;
+            return;
         }
 
         if (continuous) {
@@ -724,6 +841,7 @@ int main(int argc, char** argv) {
         // 编码成功后 im.data 换成 jpeg 码流、codec=1；宽/高/通道/step 保持原始
         // 640×480×3 不变，接收端解码回原尺寸后与深度严格逐像素对齐。
         // 编码失败回退 raw（codec=0，保留原始 BGR 字节），[ERR] 限流只打一次。
+        image_stage = "JPEG编码";
         im.codec = 0;
         std::vector<unsigned char> jpeg_buf;
         try {
@@ -738,9 +856,17 @@ int main(int argc, char** argv) {
         if (im.codec == 0 && !jpeg_err_logged.exchange(true)) {
             log_line(now_stamp() + " [ERR] image JPEG 编码失败，回退 raw 原始 BGR（本轮只报一次）");
         }
+        image_stage = "image载荷校验";
+        if (im.data.empty() || im.data.size() > kMaxImageBytes) {
+            log_line(now_stamp() + " [ERR] [image] 发送载荷为空或超限，跳过本帧 frame=" +
+                     std::to_string(image_frames.load()));
+            ++skip_image;
+            return;
+        }
 
         // 指纹按需：quiet 档跳过，--verbose 档才算并随 log_tx 输出 hash。
         // 编码后计算，哈希覆盖实际发送字节（jpeg 码流或回退的 raw 字节）。
+        image_stage = "指纹与image_pub.publish";
         std::uint32_t h = 0;
         if (!opt.quiet) {
             h = fnv1a32(im.data.data(), im.data.size());
@@ -762,6 +888,7 @@ int main(int argc, char** argv) {
                           hex32(h).c_str());
             log_tx(cfg.topic_image_realsense, b);
         }
+        });
     }, "image");
 
     // ---- camera_info 定时发布（3 期 T3）：启动后立即发一次，随后 1Hz 周期 ----
@@ -800,18 +927,26 @@ int main(int argc, char** argv) {
         }
     };
     publish_camera_info();   // 启动后立即发一次（1Hz 周期的第一发）
-    runtime::periodic_timer camera_info_timer(1.0, [&]() { publish_camera_info(); },
-                                              "camera_info");
+    std::string info_stage;
+    runtime::periodic_timer camera_info_timer(1.0, [&]() {
+        run_publish_stage("camera_info", info_stage, info_frames, info_errs,
+                          [&]() { info_stage = "camera_info_pub.publish"; publish_camera_info(); });
+    }, "camera_info");
 
     log_info("定时发布启动: depth/image 同频=" + std::to_string(opt.image_rate_hz) +
              "Hz（--rate 为别名） stride=" + std::to_string(opt.stride) + "  cloud=" +
              std::to_string(opt.cloud_rate_hz) + "Hz 独立异步（复用 depth 快照）  "
              "image 全分辨率  camera_info=1Hz");
+    log_info("[stage] 发送链阶段日志: [depth] get_depth_image/downsample_depth/depth_pub.publish; "
+             "[image] get_color_image/拷贝BGR缓冲/JPEG编码/image_pub.publish; "
+             "异常与非法尺寸以 [ERR] 落 stdout/stderr（不受 quiet 抑制）");
 
-    depth_timer.start();
-    cloud_timer.start();
-    image_timer.start();
-    camera_info_timer.start();
+    // 四个定时器 start() 返回值必须检查：线程创建失败会让发布链静默停摆
+    if (!depth_timer.start() || !cloud_timer.start() || !image_timer.start() ||
+        !camera_info_timer.start()) {
+        log_line(now_stamp() + " [ERR] 定时发布线程启动失败，退出（已启动的定时器由析构停止）");
+        return 1;
+    }
 
     // ---- 主循环：peer 轮询 + 周期统计 + duration / shutdown ----
     const auto t0 = std::chrono::steady_clock::now();
@@ -835,10 +970,12 @@ int main(int argc, char** argv) {
 
         if (now - last_stats >= std::chrono::seconds(5)) {
             last_stats = now;
-            char b[640];
+            char b[960];
             std::snprintf(b, sizeof(b),
                           "[probe] tx depth=%llu cloud=%llu image=%llu skip_depth=%llu "
                           "skip_cloud=%llu skip_image=%llu unit_reject=%llu | "
+                          "stage_frames depth=%llu image=%llu stage_errs depth=%llu "
+                          "cloud=%llu image=%llu camera_info=%llu | "
                           "fingerprint=%s | RX 由外部消费方/transport rx_fragments 取证，"
                           "本节点不自收",
                           static_cast<unsigned long long>(tx_depth.load()),
@@ -848,6 +985,12 @@ int main(int argc, char** argv) {
                           static_cast<unsigned long long>(skip_cloud.load()),
                           static_cast<unsigned long long>(skip_image.load()),
                           static_cast<unsigned long long>(unit_reject.load()),
+                          static_cast<unsigned long long>(depth_frames.load()),
+                          static_cast<unsigned long long>(image_frames.load()),
+                          static_cast<unsigned long long>(depth_errs.load()),
+                          static_cast<unsigned long long>(cloud_errs.load()),
+                          static_cast<unsigned long long>(image_errs.load()),
+                          static_cast<unsigned long long>(info_errs.load()),
                           opt.quiet ? "off(quiet 档不计算指纹)"
                                     : "on(--verbose 档计算指纹并随 log_tx 输出 hash)");
             log_line(now_stamp() + " " + b);
