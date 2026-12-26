@@ -3,11 +3,12 @@
  * @brief 节点句柄核心逻辑实现
  */
 
+#include <debug/debug_config.hpp>
 #include "message/node/node_handle.h"
 #include "message/node/intra_process_transport.h"
 #include "message/node/queue_transport.h"
 
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
 #include "message/node/http_transport.h"
 #include "message/node/udp_mcast_transport.h"
 #endif
@@ -31,7 +32,7 @@ struct node_handle::impl {
     std::shared_ptr<queue_transport> queue_transport_ptr;
     std::string master_host;
     int master_port = -1;
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
     std::unique_ptr<network::discovery::multicast_discovery> discovery;
     std::shared_ptr<udp_mcast_transport> mcast;   ///< §4.4 组播载荷 transport
 #endif
@@ -43,7 +44,7 @@ struct node_handle::impl {
         transport->start();
     }
 
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
     impl(std::string n, std::string h, int p)
         : name(std::move(n))
         , host(std::move(h))
@@ -92,7 +93,7 @@ std::shared_ptr<node_handle> node_handle::create(const std::string& name) {
 
 std::shared_ptr<node_handle> node_handle::create(
     const std::string& name, const std::string& host, int port) {
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
     auto p = std::make_unique<impl>(name, host, port);
     return std::shared_ptr<node_handle>(new node_handle(std::move(p)));
 #else
@@ -127,7 +128,7 @@ void node_handle::connect_master(const std::string& host, int port) {
     impl_->master_host = host;
     impl_->master_port = port;
 
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
     if (impl_->remote && impl_->transport) {
         auto* http = dynamic_cast<http_transport*>(impl_->transport.get());
         if (http) {
@@ -156,7 +157,7 @@ void node_handle::spin() {
     impl_->transport->start();
 
     // 如果是 HTTP 模式，等待服务器线程
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
     if (impl_->remote) {
         auto* http = dynamic_cast<http_transport*>(impl_->transport.get());
         if (http) {
@@ -228,7 +229,7 @@ std::string node_handle::qualify(const std::string& name) const {
 
 int node_handle::publish_to_raw(const std::vector<std::string>& node_names,
                                 const std::string& topic, const std::string& data) {
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
     auto* http = dynamic_cast<http_transport*>(impl_->transport.get());
     if (!http) return 0;
     return http->publish_to(node_names, topic, data);
@@ -240,7 +241,7 @@ int node_handle::publish_to_raw(const std::vector<std::string>& node_names,
 #endif
 }
 
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
 // ============================================================
 // 发现功能
 // ============================================================

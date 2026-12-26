@@ -1,4 +1,6 @@
 #pragma once
+
+#include "../../config.hpp"
 #include <cstddef>
 #include "runtime/memory/memory_token.hpp"
 
@@ -11,7 +13,7 @@ struct AllocatorConfig {
 };
 
 // 核心内存分配器：管理全局内存池，提供令牌创建和全局分配
-class MemoryAllocator {
+class DSWY_API MemoryAllocator {
 public:
     // 初始化分配器
     static void init(const AllocatorConfig& config = {});

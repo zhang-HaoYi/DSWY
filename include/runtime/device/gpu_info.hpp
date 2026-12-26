@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "../../config.hpp"
+
 #include "runtime/device/types.hpp"
 
 #include <string>
@@ -24,7 +26,7 @@
 namespace runtime::device {
 
 // GPU 探测抽象接口（扩展点）
-class GpuProbe {
+class DSWY_API GpuProbe {
 public:
     virtual ~GpuProbe() = default;
 
@@ -36,7 +38,7 @@ public:
 };
 
 // GPU 能力探测的服务入口（管理 probe 注册与统一查询）
-class GpuProbeService {
+class DSWY_API GpuProbeService {
 public:
     // 注册一个后端探测器；重复注册同名后端返回 already_exists
     static mylib::result<void> register_probe(std::string backend_name,

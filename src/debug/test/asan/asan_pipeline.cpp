@@ -1,3 +1,5 @@
+#include <debug/debug_config.hpp>
+#include <debug/env.hpp>
 #include <debug/test/asan_pipeline.hpp>
 #include <debug/test/test_runner.h>
 #include <communication/process_pipe.hpp>
@@ -22,7 +24,7 @@ namespace debug::test {
 namespace {
 
 constexpr const char* kAsanReportToken = "ERROR: AddressSanitizer";
-constexpr const char* kInjectReportEnv = "MYLIB_ASAN_TEST_INJECT_REPORT";
+constexpr const char* kInjectReportEnv = DSWY_ASAN_TEST_INJECT_REPORT;
 constexpr int kWaitTimeoutMs = 600000;
 constexpr int kFlushWindowMs = 50;
 constexpr int kReadDeadlineMs = 2000;
@@ -79,8 +81,8 @@ bool command_line_has_asan_directive() {
 // 让子实例直接向 stderr 写一条 ASAN 报告并以失败码退出，
 // 以可复现方式验证父实例 comm::ProcessPipe 链路与 stderr 解析。
 void check_injected_report() {
-    const char* inject = std::getenv(kInjectReportEnv);
-    if (inject == nullptr || std::strcmp(inject, "1") != 0) {
+    std::string inject;
+    if (!mylib::debug::env_on(kInjectReportEnv, inject) || inject != "1") {
         return;
     }
     if (!command_line_has_asan_directive()) {

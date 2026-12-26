@@ -112,7 +112,7 @@ inline encoding to_new_encoding(Encoding enc) noexcept {
  *
  * @deprecated 新代码建议直接使用 file::read_text / file::read_bytes 自由函数
  */
-class MYLIB_API file {
+class DSWY_API file {
 public:
     /**
      * @brief 默认构造函数
@@ -204,7 +204,7 @@ private:
  * @param enc 文件编码（默认 UTF-8；auto_detect 会按 BOM 自动识别）
  * @return 成功返回 UTF-8 字符串，失败返回 io_error
  */
-MYLIB_API mylib::result<std::string, io_error> read_text(
+DSWY_API mylib::result<std::string, io_error> read_text(
     const sf::path& p, encoding enc = encoding::utf8);
 
 /**
@@ -212,7 +212,7 @@ MYLIB_API mylib::result<std::string, io_error> read_text(
  * @param p 文件路径
  * @return 成功返回字节数组，失败返回 io_error
  */
-MYLIB_API mylib::result<std::vector<uint8_t>, io_error> read_bytes(
+DSWY_API mylib::result<std::vector<uint8_t>, io_error> read_bytes(
     const sf::path& p);
 
 /**
@@ -222,7 +222,7 @@ MYLIB_API mylib::result<std::vector<uint8_t>, io_error> read_bytes(
  * @param opts 写入选项
  * @return 成功或 io_error
  */
-MYLIB_API mylib::result<void, io_error> write_text(
+DSWY_API mylib::result<void, io_error> write_text(
     const sf::path& p, std::string_view content, const write_options& opts = {});
 
 /**
@@ -232,7 +232,7 @@ MYLIB_API mylib::result<void, io_error> write_text(
  * @param opts 写入选项（仅 create_parents / atomic 生效，enc 被忽略）
  * @return 成功或 io_error
  */
-MYLIB_API mylib::result<void, io_error> write_bytes(
+DSWY_API mylib::result<void, io_error> write_bytes(
     const sf::path& p, std::span<const uint8_t> data, const write_options& opts = {});
 
 // =============================================================================
@@ -249,7 +249,7 @@ MYLIB_API mylib::result<void, io_error> write_bytes(
  * @param to 目标编码
  * @return 成功返回转换后的字节串，失败返回 io_error
  */
-MYLIB_API mylib::result<std::string, io_error> convert_encoding(
+DSWY_API mylib::result<std::string, io_error> convert_encoding(
     std::string_view input, encoding from, encoding to);
 
 /**

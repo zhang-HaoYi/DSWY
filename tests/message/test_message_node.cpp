@@ -13,7 +13,9 @@
  * 8. 混合模式
  */
 
-#ifdef MYLIB_NODE_ENABLED
+#include <debug/debug_config.hpp>
+
+#ifdef DSWY_NODE_ENABLED
 
 #include "message/node/network_module.h"
 #include <httplib.h>
@@ -1039,7 +1041,7 @@ int main(int argc, char* argv[]) {
     return g_failed > 0 ? 1 : 0;
 }
 
-#else // !MYLIB_NODE_ENABLED
+#else // !DSWY_NODE_ENABLED
 
 #include <iostream>
 
@@ -1048,4 +1050,4 @@ int main() {
     return 0;
 }
 
-#endif // MYLIB_NODE_ENABLED
+#endif // DSWY_NODE_ENABLED

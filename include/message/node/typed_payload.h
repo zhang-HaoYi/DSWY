@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../config.hpp"
+
 /**
  * @file typed_payload.h
  * @brief 模板类型化载荷 traits — C4 双轨载荷的编译期选路口径
@@ -150,7 +152,7 @@ inline constexpr payload_track payload_track_of_v = payload_traits<T>::track;
  * 供示例侧自定义 `payload_traits<T>::to_bytes` 使用：避免各处各写一套 memcpy
  * 与字节序处理。写入顺序 = 调用顺序，读回时必须同一顺序。
  */
-class byte_writer {
+class DSWY_API byte_writer {
 public:
     void u8(std::uint8_t v) { buf_.push_back(v); }
     void u16(std::uint16_t v) {
@@ -207,7 +209,7 @@ private:
  *
  * 越界读取时置错误位并返回 0，调用方用 `ok()` 检查整体成败（不抛异常）。
  */
-class byte_reader {
+class DSWY_API byte_reader {
 public:
     byte_reader(const std::uint8_t* data, std::size_t len) : p_(data), n_(len) {}
     explicit byte_reader(const std::vector<std::uint8_t>& blob)

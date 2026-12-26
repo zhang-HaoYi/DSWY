@@ -1,6 +1,6 @@
 # http_transport 模块手册
 
-> 模块文件：`include/message/node/http_transport.h`（声明）+ `src/message/node/http_transport.cpp`（实现，整文件包在 `#ifdef MYLIB_NODE_ENABLED`）
+> 模块文件：`include/message/node/http_transport.h`（声明）+ `src/message/node/http_transport.cpp`（实现，整文件包在 `#ifdef DSWY_NODE_ENABLED`）
 > 职责：跨进程 HTTP 传输——每节点一个 HTTP 服务器，publish 本地同步分发 + 异步扇出到远程订阅者，服务走 `/svc/` 路由。
 > 相关：[README.md](../README.md) · [node/transport.md](./transport.md)（基类）· [node/node_master.md](./node_master.md)（订阅注册）· [node/node_handle.md](./node_handle.md)
 
@@ -25,10 +25,12 @@
 ## 2. 引入方式与依赖
 
 ```cpp
-#include "message/node/http_transport.h"   // 需 MYLIB_NODE_ENABLED
+#include "message/node/http_transport.h"   // 需 DSWY_NODE_ENABLED
 ```
 
-内部引入：`network/api/http_server.hpp`、`network/api/http_client.hpp`（**必须在 windows.h 之前**）、`transport.h` 与 `<string>/<functional>/<unordered_map>/<unordered_set>/<vector>/<deque>/<mutex>/<condition_variable>/<thread>/<atomic>/<memory>/<cstdint>`。实现另引 `network/network.hpp`、`nlohmann/json.hpp`；`httplib` 可选（`MYLIB_HAS_HTTPLIB`）。链接 `mylib_message_node`。
+内部引入：`network/api/http_server.hpp`、`network/api/http_client.hpp`（**必须在 windows.h 之前**）、`transport.h` 与 `<string>/<functional>/<unordered_map>/<unordered_set>/<vector>/<deque>/<mutex>/<condition_variable>/<thread>/<atomic>/<memory>/<cstdint>`。实现另引 `network/network.hpp`、`nlohmann/json.hpp`；`httplib` 可选（`DSWY_HAS_HTTPLIB`）。链接 `mylib_message_node`。
+
+条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范别名为 dswy_message_node。
 
 ## 3. 类型定义
 

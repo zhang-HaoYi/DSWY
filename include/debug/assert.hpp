@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../config.hpp"
+
 namespace debug {
 
 /// 断言处理器签名
@@ -16,11 +18,11 @@ using assert_callback = bool(const char* expression,
 /// 安装自定义断言处理器
 /// @param handler 处理器函数指针（nullptr 卸载当前处理器）
 /// @return 被替换的旧处理器，用于链式调用
-assert_callback* set_assert_handler(assert_callback* handler);
+DSWY_API assert_callback* set_assert_handler(assert_callback* handler);
 
 /// 安装默认断言处理器
 /// 行为：打印调用栈到 stderr，然后继续执行
-void install_default_assert_handler();
+DSWY_API void install_default_assert_handler();
 
 /// 手动触发断言检查
 /// 无论在什么模式下都会调用已注册的处理器

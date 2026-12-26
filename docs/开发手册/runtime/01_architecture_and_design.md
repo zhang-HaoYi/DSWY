@@ -76,7 +76,7 @@ namespace thread {
 
 - 无参 `init()` 默认线程数与「主核心上限」同源（单源逻辑线程数），超限夹紧并 warn；
 - 亲和性默认开启但有完整退化路径：拓扑无效 / 异构机 / `enable_affinity=false` / 任一核心线程绑定持久失败 → 整机回退到改造前的共享队列行为；
-- 每任务日志默认关闭（`MYLIB_THREAD_POOL_LOG=1` 可恢复），避免日志成为吞吐噪声。
+- 每任务日志默认关闭（`DSWY_THREAD_POOL_LOG=1` 可恢复，旧键 `MYLIB_THREAD_POOL_LOG` 兼容），避免日志成为吞吐噪声。
 
 ## 数据流
 
@@ -198,7 +198,7 @@ thread_pool
 | 亲和性 | 无（全仓无 `SetThreadAffinityMask`/`sched_setaffinity`） | 核心线程 `i` 绑定 `lp_order[i]`（Windows `SetThreadGroupAffinity` 单 LP 掩码） |
 | 线程数来源 | `std::thread::hardware_concurrency()`，无硬件上限校验 | `logical_thread_count()`（`GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)`）；超限夹紧 + warn |
 | max_threads | 0 → 入参 core*2 | 0 → **夹紧后** core*2（`allow_expand` 决定） |
-| 每任务日志 | 每任务一条 print（吞吐主要噪声源） | 默认关闭，`MYLIB_THREAD_POOL_LOG=1/true` 恢复 |
+| 每任务日志 | 每任务一条 print（吞吐主要噪声源） | 默认关闭，`DSWY_THREAD_POOL_LOG=1/true` 恢复（旧键兼容） |
 | 退化路径 | 不存在（只有一条路） | 拓扑无效 / 异构 / `enable_affinity=false` / 任一绑定持久失败 → 逐字走改造前共享队列 |
 | 唤醒 | 全局 `cv_.notify_one()` | 提交成功后持目标 worker 私有锁 notify（防丢唤醒）；溢出路径唤醒空闲线程 |
 

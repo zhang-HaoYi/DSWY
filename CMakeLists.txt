@@ -70,7 +70,7 @@ mylib_log_config("项目名称" "${MYLIB_PROJECT_NAME}")
 mylib_log_config("版本" "${MYLIB_VERSION}")
 mylib_log_config("C++标准" "C++${MYLIB_CXX_STANDARD}")
 mylib_log_config("构建类型" "${CMAKE_BUILD_TYPE}")
-mylib_log_config("调试层 MYLIB_DEBUG_LAYER" "${MYLIB_DEBUG_LAYER}")
+mylib_log_config("调试层 DSWY_DEBUG_LAYER" "${DSWY_DEBUG_LAYER}")
 
 # 检测平台特性
 mylib_check_platform_features()
@@ -88,9 +88,9 @@ set(CMAKE_CXX_EXTENSIONS ${MYLIB_CXX_EXTENSIONS})
 # ==============================================================================
 # 导出宏定义：静态库使用 MYLIB_STATIC，动态库使用 MYLIB_EXPORTS
 if(MYLIB_BUILD_SHARED)
-    add_compile_definitions(MYLIB_EXPORTS)
+    add_compile_definitions(MYLIB_EXPORTS DSWY_EXPORTS)
 else()
-    add_compile_definitions(MYLIB_STATIC)
+    add_compile_definitions(MYLIB_STATIC DSWY_STATIC)
 endif()
 
 # MSVC 编译选项
@@ -110,7 +110,7 @@ endif()
 # VS 多配置生成器下 CMAKE_BUILD_TYPE 为空，开关永不生效。现按 MYLIB_ENABLE_ASAN
 # 单一入口判定，编译器分支分别下发编译与链接选项；MYLIB_ASAN_ACTIVE 在
 # cmake/Variables.cmake 全局下发，用于传导启用态给 debug::test 测试框架。
-if(MYLIB_ENABLE_ASAN)
+if(DSWY_ENABLE_ASAN)
     if(MSVC)
         add_compile_options("/fsanitize=address")
         # MSVC 由 cl 的 /fsanitize=address 驱动 ASAN 运行时链接，link.exe 不识别该开关
@@ -126,7 +126,7 @@ if(MYLIB_ENABLE_ASAN)
         add_link_options(-fsanitize=address)
         message(STATUS "AddressSanitizer (ASan) 已开启 [${CMAKE_CXX_COMPILER_ID}]")
     else()
-        message(WARNING "MYLIB_ENABLE_ASAN=ON，但编译器 ${CMAKE_CXX_COMPILER_ID} 未配置 ASan 选项")
+        message(WARNING "DSWY_ENABLE_ASAN=ON，但编译器 ${CMAKE_CXX_COMPILER_ID} 未配置 ASan 选项")
     endif()
 endif()
 

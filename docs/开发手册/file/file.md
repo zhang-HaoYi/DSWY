@@ -42,7 +42,7 @@
 
 ```
 include/file/file.hpp
-  ├── "../config.hpp"       → MYLIB_API 导出宏、平台宏
+  ├── "../config.hpp"       → DSWY_API 导出宏、平台宏
   └── "mylib/result.hpp"    → mylib::result<T, E>
 ```
 
@@ -280,7 +280,7 @@ inline encoding to_new_encoding(Encoding enc) noexcept;  // GBK→gbk、UTF16LE�
 ### 7.2 `class file` —— 旧版文件类
 
 ```cpp
-class MYLIB_API file {
+class DSWY_API file {
 public:
     file();                                             // 空对象
     file(sf::path path, Encoding enc = Encoding::UTF8); // 打开并读取

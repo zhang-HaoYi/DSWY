@@ -50,4 +50,8 @@ int main() {
 | `resolve_symbol(addr, info)` | 解析地址到符号信息 |
 | `detail::crash_safe_print(msg)` | 崩溃安全输出（无堆分配） |
 
+## 调试与条件变量统合层
+
+`include/debug/debug_config.hpp` 与 `cmake/DSWYDebugConfig.cmake` 统一声明 DSWY_* 规范变量（含 MYLIB_* / DEBUG_BUILD_TESTING 双向兼容别名），供 debug、runtime、id、file、message 五个模块共同引用；正文区只使用 DSWY_*，旧名仅在兼容区保留。运行期环境变量读取经 `mylib::debug::env_on` / `env_canonical` 优先取 DSWY_ 键并回退 MYLIB_ 键。
+
 详细开发手册见 `docs/开发手册/debug/`。

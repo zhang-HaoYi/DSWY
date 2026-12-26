@@ -21,7 +21,7 @@ namespace message::node {
  * 实现包括 intra_process_transport（同进程）、queue_transport（同进程异步）
  * 和 http_transport（跨进程）。
  */
-class MYLIB_API transport {
+class DSWY_API transport {
 public:
     virtual ~transport() = default;
 

@@ -28,13 +28,13 @@
 #include "message/console.hpp"
 ```
 
-内部引入：`ansi.hpp`、`../config.hpp`（`MYLIB_API`）、`<iostream>/<mutex>/<string>/<string_view>/<locale>`；平台头 Windows `<windows.h>`（定义 `NOMINMAX`、`_WINSOCKAPI_` 防污染），非 Windows `<unistd.h>`。实现文件 `src/message/console.cpp` 另含 `<locale.h>`。
+内部引入：`ansi.hpp`、`../config.hpp`（`DSWY_API`）、`<iostream>/<mutex>/<string>/<string_view>/<locale>`；平台头 Windows `<windows.h>`（定义 `NOMINMAX`、`_WINSOCKAPI_` 防污染），非 Windows `<unistd.h>`。实现文件 `src/message/console.cpp` 另含 `<locale.h>`。
 
 链接目标：`message` 基础库。
 
 ## 3. 类型定义
 
-### `class MES::console_manager`（`MYLIB_API`）
+### `class MES::console_manager`（`DSWY_API`）
 
 公开数据成员：
 
@@ -50,7 +50,7 @@
 ```cpp
 static console_manager& get_instance();
 std::mutex& get_mutex();
-MYLIB_API console_manager& get_console();   // 全局便捷函数，等价 get_instance()
+DSWY_API console_manager& get_console();   // 全局便捷函数，等价 get_instance()
 ```
 
 `get_instance()` 流程（与实现一致）：

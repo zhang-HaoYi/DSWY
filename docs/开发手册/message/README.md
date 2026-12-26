@@ -14,6 +14,7 @@
 6. [模块分工速查](#6-模块分工速查)
 7. [依赖与平台](#7-依赖与平台)
 8. [手册使用建议](#8-手册使用建议)
+9. [条件变量与构建迁移](#9-条件变量与构建迁移)
 
 ## 1. 这个分支是什么
 
@@ -27,7 +28,7 @@ message 分支承担两件事：
 | 约定 | 说明 |
 |---|---|
 | 命名空间 | 输出侧在 `MES`（格式化在 `MES::fmt`，ANSI 常量在 `ansi`）；通信侧在 `message::core` / `message::node`；`print` / `print_at` / `input` 在全局命名空间 |
-| 导出宏 | 对外类与函数用 `MYLIB_API` 标注（定义于 `include/config.hpp`，本分支外部头） |
+| 导出宏 | 对外类与函数用 `DSWY_API` 标注（定义于 `include/config.hpp`，本分支外部头） |
 | topic / 服务名归一化 | `message::node::normalize_name()` 去掉全部前导 `/`；`"a/b"` 与 `"/a/b"` 等价（见 [node/message_base.md §3](./node/message_base.md)） |
 | 通配符 | topic 通配只在订阅 pattern 显式包含时生效：`+` 匹配单级，`*` 匹配多级（见 [core/message_tree.md §5](./core/message_tree.md)） |
 | 错误口径 | 失败默认返回空字符串 / `0` / `false` / `std::nullopt`，不抛异常；**唯一例外** `message_base::deserialize*` 用 `nlohmann::json::parse`，非法 JSON 会抛异常，调用方必须自行捕获 |
@@ -66,10 +67,10 @@ message 分支承担两件事：
 | `include/message/node/typed_payload.h` | [node/typed_payload.md](./node/typed_payload.md) | 双轨载荷 traits 与字节读写器（header-only） |
 | `include/message/node/typed_endpoint.h` | [node/typed_endpoint.md](./node/typed_endpoint.md) | 类型化发布/订阅双轨端点（header-only） |
 | `include/message/node/fragment_codec.h` | [node/fragment_codec.md](./node/fragment_codec.md) | 分片/重组编解码与统计 |
-| `include/message/node/http_transport.h` | [node/http_transport.md](./node/http_transport.md) | 跨进程 HTTP 传输（需 `MYLIB_NODE_ENABLED`） |
-| `include/message/node/udp_mcast_transport.h` | [node/udp_mcast_transport.md](./node/udp_mcast_transport.md) | UDP 组播载荷传输（需 `MYLIB_NODE_ENABLED`） |
+| `include/message/node/http_transport.h` | [node/http_transport.md](./node/http_transport.md) | 跨进程 HTTP 传输（需 `DSWY_NODE_ENABLED`） |
+| `include/message/node/udp_mcast_transport.h` | [node/udp_mcast_transport.md](./node/udp_mcast_transport.md) | UDP 组播载荷传输（需 `DSWY_NODE_ENABLED`） |
 | `include/message/node/node_handle.h` | [node/node_handle.md](./node/node_handle.md) | ROS 风格节点句柄核心入口 |
-| `include/message/node/node_master.h` | [node/node_master.md](./node/node_master.md) | Master 注册中心（需 `MYLIB_NODE_ENABLED`） |
+| `include/message/node/node_master.h` | [node/node_master.md](./node/node_master.md) | Master 注册中心（需 `DSWY_NODE_ENABLED`） |
 
 ### 2.2 实现与构建
 
@@ -84,12 +85,13 @@ message 分支承担两件事：
 | `src/message/node/transport.cpp` | [node/intra_process_transport.md](./node/intra_process_transport.md) | ⚠️ 文件名与内容错位：本文件实现的是 `intra_process_transport`，不是抽象接口 `transport` |
 | `src/message/node/queue_transport.cpp` | [node/queue_transport.md](./node/queue_transport.md) | 队列传输实现 |
 | `src/message/node/fragment_codec.cpp` | [node/fragment_codec.md](./node/fragment_codec.md) | 分片/重组实现 |
-| `src/message/node/http_transport.cpp` | [node/http_transport.md](./node/http_transport.md) | HTTP 传输实现（`#ifdef MYLIB_NODE_ENABLED`） |
+| `src/message/node/http_transport.cpp` | [node/http_transport.md](./node/http_transport.md) | HTTP 传输实现（`#ifdef DSWY_NODE_ENABLED`） |
 | `src/message/node/udp_mcast_transport.cpp` | [node/udp_mcast_transport.md](./node/udp_mcast_transport.md) | 组播载荷实现 |
 | `src/message/node/node_handle.cpp` | [node/node_handle.md](./node/node_handle.md) | 节点句柄实现 |
-| `src/message/node/node_master.cpp` | [node/node_master.md](./node/node_master.md) | Master 实现（`#ifdef MYLIB_NODE_ENABLED`） |
-| `src/message/CMakeLists.txt` | — | 构建：`mylib_add_library(NAME message …)`，并 `add_subdirectory(node)` |
-| `src/message/node/CMakeLists.txt` | — | 构建：`mylib_message_node` 静态库（`MYLIB_NODE_ENABLED`，链接 `mylib_message`/`mylib_network`/`nlohmann_json`，`httplib` 可选） |
+| `src/message/node/node_master.cpp` | [node/node_master.md](./node/node_master.md) | Master 实现（`#ifdef DSWY_NODE_ENABLED`） |
+| `src/message/CMakeLists.txt` | — | 三段结构（CMake 变量声明区 → 变量别名向后兼容区 → 正文要求合规区）；`mylib_add_library(NAME message …)`、别名 `dswy_message`，并 `add_subdirectory(node)` |
+| `src/message/node/CMakeLists.txt` | — | 三段结构；`mylib_message_node` 静态库（规范别名 `dswy_message_node`，公开定义 `DSWY_NODE_ENABLED`，可选 `DSWY_HAS_HTTPLIB`；链接 `mylib_message`/`mylib_network`/`nlohmann_json`，`httplib` 可选），目标创建后于别名区同步重设 `DSWY_NODE_ENABLED`/`DSWY_HAS_HTTPLIB` 并回写 `MYLIB_*` 别名 |
+| `tests/message/CMakeLists.txt` | — | 三段结构；模块级聚合目标 `test_message` 覆盖本目录全部测试产物，基础单测目标为 `test_message_basic`，`test_robot_dual_rgb` 由 CTest 注册 |
 | `include/message/README.md` | — | 源码内历史遗留说明文档，**不生成手册**；其中引用的“开发手册 07/08/09/10”编号为旧文档体系，与本手册无关，内容与实现冲突处以本手册为准 |
 
 ### 2.3 本手册文件
@@ -147,21 +149,23 @@ message.h
 print.hpp
 ├── #include "console.hpp"        → include/message/console.hpp
 ├── #include "log_archive_config.hpp" → include/message/log_archive_config.hpp
-├── #include "../config.hpp"      → include/config.hpp（MYLIB_API，本分支外部头）
+├── #include "../config.hpp"      → include/config.hpp（DSWY_API，本分支外部头）
 └── #include "fmt/message_fmt.h"  → include/message/fmt/message_fmt.h
     └──（实现）src/message/format_engine.cpp
 
 node/network_module.h
+├── #include <debug/debug_config.hpp> → 条件变量统合入口（声明 DSWY_*，兼容 MYLIB_*）
 ├── #include "message_base.h" / "transport.h" / "intra_process_transport.h"
 ├── #include "queue_transport.h" / "publisher.h" / "subscriber.h"
 ├── #include "service_server.h" / "service_client.h" / "node_handle.h"
-└── #ifdef MYLIB_NODE_ENABLED → "http_transport.h" / "node_master.h"
+└── #ifdef DSWY_NODE_ENABLED → "http_transport.h" / "node_master.h"
 
 node/node_handle.h
+├── #include <debug/debug_config.hpp> → 条件变量统合入口
 ├── #include "message_base.h" / "transport.h" / "publisher.h" / "subscriber.h"
 ├── #include "typed_payload.h" / "typed_endpoint.h"
 ├── #include "service_server.h" / "service_client.h"
-└── #ifdef MYLIB_NODE_ENABLED → "network/core/multicast_discovery.hpp"（网络模块，须在 windows.h 前引入）
+└── #ifdef DSWY_NODE_ENABLED → "network/core/multicast_discovery.hpp"（网络模块，须在 windows.h 前引入）
 ```
 
 ### 3.2 用户侧引入
@@ -226,18 +230,25 @@ node/node_handle.h
 
 ### 5.1 构建与链接
 
-输出/日志（基础库，无第三方依赖）：
+输出/日志（基础库，无第三方依赖；规范别名 `dswy_message` 与历史目标 `mylib_message` 等价）：
 
 ```cmake
 # 库目标由 src/message/CMakeLists.txt 的 mylib_add_library(NAME message …) 生成
-target_link_libraries(your_target PRIVATE message)
+target_link_libraries(your_target PRIVATE dswy_message)
 ```
 
-节点通信（需要 `nlohmann_json`；`MYLIB_NODE_ENABLED` 由 `mylib_message_node` 公开定义）：
+节点通信（需要 `nlohmann_json`；`DSWY_NODE_ENABLED` 由 `mylib_message_node` 公开定义，规范别名 `dswy_message_node`）：
 
 ```cmake
-target_link_libraries(your_target PRIVATE mylib_message_node)
+target_link_libraries(your_target PRIVATE dswy_message_node)
 # 依赖链：mylib_message_node → mylib_message + mylib_network + nlohmann_json::nlohmann_json
+```
+
+回归构建与测试：
+
+```powershell
+cmake --build build --config Release --target test_message
+ctest --test-dir build -C Release -R "^(test_message_basic|test_message_fmt|test_message_node|test_message_bus|test_message_comprehensive|test_message_fragment|test_udp_mcast_transport|test_udp_mcast_concurrency|test_robot_image_codec|test_robot_dynamic_binding|test_robot_dual_rgb)$" --output-on-failure
 ```
 
 编译标准：node 子库启用 MSVC `/W4` 或 GCC/Clang `-Wall -Wextra -Wpedantic`；头文件使用 `std::optional`、`if constexpr`、折叠表达式，需 **C++17 及以上**。
@@ -314,14 +325,16 @@ int main() {
 
 ```text
 message（基础库，src/message/CMakeLists.txt）
-├── include/config.hpp          — MYLIB_API 导出宏（本分支外部头）
+├── include/config.hpp          — DSWY_API 导出宏（本分支外部头）
 └── 标准库（filesystem/thread/atomic/condition_variable …）
 
 mylib_message_node（src/message/node/CMakeLists.txt，nlohmann_json 存在时才生成）
 ├── mylib_message               — 上面的基础库
 ├── mylib_network               — http_server/http_client、multicast_discovery、platform socket
 ├── nlohmann_json::nlohmann_json — 消息封装/REST 报文
-└── httplib::httplib（可选，定义 MYLIB_HAS_HTTPLIB）— 兜底，非必需
+└── httplib::httplib（可选，定义 DSWY_HAS_HTTPLIB）— 兜底，非必需
+
+条件变量统合入口：`src/message/CMakeLists.txt`、`src/message/node/CMakeLists.txt`、`tests/message/CMakeLists.txt` 顶部 include `cmake/DSWYDebugConfig.cmake`；C++ 侧 include `<debug/debug_config.hpp>`。旧名 `MYLIB_NODE_ENABLED` / `MYLIB_HAS_HTTPLIB` 由统合层双向兼容，见 [§9](#9-条件变量与构建迁移)。
 
 tensorboard_logger.hpp / print.hpp — 头文件内实现，无额外第三方依赖
 message_base.h / typed_payload.h   — nlohmann/json.hpp
@@ -346,3 +359,38 @@ message_base.h / typed_payload.h   — nlohmann/json.hpp
 1. **快速上手**：看本文件 [§5 最小开始](#5-最小开始) → [fmt/message_fmt.md §4](./fmt/message_fmt.md)（格式化语法）→ [node/node_handle.md §4](./node/node_handle.md)（收发入口）。
 2. **查 API**：先在 [§6 模块分工速查](#6-模块分工速查) 定位模块，再到对应手册的 §4 API 参考；错误分支看各手册 §5 行为详解。
 3. **排错**：日志/归档问题看 [print.md §5](./print.md) 与 [log_archive_config.md](./log_archive_config.md)；收发丢消息看 [core/message_tree.md §5](./core/message_tree.md)（通配匹配）与 [node/fragment_codec.md §5](./node/fragment_codec.md)（丢弃计数）；跨进程不通看 [node/http_transport.md §5](./node/http_transport.md) 与 [node/node_master.md §5](./node/node_master.md)。
+## 9. 条件变量与构建迁移
+
+本分支的调试与条件变量统一收编至 debug 模块的统合入口：CMake 侧为 [cmake/DSWYDebugConfig.cmake](../../../cmake/DSWYDebugConfig.cmake)，C++ 侧为 [include/debug/debug_config.hpp](../../../include/debug/debug_config.hpp)。规范名使用 DSWY_*；MYLIB_* 与 DEBUG_BUILD_TESTING 仅作为变量别名向后兼容区保留，双向同步，外部 -D 旧名与旧脚本不破。
+
+### 9.1 CMake 变量与条件变量对照
+
+| 规范名 | 兼容别名 | 本分支落点 |
+|---|---|---|
+| DSWY_NODE_ENABLED | MYLIB_NODE_ENABLED | [src/message/node/CMakeLists.txt](../../../src/message/node/CMakeLists.txt) 在 TARGET mylib_message_node 创建后重设 ON/OFF 并回写别名；[tests/message/CMakeLists.txt](../../../tests/message/CMakeLists.txt) 以该变量控制 node 相关测试 |
+| DSWY_HAS_HTTPLIB | MYLIB_HAS_HTTPLIB | src/message/node/CMakeLists.txt 依据 httplib_FOUND 重设 ON/OFF 并回写别名，正文区以 DSWY_HAS_HTTPLIB 控制 httplib 链接与编译定义 |
+| DSWY_BUILD_TESTS / DSWY_BUILD_TESTING | MYLIB_BUILD_TESTS / DEBUG_BUILD_TESTING / MYLIB_BUILD_TESTING | 统合入口统一声明；tests/message/CMakeLists.txt 顶部 include |
+| DSWY_ENABLE_ASAN / DSWY_ASAN_ACTIVE / DSWY_DEBUG_LAYER / DSWY_V3_PROFILE / DSWY_DEBUG_PROFILE / DSWY_PERF_FENCE_STATS / DSWY_V3_E2E_PROFILE | 同名 MYLIB_* | 统合入口统一声明与派生，本分支 CMake 不重复定义 |
+| DSWY_DEBUG_LOG_LEVEL 等运行期诊断键 | 同名 MYLIB_* | 运行期由 include/debug/debug_config.hpp 与 mylib::debug::env_on 优先取 DSWY_ 键并回退 MYLIB_ 键；本分支 CTest 未设置环境变量 |
+
+### 9.2 C++ 侧条件变量落点
+
+以下文件均在正文区 #include <debug/debug_config.hpp> 后使用 DSWY_* 宏；旧宏 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头按存在性语义双向派生：
+
+| 文件 | 规范宏 |
+|---|---|
+| [include/message/node/http_transport.h](../../../include/message/node/http_transport.h)、[src/message/node/http_transport.cpp](../../../src/message/node/http_transport.cpp) | DSWY_NODE_ENABLED、DSWY_HAS_HTTPLIB |
+| [include/message/node/node_master.h](../../../include/message/node/node_master.h)、[src/message/node/node_master.cpp](../../../src/message/node/node_master.cpp) | DSWY_NODE_ENABLED |
+| [include/message/node/node_handle.h](../../../include/message/node/node_handle.h)、[src/message/node/node_handle.cpp](../../../src/message/node/node_handle.cpp) | DSWY_NODE_ENABLED |
+| [include/message/node/network_module.h](../../../include/message/node/network_module.h) | DSWY_NODE_ENABLED |
+| [tests/message/test_message_node.cpp](../../../tests/message/test_message_node.cpp)、[tests/message/test_message_comprehensive.cpp](../../../tests/message/test_message_comprehensive.cpp) | DSWY_NODE_ENABLED |
+
+### 9.3 三区 CMake 与测试目标
+
+| 文件 | 三区落点 |
+|---|---|
+| src/message/CMakeLists.txt | 声明区 include 统合入口并定义 DSWY_MESSAGE_SOURCES；别名区设 MYLIB_MESSAGE_SOURCES 与 dswy_message ALIAS；正文区 add_subdirectory(node) |
+| src/message/node/CMakeLists.txt | 声明区 include 统合入口、find_package、定义 DSWY_MESSAGE_NODE_SOURCES；别名区创建目标后重设 DSWY_NODE_ENABLED / DSWY_HAS_HTTPLIB 与 MYLIB_* 别名，并追加 dswy_message_node ALIAS；正文区以 DSWY_* 控制 target_compile_definitions 与链接 |
+| tests/message/CMakeLists.txt | 声明区 include 统合入口；别名区保留 CTest 环境变量兼容说明；正文区注册全部测试与聚合目标 test_message |
+
+测试目标口径：模块级总编译目标为 test_message（STANDARDS §4.6），原基础单测目标已更名为 test_message_basic（源仍为 [tests/message/test_message.cpp](../../../tests/message/test_message.cpp)），其余 C++ 目标保持 test_message_fmt、test_message_node、test_message_bus、test_message_comprehensive、test_message_fragment、test_udp_mcast_transport、test_udp_mcast_concurrency、test_robot_image_codec、test_robot_dynamic_binding；Python 用例 [tests/message/test_robot_dual_rgb.py](../../../tests/message/test_robot_dual_rgb.py) 仅经 CTest 注册为 test_robot_dual_rgb，无构建产物。

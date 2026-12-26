@@ -87,7 +87,7 @@ inline constexpr std::uint8_t kFragmentFlagBinary = 0x02;
 /**
  * @brief CRC-32（IEEE 802.3，反射多项式 0xEDB88320）
  */
-MYLIB_API std::uint32_t crc32(const std::uint8_t* data, std::size_t len) noexcept;
+DSWY_API std::uint32_t crc32(const std::uint8_t* data, std::size_t len) noexcept;
 
 /**
  * @brief topic 名哈希（FNV-1a 32 位）
@@ -95,7 +95,7 @@ MYLIB_API std::uint32_t crc32(const std::uint8_t* data, std::size_t len) noexcep
  * 先按 message::node 的口径归一化（去掉前导 '/'），保证 "/a/b" 与 "a/b"
  * 得到同一哈希（与 http_transport 的 normalize 一致）。
  */
-MYLIB_API std::uint32_t topic_hash(const std::string& topic) noexcept;
+DSWY_API std::uint32_t topic_hash(const std::string& topic) noexcept;
 
 /**
  * @brief 统计表用的 topic 键（等价 normalize_name：去掉全部前导 '/'）
@@ -125,13 +125,13 @@ struct fragment_header {
 };
 
 /// 编码 32 B 头到 out（调用方保证 out 至少 kFragmentHeaderSize 字节）
-MYLIB_API void encode_header(const fragment_header& h, std::uint8_t* out) noexcept;
+DSWY_API void encode_header(const fragment_header& h, std::uint8_t* out) noexcept;
 
 /**
  * @brief 解码 32 B 头
  * @return false = 长度不足或 magic 不匹配（调用方计「格式错误丢弃」）
  */
-MYLIB_API bool decode_header(const std::uint8_t* in, std::size_t len,
+DSWY_API bool decode_header(const std::uint8_t* in, std::size_t len,
                              fragment_header& out) noexcept;
 
 /**
@@ -170,7 +170,7 @@ using datagram_list = std::vector<std::vector<std::uint8_t>>;
  * @param out     输出的数据报列表（追加写入，调用方可复用容器）
  * @return 片数
  */
-MYLIB_API std::size_t fragment_message(const std::string& topic, std::uint32_t msg_seq,
+DSWY_API std::size_t fragment_message(const std::string& topic, std::uint32_t msg_seq,
                                        bool binary, const std::uint8_t* data,
                                        std::size_t len, datagram_list& out);
 
@@ -215,7 +215,7 @@ struct topic_fragment_stats {
  * 发送端与接收端共用一个实例（udp_mcast_transport 内部）：
  * 发送端 only ++tx_*，接收端 only ++rx_*，互不覆盖。
  */
-class fragment_stats {
+class DSWY_API fragment_stats {
 public:
     void add_tx(const std::string& topic, std::uint64_t fragments,
                 std::uint64_t bytes, bool message_done) {
@@ -337,7 +337,7 @@ private:
  * if (r.on_datagram(buf, len, blob, flags)) { ... 整消息就绪 ... }
  * @endcode
  */
-class MYLIB_API reassembler {
+class DSWY_API reassembler {
 public:
     /// 时钟回调（毫秒）；默认 steady_clock。测试可注入假时钟验证超时。
     using clock_fn = std::function<std::int64_t()>;

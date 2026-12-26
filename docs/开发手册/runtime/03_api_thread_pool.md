@@ -15,7 +15,7 @@
 - 公开只读计算位图 `compute_bitmap`（`lp_order` 物理核优先序 + `lp_class` 每 LP 类别）；
 - 核心线程按 `lp_order[i]` 绑定单个逻辑处理器（Windows `SetThreadGroupAffinity`）；
 - 提交侧三层定向投递（物理核空闲 → SMT 兄弟空闲 → 共享溢出 FIFO），非 affinity 模式逐字保留改造前的共享队列路径；
-- 每任务日志默认关闭（`MYLIB_THREAD_POOL_LOG=1` 恢复）。
+- 每任务日志默认关闭（`DSWY_THREAD_POOL_LOG=1` 恢复，旧键 `MYLIB_THREAD_POOL_LOG` 兼容）。
 
 ## 位置与命名空间
 
@@ -96,7 +96,7 @@ void init(size_t core_threads = default_core_threads(),
 ### 默认核心线程数：单源逻辑线程数
 
 ```cpp
-MYLIB_API std::uint32_t default_core_threads();
+DSWY_API std::uint32_t default_core_threads();
 ```
 
 - 定义在 `.cpp`：默认参数在调用点求值，但依赖只落在本模块，不把 `runtime/device` 头文件带回 `thread_pool.hpp`。
@@ -299,8 +299,8 @@ submit() / submit_lightweight()
 | 异构机（`EfficiencyClass` 取值种类 > 1） | `build_compute_bitmap()` 读 `topo.heterogeneous` | 同上（`heterogeneous=false`，位图整体退化） | 不绑 | 改造前共享队列 |
 | 任一核心线程重试 3 次仍绑定失败 | `init()` 启动期屏障 | `valid=false`，位图清空 | 已绑定线程复位为该组全核掩码 | 改造前共享队列 |
 | 2s 屏障内汇报不全 | `init()` 启动期屏障（超时按回退处理） | 同上 | 同上 | 同上 |
-| 测试注入 `MYLIB_POOL_FORCE_TOPOLOGY=invalid\|heterogeneous` | `build_compute_bitmap()`（**仅测试用**） | 同上 | 不绑 | 改造前共享队列 |
-| 测试注入 `MYLIB_POOL_FORCE_BIND_FAIL=all\|first` | 绑定路径（**仅测试用**） | 整机回退 | 已绑定线程复位 | 改造前共享队列 |
+| 测试注入 `DSWY_POOL_FORCE_TOPOLOGY=invalid\|heterogeneous` | `build_compute_bitmap()`（**仅测试用**） | 同上 | 不绑 | 改造前共享队列 |
+| 测试注入 `DSWY_POOL_FORCE_BIND_FAIL=all\|first` | 绑定路径（**仅测试用**） | 整机回退 | 已绑定线程复位 | 改造前共享队列 |
 
 退化后 `bitmap().valid==false`、`usable_core_threads()==0`、`affinity_enabled()==false`，线程池功能（初始化/提交/关闭）不受影响。
 
@@ -339,11 +339,13 @@ void shut_down();
 
 | 名称 | 取值 | 作用 | 稳定性 |
 |------|------|------|--------|
-| `MYLIB_THREAD_POOL_LOG` | `1` / `true` | 恢复「每任务一条日志」（默认关闭）。`init()` 读取一次并缓存，worker 热路径不再查环境；初始化/启动/关闭/异常日志不受该开关影响；日志经 message 日志模块输出（落日志文件，不刷控制台） | 公开开关 |
-| `MYLIB_POOL_FORCE_TOPOLOGY` | `invalid` / `heterogeneous` | 强制走拓扑无效 / 异构机退化分支，用于覆盖退化路径 | **仅测试用**，可在任何版本移除 |
-| `MYLIB_POOL_FORCE_BIND_FAIL` | `all` / `first`（兼容旧值 `1`） | 强制全部核心线程 / 仅 1 号核心线程的每次绑定尝试失败，用于覆盖「整机回退 + 已绑定线程复位」分支 | **仅测试用**，可在任何版本移除 |
+| `DSWY_THREAD_POOL_LOG`（兼容旧键 `MYLIB_THREAD_POOL_LOG`） | `1` / `true` / `on` / `enable` / `yes`（`env_on` 真值表） | 恢复「每任务一条日志」（默认关闭）。`init()` 读取一次并缓存，worker 热路径不再查环境；初始化/启动/关闭/异常日志不受该开关影响；日志经 message 日志模块输出（落日志文件，不刷控制台） | 公开开关 |
+| `DSWY_POOL_FORCE_TOPOLOGY`（兼容旧键 `MYLIB_POOL_FORCE_TOPOLOGY`） | `invalid` / `heterogeneous` | 强制走拓扑无效 / 异构机退化分支，用于覆盖退化路径 | **仅测试用**，可在任何版本移除 |
+| `DSWY_POOL_FORCE_BIND_FAIL`（兼容旧键 `MYLIB_POOL_FORCE_BIND_FAIL`） | `all` / `first`（兼容旧值 `1`） | 强制全部核心线程 / 仅 1 号核心线程的每次绑定尝试失败，用于覆盖「整机回退 + 已绑定线程复位」分支 | **仅测试用**，可在任何版本移除 |
 
-> 环境变量只在 `init()` 时读取（`MYLIB_POOL_FORCE_BIND_FAIL` 在绑定路径读取）；运行中修改不会生效。
+> 环境变量只在 `init()` 时读取（`DSWY_POOL_FORCE_BIND_FAIL` 在绑定路径读取）；运行中修改不会生效。
+>
+> 规范键与旧键统一由 `include/debug/debug_config.hpp` 声明，读取经 `mylib::debug::env_on` / `env_canonical` 优先取 `DSWY_` 键、未设置时自动回退同名 `MYLIB_` 旧键；键名回退兼容旧脚本与 CTest 环境变量；真值判定统一按 `env_on` 真值表（旧口径 `1` / `true` 为子集）。
 
 ## 兼容层
 

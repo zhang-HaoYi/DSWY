@@ -78,33 +78,33 @@ struct gpu_discovery_io {
 // 默认命令执行器：内部调用 comm::shell(command, true)，非零退出码或空输出
 // 一律上抛 std::runtime_error（不再吞掉失败返回空串），由 query_gpu_usage
 // 逐腿捕获后写入 gpu_usage::probe_failed / probe_error
-MYLIB_API std::string default_gpu_command_runner(const std::string& command);
+DSWY_API std::string default_gpu_command_runner(const std::string& command);
 
 // 默认搜索配置：从环境变量派生显式候选与 DriverStore 根目录
-MYLIB_API gpu_search_paths default_gpu_search_paths();
+DSWY_API gpu_search_paths default_gpu_search_paths();
 
 // 用给定配置构造 nvidia-smi 定位器（显式候选 + DriverStore 递归搜索）
-MYLIB_API smi_locator make_smi_locator(const gpu_search_paths& paths);
+DSWY_API smi_locator make_smi_locator(const gpu_search_paths& paths);
 
 // 默认定位器（使用 default_gpu_search_paths()）
-MYLIB_API smi_locator default_smi_locator();
+DSWY_API smi_locator default_smi_locator();
 
 // 默认 CIM 回退查询串：CIM 腿已移除，保留签名兼容，恒返回空串
-MYLIB_API std::string default_cim_vram_query();
+DSWY_API std::string default_cim_vram_query();
 
 // 默认 DXGI 静态清单接缝（additive），供 query_gpu_usage 使用
-MYLIB_API DxgiInventoryProbe default_dxgi_inventory_probe();
+DSWY_API DxgiInventoryProbe default_dxgi_inventory_probe();
 
 // 轻量定位器：仅显式候选 + PATH，不做 DriverStore 递归（主路径口径）
-MYLIB_API smi_locator make_lightweight_smi_locator(const gpu_search_paths& paths);
+DSWY_API smi_locator make_lightweight_smi_locator(const gpu_search_paths& paths);
 
 // 按平台构造 nvidia-smi 查询命令，参数顺序为利用率、已用显存、总显存
-MYLIB_API std::string smi_query_command(const std::string& smi_path);
+DSWY_API std::string smi_query_command(const std::string& smi_path);
 
 // 完整探测（默认 IO），不抛异常；探测腿报错时置 probe_failed 并填 probe_error
-MYLIB_API gpu_usage query_gpu_usage();
+DSWY_API gpu_usage query_gpu_usage();
 
 // 完整探测（注入 IO 接缝），不抛异常；探测腿报错时置 probe_failed 并填 probe_error
-MYLIB_API gpu_usage query_gpu_usage(const gpu_discovery_io& io);
+DSWY_API gpu_usage query_gpu_usage(const gpu_discovery_io& io);
 
 }  // namespace runtime::device

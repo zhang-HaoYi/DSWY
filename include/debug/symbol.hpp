@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../config.hpp"
+
 #include <string>
 #include <cstddef>
 
@@ -14,6 +16,6 @@ struct symbol_info {
 
 /// 解析地址到符号信息（文件 + 行号 + 函数名）
 /// @return true 解析成功, false 解析失败
-bool resolve_symbol(void* address, symbol_info& info);
+DSWY_API bool resolve_symbol(void* address, symbol_info& info);
 
 } // namespace debug

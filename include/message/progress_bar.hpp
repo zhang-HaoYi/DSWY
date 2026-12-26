@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../config.hpp"
+
 /**
  * @file progress_bar.hpp
  * @brief 进度条组件（增强版）
@@ -19,7 +21,7 @@
 #include <atomic>
 
 namespace MES {
-    class ProgressBar {
+    class DSWY_API ProgressBar {
     public:
         ProgressBar(std::string test_name, unsigned int total_num, std::string txt = " ") :
             total_num(total_num),

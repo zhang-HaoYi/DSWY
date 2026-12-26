@@ -28,7 +28,7 @@
 #include "message/core/message_queue.h"
 ```
 
-内部引入：`../../config.hpp`（`MYLIB_API`）与 `<cstddef>/<cstdint>/<functional>/<mutex>/<condition_variable>/<queue>/<vector>/<atomic>/<chrono>/<unordered_map>`。header-only；模板类带 `MYLIB_API` 标注。
+内部引入：`../../config.hpp`（`DSWY_API`）与 `<cstddef>/<cstdint>/<functional>/<mutex>/<condition_variable>/<queue>/<vector>/<atomic>/<chrono>/<unordered_map>`。header-only；模板类带 `DSWY_API` 标注。
 
 ## 3. 类型定义
 
@@ -49,7 +49,7 @@
 | `multi_compete` | 多消费者竞争，谁 pop 到是谁的 |
 | `broadcast` | 每个注册消费者按各自偏移读完整历史副本 |
 
-### 3.3 `template<typename MsgT = std::string> class message_queue`（`MYLIB_API`）
+### 3.3 `template<typename MsgT = std::string> class message_queue`（`DSWY_API`）
 
 `struct config`：
 

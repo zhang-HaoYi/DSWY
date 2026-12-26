@@ -32,7 +32,7 @@ namespace message::node {
  * 
  * 零网络开销，零序列化（直接传递 string，调用方自行序列化/反序列化）
  */
-class MYLIB_API intra_process_transport : public transport {
+class DSWY_API intra_process_transport : public transport {
 public:
     intra_process_transport() = default;
     ~intra_process_transport() override;

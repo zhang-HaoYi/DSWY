@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include "../../config.hpp"
+
 #include <cstdint>
 #include <string_view>
 #include <vector>
@@ -41,7 +43,7 @@ struct cpu_core_info {
 };
 
 // 整机 CPU 拓扑快照
-struct cpu_topology {
+struct DSWY_API cpu_topology {
     bool valid = false;                    // 查询是否成功（非 Windows / 失败 = false）
     std::uint32_t logical_threads = 0;     // 全机逻辑处理器总数（跨组求和）
     std::uint32_t physical_cores = 0;      // 物理核数（= cores.size()）
@@ -53,13 +55,13 @@ struct cpu_topology {
 
 // 查询整机 CPU 拓扑（进程内缓存：函数内 static，仅首次真正查询）。
 // 失败 / 非 Windows 返回 valid=false 的结构；不抛异常。
-cpu_topology query_topology();
+DSWY_API cpu_topology query_topology();
 
 // 全机逻辑处理器总数（单源口径）：
 //   - Windows：GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)（跨组求和）
 //   - 其它平台 / API 失败：std::thread::hardware_concurrency()（为 0 时兜底 1）
 // 保证返回值 > 0，线程池可直接作为默认线程数与主核心上限。
-std::uint32_t logical_thread_count();
+DSWY_API std::uint32_t logical_thread_count();
 
 namespace detail {
 
@@ -69,7 +71,7 @@ namespace detail {
 // 允许 tab/空格分隔与前导冒号），统计去重后的 (physical id, core id) 组合数。
 // 这正是旧实现（atol(line + 11) 遇 ':' 即停 → 两者恒为 0 → 恒返回 1）的修复点。
 // 字段缺失 / 无任何组合 → 返回 0（表示未知，不再是错误的 1）。
-std::uint32_t parse_linux_cpuinfo_physical_cores(std::string_view text);
+DSWY_API std::uint32_t parse_linux_cpuinfo_physical_cores(std::string_view text);
 
 }  // namespace detail
 

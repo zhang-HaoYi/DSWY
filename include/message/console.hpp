@@ -30,7 +30,7 @@
 
 namespace MES {
 
-    class MYLIB_API console_manager {
+    class DSWY_API console_manager {
     public:
         static console_manager& get_instance();
 
@@ -65,6 +65,6 @@ namespace MES {
         bool is_TTY = false;
     };
 
-    MYLIB_API console_manager& get_console();
+    DSWY_API console_manager& get_console();
 
 }  // namespace MES

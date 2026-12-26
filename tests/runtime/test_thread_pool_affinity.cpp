@@ -11,8 +11,8 @@
  *      init(0) 仍至少 1；显式 max_threads 不夹紧
  *   3. enable_affinity=false：bitmap.valid==false、lp_order 为空、
  *      affinity_enabled()==false，线程池仍可正常 init/submit/shut_down
- *   4. 退化注入：受控测试钩子 MYLIB_POOL_FORCE_TOPOLOGY=invalid|heterogeneous
- *      与 MYLIB_POOL_FORCE_BIND_FAIL=all|first，让 init 真实走一遍「拓扑无效 / 异构 /
+ *   4. 退化注入：受控测试钩子 DSWY_POOL_FORCE_TOPOLOGY=invalid|heterogeneous
+ *      与 DSWY_POOL_FORCE_BIND_FAIL=all|first，让 init 真实走一遍「拓扑无效 / 异构 /
  *      全部绑定失败 / 单线程持久失败（重试 3 次仍失败 → 整机回退）」分支
  *      （不伪造硬件、不改线程数），并验证撤掉注入后均质机恢复亲和性、
  *      退化时线程池功能与改造前一致
@@ -20,9 +20,9 @@
  *      其绑定的 LP（每 worker 500 次采样），32 个 worker 覆盖 lp_order 全部 32 LP
  *
  * 测试注入说明：
- *   - MYLIB_POOL_FORCE_TOPOLOGY=invalid|heterogeneous 由 thread_pool::init()
+ *   - DSWY_POOL_FORCE_TOPOLOGY=invalid|heterogeneous 由 thread_pool::init()
  *     内部（build_compute_bitmap）读取，模拟拓扑无效 / 异构机；
- *   - MYLIB_POOL_FORCE_BIND_FAIL=all|first（兼容旧值 1）由 bind_current_thread()
+ *   - DSWY_POOL_FORCE_BIND_FAIL=all|first（兼容旧值 1）由 bind_current_thread()
  *     读取：all=所有核心线程每次都失败；first=仅 1 号核心线程每次都失败；
  *     用于覆盖「全部绑定失败」与「单线程重试 3 次仍失败 → 整机回退」分支；
  *   两者仅影响本次 init，测试结束后恢复原值，避免污染同进程其它用例或外部环境。
@@ -38,9 +38,23 @@
 #include <windows.h>
 #endif
 
-#include "debug/test.hpp"
 #include "runtime/device/cpu_topology.hpp"
 #include "runtime/thread_pool.hpp"
+
+// ------------------------------------------------------------------------------
+// 头文件声明区（DSWY_* 诊断键由 debug/debug_config.hpp 统一声明）
+// ------------------------------------------------------------------------------
+#include "debug/debug_config.hpp"
+#include "debug/env.hpp"
+#include "debug/test.hpp"
+
+// ------------------------------------------------------------------------------
+// 变量别名向后兼容区（旧键 MYLIB_* 由 debug/env.hpp 自动回退；清除时双键并清）
+// ------------------------------------------------------------------------------
+
+// ------------------------------------------------------------------------------
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ------------------------------------------------------------------------------
 
 #include <algorithm>
 #include <atomic>
@@ -84,8 +98,18 @@ void unset_env_var(const char* name) {
 }
 
 std::string get_env_var(const char* name) {
-    const char* value = std::getenv(name);
-    return value != nullptr ? std::string(value) : std::string();
+    std::string value;
+    mylib::debug::env_on(name, value);
+    return value;
+}
+
+// 同时清除规范键与旧键，避免旧键经 env 兼容回退污染后续用例
+void clear_compat_env(const char* canonical_name) {
+    const std::string key(canonical_name);
+    const std::string legacy = key.compare(0, 5, "DSWY_") == 0
+        ? "MYLIB_" + key.substr(5) : key;
+    unset_env_var(canonical_name);
+    unset_env_var(legacy.c_str());
 }
 
 // 单例可重复 init：用例开始时确保池已关闭、且没有外部注入残留
@@ -93,8 +117,8 @@ void reset_pool_state() {
     if (pool().is_initialized()) {
         pool().shut_down();
     }
-    unset_env_var("MYLIB_POOL_FORCE_TOPOLOGY");
-    unset_env_var("MYLIB_POOL_FORCE_BIND_FAIL");
+    clear_compat_env(DSWY_POOL_FORCE_TOPOLOGY);
+    clear_compat_env(DSWY_POOL_FORCE_BIND_FAIL);
 }
 
 bool wait_until(const std::function<bool()>& predicate, int timeout_ms = 5000) {
@@ -337,13 +361,13 @@ DEBUG_TEST(thread_pool_affinity, affinity_disabled) {
 // ==============================================================================
 DEBUG_TEST(thread_pool_affinity, degenerate_injection) {
     // 先读取外部可能已设置的注入值（reset_pool_state 会清除），用例结束再恢复
-    const std::string saved_topology = get_env_var("MYLIB_POOL_FORCE_TOPOLOGY");
-    const std::string saved_bind_fail = get_env_var("MYLIB_POOL_FORCE_BIND_FAIL");
+    const std::string saved_topology = get_env_var(DSWY_POOL_FORCE_TOPOLOGY);
+    const std::string saved_bind_fail = get_env_var(DSWY_POOL_FORCE_BIND_FAIL);
     reset_pool_state();
     const std::uint32_t logical = runtime::device::logical_thread_count();
 
     // ---- 4.1 模拟拓扑查询失败（valid=false）----
-    set_env_var("MYLIB_POOL_FORCE_TOPOLOGY", "invalid");
+    set_env_var(DSWY_POOL_FORCE_TOPOLOGY, "invalid");
     pool().init(2, true, 4);
     std::printf("\n[degenerate] 注入 invalid：affinity_enabled=%d bitmap.valid=%d "
                 "lp_order.size=%zu\n",
@@ -366,7 +390,7 @@ DEBUG_TEST(thread_pool_affinity, degenerate_injection) {
     pool().shut_down();
 
     // ---- 4.2 模拟异构机（大小核，heterogeneous=true）----
-    set_env_var("MYLIB_POOL_FORCE_TOPOLOGY", "heterogeneous");
+    set_env_var(DSWY_POOL_FORCE_TOPOLOGY, "heterogeneous");
     pool().init(2, true, 4);
     std::printf("[degenerate] 注入 heterogeneous：affinity_enabled=%d bitmap.valid=%d "
                 "lp_order.size=%zu\n",
@@ -390,8 +414,8 @@ DEBUG_TEST(thread_pool_affinity, degenerate_injection) {
     // ---- 4.3 模拟全部绑定失败（Windows）：整机回退、线程照常执行任务 ----
 #if defined(_WIN32)
     // 先撤掉拓扑注入，让位图正常构建、绑定真正被尝试（随后被强制失败）
-    unset_env_var("MYLIB_POOL_FORCE_TOPOLOGY");
-    set_env_var("MYLIB_POOL_FORCE_BIND_FAIL", "all");
+    clear_compat_env(DSWY_POOL_FORCE_TOPOLOGY);
+    set_env_var(DSWY_POOL_FORCE_BIND_FAIL, "all");
     pool().init(4, true, 8);
     std::printf("[degenerate] 注入绑定失败(all)：affinity_enabled=%d bitmap.valid=%d "
                 "lp_order.size=%zu\n",
@@ -415,7 +439,7 @@ DEBUG_TEST(thread_pool_affinity, degenerate_injection) {
 
     // ---- 4.3b 模拟单个核心线程持久失败（4 核心线程，仅 1 号线程重试 3 次全失败）----
     // 结论（用户裁定）：任一线程持久失败 → 整机回退（不是只让该线程不绑定）。
-    set_env_var("MYLIB_POOL_FORCE_BIND_FAIL", "first");
+    set_env_var(DSWY_POOL_FORCE_BIND_FAIL, "first");
     pool().init(4, true, 8);
     std::printf("[degenerate] 注入绑定失败(first)：affinity_enabled=%d bitmap.valid=%d "
                 "lp_order.size=%zu\n",
@@ -437,11 +461,11 @@ DEBUG_TEST(thread_pool_affinity, degenerate_injection) {
         DEBUG_EXPECT_EQ(executed.load(), 16);
     }
     pool().shut_down();
-    unset_env_var("MYLIB_POOL_FORCE_BIND_FAIL");
+    clear_compat_env(DSWY_POOL_FORCE_BIND_FAIL);
 #endif
 
     // ---- 4.4 撤掉注入：均质机恢复亲和性（Windows 有效拓扑时）----
-    unset_env_var("MYLIB_POOL_FORCE_TOPOLOGY");
+    clear_compat_env(DSWY_POOL_FORCE_TOPOLOGY);
     const std::size_t small = std::min<std::size_t>(2, static_cast<std::size_t>(logical));
     pool().init(2, true, 4);
     const runtime::device::cpu_topology topo = runtime::device::query_topology();
@@ -461,14 +485,14 @@ DEBUG_TEST(thread_pool_affinity, degenerate_injection) {
 
     // 恢复原注入值（或彻底清除）
     if (!saved_topology.empty()) {
-        set_env_var("MYLIB_POOL_FORCE_TOPOLOGY", saved_topology.c_str());
+        set_env_var(DSWY_POOL_FORCE_TOPOLOGY, saved_topology.c_str());
     } else {
-        unset_env_var("MYLIB_POOL_FORCE_TOPOLOGY");
+        clear_compat_env(DSWY_POOL_FORCE_TOPOLOGY);
     }
     if (!saved_bind_fail.empty()) {
-        set_env_var("MYLIB_POOL_FORCE_BIND_FAIL", saved_bind_fail.c_str());
+        set_env_var(DSWY_POOL_FORCE_BIND_FAIL, saved_bind_fail.c_str());
     } else {
-        unset_env_var("MYLIB_POOL_FORCE_BIND_FAIL");
+        clear_compat_env(DSWY_POOL_FORCE_BIND_FAIL);
     }
 }
 

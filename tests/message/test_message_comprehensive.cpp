@@ -16,6 +16,7 @@
  *    - 性能指标监控
  */
 
+#include <debug/debug_config.hpp>
 #include "message/print.hpp"
 #include "message/progress_bar.hpp"
 #include "message/tensorboard_logger.hpp"
@@ -39,7 +40,7 @@
 #include <memory>
 #include <filesystem>
 
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
 #include "message/node/node_handle.h"
 #include "message/node/node_master.h"
 #include "message/node/publisher.h"
@@ -768,7 +769,7 @@ public:
         : reporter_(reporter), stats_(stats) {}
     
     void run_all_tests() {
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
         LOG_INFO("通信系统压力测试初始化（Node子系统已启用）");
         
         // 1. 基础通信测试
@@ -796,7 +797,7 @@ private:
     TestReporter& reporter_;
     TestStats& stats_;
     
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
     // ==================== 基础通信测试 ====================
     void test_basic_communication() {
         reporter_.start_test("基础通信测试");

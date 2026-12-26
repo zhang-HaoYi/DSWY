@@ -29,7 +29,7 @@
 #include "message/node/fragment_codec.h"
 ```
 
-内部引入：`../../config.hpp`（`MYLIB_API`）与 `<cstddef>/<cstdint>/<functional>/<map>/<mutex>/<string>/<unordered_map>/<vector>`；实现另引 `message_base.h`（`normalize_name`）与 `<algorithm>/<chrono>/<cstdio>/<cstring>`。链接 `mylib_message_node`。
+内部引入：`../../config.hpp`（`DSWY_API`）与 `<cstddef>/<cstdint>/<functional>/<map>/<mutex>/<string>/<unordered_map>/<vector>`；实现另引 `message_base.h`（`normalize_name`）与 `<algorithm>/<chrono>/<cstdio>/<cstring>`。链接 `mylib_message_node`。
 
 ## 3. 常量与类型定义
 
@@ -83,11 +83,11 @@
 ### 4.1 基础工具
 
 ```cpp
-MYLIB_API std::uint32_t crc32(const std::uint8_t* data, std::size_t len) noexcept;
-MYLIB_API std::uint32_t topic_hash(const std::string& topic) noexcept;
+DSWY_API std::uint32_t crc32(const std::uint8_t* data, std::size_t len) noexcept;
+DSWY_API std::uint32_t topic_hash(const std::string& topic) noexcept;
 inline std::string fragment_topic_key(const std::string& topic);
-MYLIB_API void encode_header(const fragment_header& h, std::uint8_t* out) noexcept;
-MYLIB_API bool decode_header(const std::uint8_t* in, std::size_t len,
+DSWY_API void encode_header(const fragment_header& h, std::uint8_t* out) noexcept;
+DSWY_API bool decode_header(const std::uint8_t* in, std::size_t len,
                              fragment_header& out) noexcept;
 inline bool is_fragment_datagram(const std::uint8_t* in, std::size_t len) noexcept;
 ```
@@ -104,14 +104,14 @@ inline bool is_fragment_datagram(const std::uint8_t* in, std::size_t len) noexce
 
 ```cpp
 using datagram_list = std::vector<std::vector<std::uint8_t>>;
-MYLIB_API std::size_t fragment_message(const std::string& topic, std::uint32_t msg_seq,
+DSWY_API std::size_t fragment_message(const std::string& topic, std::uint32_t msg_seq,
                                        bool binary, const std::uint8_t* data,
                                        std::size_t len, datagram_list& out);
 ```
 
 流程（与实现一致）：片数 `ceil(len/1368)`（空消息 1 片；超 `0xFFFF` 片截断到 65535，调用方应先拒绝）→ 逐片写头（`frag_count>1` 置分片位、`binary` 置 bit1）→ 拼数据报（≤1400 B）**追加**进 `out` → 返回片数。
 
-### 4.3 `class MYLIB_API reassembler`
+### 4.3 `class DSWY_API reassembler`
 
 ```cpp
 using clock_fn = std::function<std::int64_t()>;   // 毫秒时钟（可注入假时钟）

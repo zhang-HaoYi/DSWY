@@ -36,7 +36,7 @@ option(MYLIB_PARSER_ENABLE_JS "启用HTML解析器JS引擎集成" OFF)
 # 启用态全局下发 MYLIB_ASAN_ACTIVE，使测试框架走 ASAN 自拉起管道。
 option(MYLIB_ENABLE_ASAN "启用 AddressSanitizer（多配置感知；传导 MYLIB_ASAN_ACTIVE）" OFF)
 if(MYLIB_ENABLE_ASAN)
-    add_compile_definitions(MYLIB_ASAN_ACTIVE=1)
+    add_compile_definitions(MYLIB_ASAN_ACTIVE=1 DSWY_ASAN_ACTIVE=1)
 endif()
 
 # Vulkan RHI 后端开关（T3）：默认 ON；OFF 时不定义 MYLIB_RHI_HAS_VULKAN、
@@ -56,7 +56,7 @@ option(MYLIB_RHI_WITH_VULKAN "构建 Vulkan RHI 后端（需 vulkan-loader/vulka
 # RHI_DEBUG_ENABLE 的外部 -D 覆盖口已在头内封死（#error 提示走本入口）。
 option(MYLIB_DEBUG_LAYER "联合调试层唯一入口：ON 时全局 MYLIB_V3_PROFILE=1（rhi/NN 两层同开）" OFF)
 if(MYLIB_DEBUG_LAYER)
-    add_compile_definitions(MYLIB_V3_PROFILE=1)
+    add_compile_definitions(MYLIB_V3_PROFILE=1 DSWY_V3_PROFILE=1)
 endif()
 
 # debug::test 框架组件开关（T2：定义点自 src/debug/CMakeLists.txt 上移本处，
@@ -297,3 +297,34 @@ set(MYLIB_ALL_MODULES
 set(MYLIB_PROJECT_NAME "${MYLIB_PROJECT_NAME}" CACHE INTERNAL "")
 set(MYLIB_VERSION "${MYLIB_VERSION}" CACHE INTERNAL "")
 set(MYLIB_CXX_STANDARD "${MYLIB_CXX_STANDARD}" CACHE INTERNAL "")
+
+# ==============================================================================
+# DSWY_* 兼容别名（末尾追加区；只增不改，不改写任何 MYLIB_* 定义）
+# 完整三段统合层见 cmake/DSWYDebugConfig.cmake；本处仅提供根作用域派生别名，
+# 供五个模块在任何 include 顺序下读取 DSWY_* 同名同值变量。
+# ==============================================================================
+set(DSWY_PROJECT_NAME "${MYLIB_PROJECT_NAME}")
+set(DSWY_VERSION "${MYLIB_VERSION}")
+set(DSWY_VERSION_MAJOR "${MYLIB_VERSION_MAJOR}")
+set(DSWY_VERSION_MINOR "${MYLIB_VERSION_MINOR}")
+set(DSWY_VERSION_PATCH "${MYLIB_VERSION_PATCH}")
+set(DSWY_CXX_STANDARD "${MYLIB_CXX_STANDARD}")
+set(DSWY_BUILD_SHARED "${MYLIB_BUILD_SHARED}")
+set(DSWY_BUILD_TESTS "${MYLIB_BUILD_TESTS}")
+set(DSWY_BUILD_EXAMPLES "${MYLIB_BUILD_EXAMPLES}")
+set(DSWY_INSTALL "${MYLIB_INSTALL}")
+set(DSWY_ENABLE_ASAN "${MYLIB_ENABLE_ASAN}")
+set(DSWY_ASAN_ACTIVE 0)
+if(MYLIB_ENABLE_ASAN OR DEFINED MYLIB_ASAN_ACTIVE)
+    set(DSWY_ASAN_ACTIVE 1)
+endif()
+set(DSWY_DEBUG_LAYER "${MYLIB_DEBUG_LAYER}")
+set(DSWY_V3_PROFILE 0)
+if(MYLIB_DEBUG_LAYER)
+    set(DSWY_V3_PROFILE 1)
+endif()
+set(DSWY_DEBUG_PROFILE "${DSWY_V3_PROFILE}")
+set(DSWY_BUILD_TESTING "${DEBUG_BUILD_TESTING}")
+set(DSWY_PERF_FENCE_STATS "${MYLIB_PERF_FENCE_STATS}")
+set(DSWY_V3_E2E_PROFILE "${MYLIB_V3_E2E_PROFILE}")
+

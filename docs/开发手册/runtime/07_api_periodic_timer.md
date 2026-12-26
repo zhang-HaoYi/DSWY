@@ -53,7 +53,7 @@ struct periodic_timer_stats {
     std::string format(const std::string& name = {}) const;
 };
 
-class MYLIB_API periodic_timer {
+class DSWY_API periodic_timer {
 public:
     using callback_type = std::function<void()>;
     using clock = std::chrono::steady_clock;

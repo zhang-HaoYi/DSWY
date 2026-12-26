@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../config.hpp"
+
 // registry.hpp - 通用线程安全键值注册表
 //
 // 功能：
@@ -45,7 +47,7 @@ enum class value_type {
 // ==============================================================================
 // RegistryValue - 多态值容器
 // ==============================================================================
-class RegistryValue {
+class DSWY_API RegistryValue {
 public:
     // 底层存储类型
     using storage_type = std::variant<std::monostate, bool, int64_t, double,
@@ -135,7 +137,7 @@ private:
 // ==============================================================================
 // KeyValueRegistry - 线程安全键值注册表
 // ==============================================================================
-class KeyValueRegistry {
+class DSWY_API KeyValueRegistry {
 public:
     using value_t = RegistryValue;
 

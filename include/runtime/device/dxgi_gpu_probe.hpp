@@ -52,20 +52,20 @@ using DxgiAdapterEnumerator = std::function<std::vector<DxgiAdapterDesc>()>;
 // 纯函数：把一条 DXGI 原始描述转换为 gpu_info；软件/远程/基本渲染驱动返回 false。
 // vendor 按 VendorId 填 NVIDIA/AMD/Intel，kind 按描述与厂商填独显/核显，
 // backend 填 d3d12（DXGI 是 D3D12 的枚举骨架），vram_bytes 取 64 位显存字节。
-MYLIB_API bool dxgi_adapter_to_gpu_info(const DxgiAdapterDesc& desc, gpu_info& out);
+DSWY_API bool dxgi_adapter_to_gpu_info(const DxgiAdapterDesc& desc, gpu_info& out);
 
 // 纯函数：枚举 + 过滤 + 汇总为静态清单；枚举接缝为空返回默认无效清单。
 // 枚举抛异常时置 environment_intercepted_ 与 detail_，不向外抛。
-MYLIB_API DxgiStaticInventory collect_dxgi_inventory(const DxgiAdapterEnumerator& enumerate);
+DSWY_API DxgiStaticInventory collect_dxgi_inventory(const DxgiAdapterEnumerator& enumerate);
 
 // 默认枚举接缝：Windows 走 CreateDXGIFactory1 / EnumAdapters1；非 Windows 返回空接缝。
-MYLIB_API DxgiAdapterEnumerator default_dxgi_adapter_enumerator();
+DSWY_API DxgiAdapterEnumerator default_dxgi_adapter_enumerator();
 
 // 便利入口：用默认枚举接缝取静态清单，供 query_gpu_usage 注入。
-MYLIB_API DxgiStaticInventory probe_dxgi_inventory();
+DSWY_API DxgiStaticInventory probe_dxgi_inventory();
 
 // DXGI 探测后端（实现 GpuProbe 扩展点，作为 GpuProbeService 默认后端）
-class MYLIB_API DxgiGpuProbe : public GpuProbe {
+class DSWY_API DxgiGpuProbe : public GpuProbe {
 public:
     std::vector<gpu_info> query() const override;
     std::string backend_name() const override;

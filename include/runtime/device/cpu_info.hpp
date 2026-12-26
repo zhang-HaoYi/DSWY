@@ -8,12 +8,14 @@
 
 #pragma once
 
+#include "../../config.hpp"
+
 #include "runtime/device/types.hpp"
 
 namespace runtime::device {
 
 // CPU 能力探测
-class CpuProbe {
+class DSWY_API CpuProbe {
 public:
     // 采集原始 CPU 信息
     static cpu_info query();

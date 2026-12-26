@@ -258,7 +258,7 @@ int main() {
 
 ```
 file 模块
-├── config.hpp             # MYLIB_API 宏
+├── config.hpp             # DSWY_API 宏
 ├── message/print.hpp      # 日志输出（print()）
 ├── mylib/result.hpp       # mylib::result<T, E> 统一错误处理
 └── 标准库
@@ -283,7 +283,7 @@ file 模块
 target_link_libraries(your_target PRIVATE mylib_file)
 ```
 
-构建目标：`mylib_file`（静态库），依赖 `mylib_message`。
+构建目标：`mylib_file`（静态库，规范别名 `dswy_file`），依赖 `mylib_message`；构建脚本引入 `cmake/DSWYDebugConfig.cmake` 统合调试与条件变量。
 
 ---
 

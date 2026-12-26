@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../config.hpp"
+
 // type_registry.hpp - 通用类型/工厂注册表
 //
 // 功能：
@@ -30,7 +32,7 @@ using mylib::result;  // 统一错误返回类型
 // ==============================================================================
 // TypeRegistry - 通用类型/工厂注册表
 // ==============================================================================
-class TypeRegistry {
+class DSWY_API TypeRegistry {
 public:
     // 无参构造器工厂函数类型：返回类型擦除的可构造对象
     using creator_fn = std::function<std::shared_ptr<void>()>;

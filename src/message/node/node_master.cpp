@@ -3,9 +3,10 @@
  * @brief Master 注册中心实现（使用自实现网络库）
  */
 
+#include <debug/debug_config.hpp>
 #include "message/node/node_master.h"
 
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
 
 #include "network/network.hpp"
 #include <nlohmann/json.hpp>
@@ -678,4 +679,4 @@ node_master::find_node(const std::string& name) const {
 
 } // namespace message::node
 
-#endif // MYLIB_NODE_ENABLED
+#endif // DSWY_NODE_ENABLED

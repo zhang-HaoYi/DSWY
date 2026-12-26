@@ -43,7 +43,7 @@
 
 字符串映射（`get_type_string`）：`"inf"/"log"/"war"/"err"`，其他返回 `"unknown"`；`string_to_type` 反向映射，**无法识别的字符串返回 `_inf`**。
 
-### 3.2 `class MES::LogFileManager`（`MYLIB_API`）内部结构（私有）
+### 3.2 `class MES::LogFileManager`（`DSWY_API`）内部结构（私有）
 
 | 结构 | 字段 | 说明 |
 |---|---|---|
@@ -55,12 +55,12 @@
 ### 4.1 全局开关与状态
 
 ```cpp
-MYLIB_API bool get_log_enable();
-MYLIB_API void set_log_enable(bool enable);
-MYLIB_API bool& get_thread_id_enable();   // 默认 true：打印前缀带 [thread_id]
-MYLIB_API bool& get_is_TTY();
-MYLIB_API uint64_t& get_count();          // 已输出行计数
-MYLIB_API uint64_t& get_cursor_pos();     // 当前光标行
+DSWY_API bool get_log_enable();
+DSWY_API void set_log_enable(bool enable);
+DSWY_API bool& get_thread_id_enable();   // 默认 true：打印前缀带 [thread_id]
+DSWY_API bool& get_is_TTY();
+DSWY_API uint64_t& get_count();          // 已输出行计数
+DSWY_API uint64_t& get_cursor_pos();     // 当前光标行
 ```
 
 | 事实 | 说明 |
@@ -72,8 +72,8 @@ MYLIB_API uint64_t& get_cursor_pos();     // 当前光标行
 ### 4.2 输出回调
 
 ```cpp
-MYLIB_API void set_output_callback(std::function<void(MES::print_type, const std::string&)> callback);
-MYLIB_API std::function<void(MES::print_type, const std::string&)>& get_output_callback();
+DSWY_API void set_output_callback(std::function<void(MES::print_type, const std::string&)> callback);
+DSWY_API std::function<void(MES::print_type, const std::string&)>& get_output_callback();
 ```
 
 回调在控制台写出前被调用，参数为 `(type, 已格式化且含 ANSI 的整行)`。⚠️ 回调**在持有 `get_console().get_mutex()` 期间执行**（`print` 的锁范围内），回调里不要再调 `print`（会死锁），也不要长时间阻塞。
@@ -116,14 +116,14 @@ void close_all_files();
 ### 4.4 全局日志管理器
 
 ```cpp
-MYLIB_API LogFileManager& get_log_file_manager();   // 进程级单例
-MYLIB_API void init_log_manager(const log_archive_config& config = log_archive_config::default_config());
+DSWY_API LogFileManager& get_log_file_manager();   // 进程级单例
+DSWY_API void init_log_manager(const log_archive_config& config = log_archive_config::default_config());
 ```
 
 ### 4.5 行格式化
 
 ```cpp
-MYLIB_API void make_print_string(print_type type, std::string& out_str, std::ostringstream& oss);
+DSWY_API void make_print_string(print_type type, std::string& out_str, std::ostringstream& oss);
 ```
 
 处理流程（与实现一致）：
@@ -135,9 +135,9 @@ MYLIB_API void make_print_string(print_type type, std::string& out_str, std::ost
 ### 4.6 打印（全局函数，非 `MES` 成员）
 
 ```cpp
-MYLIB_API unsigned int print(MES::print_type type, std::string str, bool is_internal = false);
-MYLIB_API unsigned int print_at(unsigned int row, MES::print_type type, std::string str, bool is_internal = false);
-MYLIB_API std::string input(std::string prompt = "");
+DSWY_API unsigned int print(MES::print_type type, std::string str, bool is_internal = false);
+DSWY_API unsigned int print_at(unsigned int row, MES::print_type type, std::string str, bool is_internal = false);
+DSWY_API std::string input(std::string prompt = "");
 ```
 
 `print(type, str, is_internal)` 流程（与实现一致）：

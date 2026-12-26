@@ -90,9 +90,9 @@ include/rhi/debug/rhi_debug_config.h
 | `RHI_GL_SUBMIT_EXECUTOR` | 环境变量 | 开 | 进程启动前 `=0` 关闭（所有投递退回原地执行 = 旧路径） | `include/rhi/opengl/gl_submit_executor.h` |
 | `RHI_DESC_CACHE_FORCE_HASH_COLLISION` | 环境变量 | 关 | `=1` 强制全部描述符指纹同哈希（反证臂） | `include/rhi/compute_shader.h` |
 | `RHI_DESC_CACHE_NO_BUCKET_COMPARE` | 环境变量 | 关 | `=1` 跳过桶内完整键二次比对（反证臂） | `include/rhi/compute_shader.h` |
-| `DEBUG_BUILD_TESTING` | cmake option | `OFF` | `-DDEBUG_BUILD_TESTING=ON` 构建 `mylib_debug_test` 框架组件（定义点 T2 上移） | `cmake/Variables.cmake`，消费 `src/debug/CMakeLists.txt` |
-| `MYLIB_ENABLE_ASAN` | cmake option | `OFF` | ASAN 管道链路，T6 接线 | `cmake/Variables.cmake`，消费根 `CMakeLists.txt` |
-| `MYLIB_DEBUG_LOG_LEVEL` | 环境变量（T3 新增） | 开态 `info` / 关态 `error` | 进程启动读一次；取值 none/error/warning/info/verbose/all，非法值回退缺省；运行期可用 `refresh_debug_level_from_env()` 重新求值 | `include/rhi/debug/rhi_debug_config.h`，解析走 [debug/env.md](../../debug/env.md) |
+| `DSWY_BUILD_TESTING`（兼容 `DEBUG_BUILD_TESTING`） | cmake option | `OFF` | 构建 `mylib_debug_test` 框架组件；统合入口 `cmake/DSWYDebugConfig.cmake` 保证两入口双向同步 | `cmake/Variables.cmake`、`cmake/DSWYDebugConfig.cmake`，消费 `src/debug/CMakeLists.txt` |
+| `DSWY_ENABLE_ASAN`（兼容 `MYLIB_ENABLE_ASAN`） | cmake option | `OFF` | ASAN 管道链路，T6 接线；全局同步下发 `DSWY_ASAN_ACTIVE` / `MYLIB_ASAN_ACTIVE` | `cmake/Variables.cmake`，消费根 `CMakeLists.txt` |
+| `DSWY_DEBUG_LOG_LEVEL`（兼容旧键 `MYLIB_DEBUG_LOG_LEVEL`） | 环境变量（T3 新增） | 开态 `info` / 关态 `error` | 进程启动读一次；取值 none/error/warning/info/verbose/all，非法值回退缺省；`env_on` 优先 `DSWY_` 键并回退 `MYLIB_` 键，运行期可用 `refresh_debug_level_from_env()` 重新求值 | `include/rhi/debug/rhi_debug_config.h`，解析走 [debug/env.md](../../debug/env.md) |
 
 ## 5 易错点
 

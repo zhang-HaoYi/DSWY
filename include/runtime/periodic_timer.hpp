@@ -76,7 +76,7 @@ struct periodic_timer_stats {
 /**
  * @brief 周期定时器（独立线程 + 绝对时刻调度）
  */
-class MYLIB_API periodic_timer {
+class DSWY_API periodic_timer {
 public:
     using callback_type = std::function<void()>;
     using clock = std::chrono::steady_clock;

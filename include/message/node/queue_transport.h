@@ -28,7 +28,7 @@ namespace message::node {
  * - intra_process_transport: 同步直调，发布者阻塞到所有订阅者处理完
  * - queue_transport: 异步队列，发布者立即返回，消费由 spin_once 驱动
  */
-class MYLIB_API queue_transport : public transport {
+class DSWY_API queue_transport : public transport {
 public:
     struct config {
         size_t queue_capacity = 100;

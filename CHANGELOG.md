@@ -7,6 +7,37 @@
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
 
+## [Unreleased] - 2026-12-26（DSWY专项 基础组件一期：五模块 DSWY_* 统合与 DSWY_API 迁移）
+
+> 用户原话：「DSWY专项 基础组件一期」「背景：库从My_lib改名为DSWY，正在在逐步迁移变量名称。任务范围：debug模块，runtime模块，id模块，file模块，message模块」「每个模块一个子代理完成工作，完成后派子代理针对性审查」「1.搜集这些模块散落的cmake变量与条件变量，从mylib/MYLIB转向dswy/DSWY；2.将这些模块中与调试相关的变量统合进debug模块中统一调控；3.按照 编写规则 中的 渐进整改总则 整改其内容，并让所有的变量符合规定，同时在文件的指定区域使用别名做兼容处理（头文件声明区->变量别名向后兼容区->正文要求合规区）；4.编译对应模块的tests测试，添加要去的联合编译项目，去除腐化测试。」「test_core？谁的core？你有没有认真阅读编写规则啊，是针对模块的总编译目标」「build/tests/Release/core/test_id.exe emm，应该是 build/tests/Release/uid/test_id.exe 这是个错误的地方」（裁定结果：`tests/id/test_id.cpp` → `build/tests/Release/id/test_id.exe`）「每个模块对应的开发手册改了吗？」「message人工审查，依然存在大量MYLIB_API 删除或改为DSWY_API」「一个库缺陷，顺手修了吧。我提供给你的模块列表里，有的模块忘记添加导出宏了，加上吧 DSWY_API」。版本未升号（仍 1.14.35）。
+
+### ➕ Added
+- **调试变量统合层**：新建 `include/debug/debug_config.hpp` 与 `cmake/DSWYDebugConfig.cmake`，三段结构（头文件声明区/CMake 变量声明区 -> 变量别名向后兼容区 -> 正文要求合规区），统一调控 13 组编译开关与 11 组诊断环境变量键；`mylib::debug::env_on` / `env_canonical` 优先 `DSWY_` 键并回退 `MYLIB_` 旧键；`cmake/Variables.cmake` 末尾追加 `DSWY_*` 派生别名（只增不改）。
+- **导出宏规范**：`include/config.hpp` 按三区重构，`DSWY_API` 为规范导出宏（兼容别名 `MYLIB_API`），同步 `DSWY_STATIC/EXPORTS`、`DSWY_PLATFORM_*`、`DSWY_PATH_SEPARATOR`、`DSWY_64BIT/32BIT`；根 `CMakeLists.txt` 与 `cmake/Variables.cmake` 全局并行下发 `DSWY_*` 编译定义。
+- **模块级总编译目标**：`test_debug`、`test_runtime`、`test_id`、`test_file`、`test_message`（STANDARDS §4.6）；单测 `test_runtime` → `test_runtime_entry`、`test_message` → `test_message_basic`，`test_id` / `test_file` 各自兼作唯一单测与总编译目标，输出 `build/tests/<配置>/<模块>/`。
+- **手册同步**：五模块手册树全部更新；新建 `docs/开发手册/id/README.md` 与 `uid.md`（engine 样式，含最小开始与分册索引）；同步 `docs/开发手册/rhi/debug/README.md` 调试开关映射与根 `README.md` id 手册入口。
+
+### 🔧 Changed
+- **CMake 与条件变量迁移**：五模块散落的 `MYLIB_*` CMake 变量与条件/环境变量统一迁至 `DSWY_*`，别名区回写 `MYLIB_*` 兼容；各模块 CMakeLists 接入统合入口并补 `dswy_<模块>` ALIAS（`target_link_libraries` 前按 `ALIASED_TARGET` 解析真实名）。
+- **DSWY_API 补齐**：五模块代码与手册中 `MYLIB_API` 清零，另补齐 47 处遗漏的 `DSWY_API`（14 个有编译实现的类/结构、19 个自由函数、14 个非模板公开类）及对应 `config.hpp` 引入；`include/rhi/debug/rhi_debug_config.h` 运行期日志级别改读 `DSWY_DEBUG_LOG_LEVEL`。
+- **测试路径归位**：`tests/core/test_id.cpp` → `tests/id/test_id.cpp`、`tests/core/test_file.cpp` → `tests/file/test_file.cpp`；`tests/CMakeLists.txt` 注册 `tests/id`、`tests/file`。
+
+### 🐛 Fixed
+- **腐化测试修复**：`tests/id/test_id.cpp` 由纯打印、无断言、恒返回 0 的旧测试改写为 `debug::test` 9 个真实断言用例（UID 创建/引用计数/复用/并发/流输出/sk-32 token）。
+- **注释与口径校齐**：`cmake/DSWYDebugConfig.cmake` 头注 `include_guard GLOBAL` → `DIRECTORY`；runtime 手册真值表与过时命名空间示例同步；file 手册补测试清单。
+
+### 📊 验证
+- 五个模块各派 1 个实现子代理 + 1 个独立针对性审查子代理，全部 PASS；id 开发手册另派 1 个子代理补齐。
+- `cmake --build build --config Release --target dswy test_debug test_runtime test_id test_file test_message` exit 0（0 error）；CTest 41/41 快速用例全绿，`test_message_comprehensive` 1/1 通过（约 6 分钟长时压力用例，独立审查实测）。
+- 兼容实测：`MYLIB_T4_DUMP_INVENTORY=1` 与 `DSWY_T4_DUMP_INVENTORY=1` 双键均生效；`test_env_primitives` 双键回退通过。
+
+### 📌 挂账 / 注意
+- `MYLIB_*` 全局 CMake 选项仍为构建入口，`DSWY_*` 由统合层派生；`mylib_*` 目标名、`mylib_add_*` 辅助函数、`mylib::` 命名空间按迁移边界保留。
+- `test_message_comprehensive` 默认 CTest 超时下会失败（设计含 60s 日志 + 300s 负载压力），快速回归可 `-E test_message_comprehensive`，勿误判为腐化测试。
+- `tests/runtime/test_device.cpp` 诊断键真值判定统一按 `env_on` 真值表（旧 `0`/`false` 不再触发打印，键名回退兼容保持）。
+
+---
+
 ## [Unreleased] - 2026-12-26（AI/neural_network 专项：yolov8-pose 变体预设与 v3 pose 完整训练 + model 侧联动 + 输出目录统一，T1–T5）
 
 > 方案 `docs/compose/plans/2026-12-26-yolov8-pose变体预设与v3-pose完整训练及model侧联动与输出目录统一.md`（C1–C8；A 段 T1→T2→T3→T4 + 最终质量轮；T2B 导出修复、T4B 训练预览修复；T5 路线 2 独立闭环）。版本未升号（仍 1.14.35）。用户裁定原话：「预设构成=标准 pose + 魔改变体两条」「文件名=yolov8_pose_presets.h」「class 条目文件=class_name.txt」「关键点槽位，颜色由程序根据条目数量自行推导即可」「v1 拒绝=UI 状态行提示」「训练验收=真实数据 e2e」「DXC=统一输出目录登记点」「辣椒苗 是保护框。」「外部的数据集是DSWY成规则前的前体，DSWY与其可能由微小的差异。」「人工验收：实时数据集预览仍然不绘制关键点且不同颜色的框没体现。」「先A吧，后续再说」「不需要入库」「都暂存即可」「小修了吧，不需要质量轮了」。

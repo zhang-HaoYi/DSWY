@@ -24,12 +24,12 @@
 #include "message/node/transport.h"
 ```
 
-内部引入：`<cstdint>/<string>/<vector>/<functional>/<memory>`、`../../config.hpp`（`MYLIB_API`）。header-only 接口。
+内部引入：`<cstdint>/<string>/<vector>/<functional>/<memory>`、`../../config.hpp`（`DSWY_API`）。header-only 接口。
 
 ## 3. API 参考
 
 ```cpp
-class MYLIB_API transport {
+class DSWY_API transport {
 public:
     virtual ~transport() = default;
 

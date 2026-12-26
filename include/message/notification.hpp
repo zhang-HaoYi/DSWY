@@ -9,7 +9,7 @@
  * - Linux:   notify-send (libnotify CLI)
  * - macOS:   osascript (AppleScript)
  *
- * 与 console_manager 保持相同风格：单例模式 + MYLIB_API 导出
+ * 与 console_manager 保持相同风格：单例模式 + DSWY_API 导出
  */
 
 #include <string>
@@ -36,7 +36,7 @@ namespace MES {
      * 单例模式。通过 notify() 发送系统桌面通知。
      * 平台实现完全隔离在 notification.cpp 中。
      */
-    class MYLIB_API notification_manager {
+    class DSWY_API notification_manager {
     public:
         static notification_manager& instance();
         ~notification_manager();

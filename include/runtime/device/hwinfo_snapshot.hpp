@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "../../config.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -93,7 +95,7 @@ struct HwinfoBatteryInfoInaccurate {
     bool charging_ = false;       // 数据不准确：桩值恒 false
 };
 
-struct HwinfoSnapshot {
+struct DSWY_API HwinfoSnapshot {
     HwinfoCpuInfo cpu;
     HwinfoMemoryInfo memory;
     HwinfoMainboardInfo mainboard;
@@ -108,7 +110,7 @@ struct HwinfoSnapshot {
 };
 
 /// @brief 可注入查询后端，供单测覆盖成功与异常降级路径
-class HwinfoBackend {
+class DSWY_API HwinfoBackend {
 public:
     virtual ~HwinfoBackend() = default;
     virtual HwinfoCpuInfo query_cpu() const = 0;

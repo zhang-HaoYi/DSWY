@@ -3,7 +3,7 @@
 // 方案：docs/compose/plans/2026-12-17-debug联合调试层与diag融合.md §6 T4 / C2。
 //
 // 覆盖：
-//   1. 派生链 RHI_DEBUG_ENABLE == MYLIB_DEBUG_PROFILE == MYLIB_V3_PROFILE（静态 + 运行时断言，
+//   1. 派生链 RHI_DEBUG_ENABLE == DSWY_DEBUG_PROFILE == DSWY_V3_PROFILE（静态 + 运行时断言，
 //      两态都编得过、都通过）——这是 T2 移交、C2 硬性要求的三宏相等 CTest 用例。
 //   2. 开态双产出：RHI 资源追踪记录带分配点栈、NN 回退台账带发生点栈、NN profile 层产出
 //      v3_profile.json；三者在同一进程内同时成立，证明两层同开而非互斥。
@@ -12,6 +12,7 @@
 // 两态策略：宏层头两态都存在；重头类型/函数只在 #if RHI_DEBUG_ENABLE 分支内引用，
 // 保证 Release 关闭构型编过且不产生调试符号。
 
+#include "debug/debug_config.hpp"
 #include "debug/test.hpp"
 
 #include "rhi/debug/rhi_debug_config.h"
@@ -35,10 +36,10 @@ namespace nn_diag = AI::neural_network::diagnostics;
 namespace {
 
 // 派生链相等：编译期钉死，运行期再断言一次（防止预处理期被外部 -D 改写后仍被误认为通过）。
-static_assert(RHI_DEBUG_ENABLE == MYLIB_DEBUG_PROFILE,
-              "RHI_DEBUG_ENABLE must equal MYLIB_DEBUG_PROFILE");
-static_assert(MYLIB_DEBUG_PROFILE == MYLIB_V3_PROFILE,
-              "MYLIB_DEBUG_PROFILE must equal MYLIB_V3_PROFILE");
+static_assert(RHI_DEBUG_ENABLE == DSWY_DEBUG_PROFILE,
+              "RHI_DEBUG_ENABLE must equal DSWY_DEBUG_PROFILE");
+static_assert(DSWY_DEBUG_PROFILE == DSWY_V3_PROFILE,
+              "DSWY_DEBUG_PROFILE must equal DSWY_V3_PROFILE");
 
 const char* joint_profile_dir() {
     static const std::string dir =
@@ -52,9 +53,9 @@ const char* joint_profile_dir() {
 // ① 三宏相等（C2；两态都通过，值随构型）
 // ==============================================================================
 DEBUG_TEST(joint_debug_layer, three_macros_derive_equal) {
-    DEBUG_EXPECT_EQ(RHI_DEBUG_ENABLE, MYLIB_DEBUG_PROFILE);
-    DEBUG_EXPECT_EQ(MYLIB_DEBUG_PROFILE, MYLIB_V3_PROFILE);
-    DEBUG_EXPECT_EQ(RHI_DEBUG_ENABLE, MYLIB_V3_PROFILE);
+    DEBUG_EXPECT_EQ(RHI_DEBUG_ENABLE, DSWY_DEBUG_PROFILE);
+    DEBUG_EXPECT_EQ(DSWY_DEBUG_PROFILE, DSWY_V3_PROFILE);
+    DEBUG_EXPECT_EQ(RHI_DEBUG_ENABLE, DSWY_V3_PROFILE);
     DEBUG_EXPECT_TRUE(RHI_DEBUG_ENABLE == 0 || RHI_DEBUG_ENABLE == 1);
 }
 
@@ -107,8 +108,8 @@ DEBUG_TEST(joint_debug_layer, on_state_both_layers_produce_with_stacks) {
 #if !RHI_DEBUG_ENABLE
 DEBUG_TEST(joint_debug_layer, off_state_zero_output) {
     DEBUG_EXPECT_EQ(RHI_DEBUG_ENABLE, 0);
-    DEBUG_EXPECT_EQ(MYLIB_DEBUG_PROFILE, 0);
-    DEBUG_EXPECT_EQ(MYLIB_V3_PROFILE, 0);
+    DEBUG_EXPECT_EQ(DSWY_DEBUG_PROFILE, 0);
+    DEBUG_EXPECT_EQ(DSWY_V3_PROFILE, 0);
     DEBUG_EXPECT_FALSE(rhi::debug::is_debug_enabled());
 
     namespace fs = std::filesystem;
@@ -130,8 +131,8 @@ int main(int argc, char** argv) {
     auto config = debug::test::init(&argc, argv);
 
     std::cout << "[JOINT_DEBUG] RHI_DEBUG_ENABLE=" << RHI_DEBUG_ENABLE
-              << " MYLIB_DEBUG_PROFILE=" << MYLIB_DEBUG_PROFILE
-              << " MYLIB_V3_PROFILE=" << MYLIB_V3_PROFILE << std::endl;
+              << " DSWY_DEBUG_PROFILE=" << DSWY_DEBUG_PROFILE
+              << " DSWY_V3_PROFILE=" << DSWY_V3_PROFILE << std::endl;
 
     return debug::test::run_all_tests(config);
 }

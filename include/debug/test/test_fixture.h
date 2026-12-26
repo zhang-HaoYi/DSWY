@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../config.hpp"
+
 /// @file test_fixture.h
 /// @brief 测试夹具基类与 DEBUG_TEST_F 宏
 
@@ -9,7 +11,7 @@ namespace debug::test {
 
 /// @brief 测试夹具基类
 /// 派生类可重写 set_up / tear_down，并在多个用例间共享状态
-class test_fixture : public test_case {
+class DSWY_API test_fixture : public test_case {
 public:
     ~test_fixture() override = default;
 };

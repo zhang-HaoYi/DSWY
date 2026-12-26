@@ -1,4 +1,6 @@
 #pragma once
+
+#include "../../config.hpp"
 #include <cstddef>
 #include <vector>
 #include <mutex>
@@ -9,7 +11,7 @@ namespace runtime::memory {
 // 缓冲区池：提供固定大小块的分配/释放
 // 适用于 AI 训练等需要频繁分配相同大小缓冲区的场景
 // 线程安全：所有公开方法都使用互斥锁保护
-class BufferPool {
+class DSWY_API BufferPool {
 public:
     // 构造：绑定令牌，指定块大小和初始数量
     BufferPool(MemoryToken& token, size_t block_size, size_t initial_count = 0);

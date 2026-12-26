@@ -50,7 +50,7 @@ namespace message::node {
 /**
  * @brief UDP 组播载荷传输层
  */
-class MYLIB_API udp_mcast_transport : public transport {
+class DSWY_API udp_mcast_transport : public transport {
 public:
     /**
      * @param group 组播组地址（如 239.255.42.97）

@@ -5,7 +5,9 @@
  * @brief Master 注册中心 — 节点/主题/服务注册发现
  */
 
-#ifdef MYLIB_NODE_ENABLED
+#include <debug/debug_config.hpp>
+
+#ifdef DSWY_NODE_ENABLED
 
 // 网络模块必须在 windows.h 之前引入
 #include "network/api/http_server.hpp"
@@ -50,7 +52,7 @@ namespace message::node {
  * master->spin(); // 阻塞运行
  * @endcode
  */
-class MYLIB_API node_master {
+class DSWY_API node_master {
 public:
     struct node_info {
         std::string name;
@@ -120,4 +122,4 @@ private:
 
 } // namespace message::node
 
-#endif // MYLIB_NODE_ENABLED
+#endif // DSWY_NODE_ENABLED

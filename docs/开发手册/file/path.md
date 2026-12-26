@@ -50,7 +50,7 @@
 ```
 include/file/path.hpp
   ├── "../message/print.hpp"   → print(MES::_err, ...) 错误日志输出
-  ├── "../config.hpp"          → MYLIB_API 导出宏、MYLIB_PATH_SEPARATOR 等平台宏
+  ├── "../config.hpp"          → DSWY_API 导出宏、DSWY_PATH_SEPARATOR 等平台宏
   └── "mylib/result.hpp"       → mylib::result<T, E>
 
 平台头（按平台裁剪）：

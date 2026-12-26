@@ -3,6 +3,11 @@
 # 依赖 debug 模块的 stacktrace / symbol / assert 设施
 # ==============================================================================
 
+# ------------------------------------------------------------------------------
+# CMake 变量声明区
+# ------------------------------------------------------------------------------
+include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/DSWYDebugConfig.cmake")
+
 mylib_add_library(
     NAME debug_test
     SOURCES
@@ -13,20 +18,26 @@ mylib_add_library(
         debug
 )
 
-# Windows 需要 dbghelp 库（继承自 debug 模块）
+# ------------------------------------------------------------------------------
+# 变量别名向后兼容区（保留 mylib_debug_test / mylib_debug_test_asan 目标名）
+# ------------------------------------------------------------------------------
+add_library(dswy_debug_test ALIAS mylib_debug_test)
+
+# ------------------------------------------------------------------------------
+# 正文要求合规区（仅使用 dswy_* 目标名与 DSWY_* 变量）
+# ------------------------------------------------------------------------------
+# 由 dswy_debug_test 解析真实目标名，规避根 CMakeLists 的 _target_link_libraries ALIAS 限制
+get_target_property(_DSWY_DEBUG_TEST_REAL_TARGET dswy_debug_test ALIASED_TARGET)
 if(WIN32)
-    target_link_libraries(mylib_debug_test PRIVATE dbghelp)
+    target_link_libraries(${_DSWY_DEBUG_TEST_REAL_TARGET} PRIVATE dbghelp)
 endif()
 
 # ==============================================================================
 # ASAN 自拉起管道独立目标（T6 / C10 用户裁定）
 # ==============================================================================
-# debug::test 框架目标名经本文件核实为 mylib_debug_test，故 ASAN 功能目标名
-# 为 mylib_debug_test_asan（后缀挂在框架目标名上）。因为拉起自身要复用库的
-# ipc 通讯分支 communication/comm（comm::ProcessPipe），故 comm 依赖只挂在本
-# 独立目标上：mylib_debug 核心与 mylib_debug_test 均不新增 comm 依赖；
-# 仅 MYLIB_ENABLE_ASAN=ON 时构建本目标，关闭态链接集与现状一致。
-if(MYLIB_ENABLE_ASAN)
+# 仅 DSWY_ENABLE_ASAN 启用态构建本目标，关闭态链接集与现状一致；
+# comm 依赖只挂在本独立目标上，dswy_debug 核心与 dswy_debug_test 不新增 comm 依赖。
+if(DSWY_ENABLE_ASAN)
     mylib_add_library(
         NAME debug_test_asan
         SOURCES
@@ -35,4 +46,5 @@ if(MYLIB_ENABLE_ASAN)
             debug_test
             communication
     )
+    add_library(dswy_debug_test_asan ALIAS mylib_debug_test_asan)
 endif()

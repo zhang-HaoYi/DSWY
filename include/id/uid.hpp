@@ -17,7 +17,7 @@ struct uid_basic {
     int num = 0;
 };
 
-class MYLIB_API uid_manager {
+class DSWY_API uid_manager {
 public:
     static uid_manager& getInstance();
     
@@ -38,7 +38,7 @@ private:
     std::mutex mtx;
 };
 
-class MYLIB_API UID {
+class DSWY_API UID {
 public:
     explicit UID(std::string uuid);
     UID(const UID& other);
@@ -84,7 +84,7 @@ constexpr std::size_t sk_token_total_len = 35;      // 总长度（"sk-" 3 + 随
  * 其余平台用 std::random_device），32 位随机体在 0x21-0x7E 全区间均匀取样。
  * 大小写敏感：A 与 a 视为不同字符，原样生成原样比较。
  */
-MYLIB_API std::string generate_sk_token();
+DSWY_API std::string generate_sk_token();
 
 /**
  * @brief sk-32 token 纯格式校验
@@ -93,7 +93,7 @@ MYLIB_API std::string generate_sk_token();
  *
  * 仅做格式判定，不比对台账/签发记录；大小写敏感（"SK-"/"Sk-" 均不合法）。
  */
-MYLIB_API bool is_valid_sk_token(const std::string& token);
+DSWY_API bool is_valid_sk_token(const std::string& token);
 
 /**
  * @brief 两个 token 的恒定时间比较（防时序侧信道）
@@ -102,6 +102,6 @@ MYLIB_API bool is_valid_sk_token(const std::string& token);
  * 长度不等直接判定不等（长度非秘密信息）；等长时全程无提前退出，
  * 不因首个不同字节的位置泄露信息。
  */
-MYLIB_API bool sk_token_equal(const std::string& lhs, const std::string& rhs);
+DSWY_API bool sk_token_equal(const std::string& lhs, const std::string& rhs);
 
 } // namespace uid

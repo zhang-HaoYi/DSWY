@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../config.hpp"
+
 /**
  * @file tensorboard_logger.hpp
  * @brief TensorBoard风格日志记录器
@@ -40,7 +42,7 @@ namespace MES {
 /**
  * @brief CRC32C 校验计算（TFRecord格式要求）
  */
-class crc32c_calculator {
+class DSWY_API crc32c_calculator {
 public:
     static uint32_t calculate(const void* data, size_t length) {
         static crc32c_calculator instance;
@@ -121,7 +123,7 @@ struct histogram_record {
  * 生成TensorBoard兼容的事件文件（events.out.tfevents.* 格式）
  * 支持标量、直方图等数据类型的记录
  */
-class tensorboard_logger {
+class DSWY_API tensorboard_logger {
 public:
     /**
      * @brief 构造函数
@@ -709,7 +711,7 @@ private:
 /**
  * @brief TensorBoard日志管理器（单例）
  */
-class tensorboard_manager {
+class DSWY_API tensorboard_manager {
 public:
     static tensorboard_manager& instance() {
         static tensorboard_manager manager;

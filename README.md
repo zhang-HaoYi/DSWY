@@ -204,7 +204,7 @@ cmake --preset x64-debug-manifest
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
 | [message](include/message/README.md) | 日志系统：异步归档、控制台/颜色/进度条/通知、格式化输入，Node 订阅式消息收发（仿 ROS） | STATIC | [docs](docs/开发手册/message/) |
-| [id](include/id/README.md) | 唯一标识符（UID/窗口 ID）生成与管理，线程安全 | STATIC | — |
+| [id](include/id/README.md) | 唯一标识符（UID/窗口 ID）生成与管理，线程安全 | STATIC | [docs](docs/开发手册/id/) |
 | [debug](include/debug/README.md) | 断言、栈回溯、符号解析、崩溃安全 + debug::test 单元测试框架 | STATIC | [docs](docs/开发手册/debug/) |
 
 ### 核心模块

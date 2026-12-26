@@ -5,7 +5,9 @@
  * @brief 跨进程传输层 — 基于自实现网络库的 HTTP 传输
  */
 
-#ifdef MYLIB_NODE_ENABLED
+#include <debug/debug_config.hpp>
+
+#ifdef DSWY_NODE_ENABLED
 
 // 网络模块必须在 windows.h 之前引入（winsock2.h 要求）
 #include "network/api/http_server.hpp"
@@ -50,7 +52,7 @@ namespace message::node {
  * - POST /svc/{name}/register — 注册服务
  * - GET  /health              — 健康检查
  */
-class MYLIB_API http_transport : public transport {
+class DSWY_API http_transport : public transport {
 public:
     /**
      * @brief 构造 HTTP 传输层
@@ -228,4 +230,4 @@ private:
 
 } // namespace message::node
 
-#endif // MYLIB_NODE_ENABLED
+#endif // DSWY_NODE_ENABLED

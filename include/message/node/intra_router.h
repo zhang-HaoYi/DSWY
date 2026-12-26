@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../config.hpp"
+
 /**
  * @file intra_router.h
  * @brief 进程级共享路由 — 同进程节点间订阅式收发的唯一分发点
@@ -26,7 +28,7 @@ namespace message::node {
  * 内部复用 message::core::message_tree（Trie 层级路由，线程安全）。
  * tree 回调签名为 (topic, data)，此处适配为订阅者侧的 (data)。
  */
-class intra_router {
+class DSWY_API intra_router {
 public:
     /// 获取进程级单例
     static intra_router& instance() {

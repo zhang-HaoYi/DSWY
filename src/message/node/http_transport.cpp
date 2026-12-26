@@ -3,9 +3,10 @@
  * @brief 跨进程 HTTP 传输层实现（使用自实现网络库）
  */
 
+#include <debug/debug_config.hpp>
 #include "message/node/http_transport.h"
 
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
 
 #include "message/node/message_base.h"
 #include "network/network.hpp"
@@ -14,7 +15,7 @@
 #include <chrono>
 #include <algorithm>
 
-#ifdef MYLIB_HAS_HTTPLIB
+#ifdef DSWY_HAS_HTTPLIB
 #include <httplib.h>
 #endif
 
@@ -689,4 +690,4 @@ std::string http_transport::http_del(const std::string& host, int port,
 
 } // namespace message::node
 
-#endif // MYLIB_NODE_ENABLED
+#endif // DSWY_NODE_ENABLED

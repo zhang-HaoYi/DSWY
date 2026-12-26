@@ -25,14 +25,16 @@
 ## 2. 引入方式与依赖
 
 ```cpp
-#include "message/node/udp_mcast_transport.h"   // 建议经 MYLIB_NODE_ENABLED 构建
+#include "message/node/udp_mcast_transport.h"   // 建议经 DSWY_NODE_ENABLED 构建
 ```
 
 内部引入：`transport.h`、`fragment_codec.h`（fragment_stats）与 `<atomic>/<cstdint>/<functional>/<memory>/<string>/<vector>`。实现另引 `network/platform.hpp`（winsock2/netinet，**在 windows.h 之前**）、`message/print.hpp`、`message_base.h`；平台 socket 头 `ws2tcpip.h` 或 `<netinet/in.h>/<arpa/inet.h>/<unistd.h>`。链接 `mylib_message_node`。
 
+条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范别名为 dswy_message_node。
+
 ## 3. 类型定义
 
-### `class MYLIB_API udp_mcast_transport : public transport`（Pimpl，不可拷贝）
+### `class DSWY_API udp_mcast_transport : public transport`（Pimpl，不可拷贝）
 
 内部 impl 关键成员：`subs_`（id→`sub_entry{topic, binary, text_cb, bin_cb}`）、`reasm_`（重组器）、`stats_`（与重组器**共用同一张统计表**）、socket 句柄、`tx_dest`（启动期解析的发送目标）、`joined`（入组成败）、`seq`（发送序号）、故障注入参数。
 

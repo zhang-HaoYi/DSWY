@@ -37,8 +37,9 @@
 
 | 相对路径（自仓库根） | 归属模块 | 作用 |
 | --- | --- | --- |
-| `src/file/file.cpp` | file | `file.hpp` 中 `MYLIB_API` 标注函数的实现（读写、编码转换、旧 `file` 类） |
-| `src/file/CMakeLists.txt` | file / path | 定义静态库目标 `mylib_file`，公开 `include/`，链接 `mylib_message` |
+| `src/file/file.cpp` | file | `file.hpp` 中 `DSWY_API` 标注函数的实现（读写、编码转换、旧 `file` 类） |
+| `src/file/CMakeLists.txt` | file / path | 定义静态库目标 `mylib_file`（别名 `dswy_file`），引入 `cmake/DSWYDebugConfig.cmake`，公开 `include/`，链接 `mylib_message` |
+| `tests/file/test_file.cpp` | file | 22 个 `debug::test` 用例（路径/目录/读写/编码/BOM/边界）；CMake 目标 `test_file` 既是唯一单测也是模块总编译目标，输出 `build/tests/<配置>/file/test_file.exe` |
 
 > 注意：`path.hpp` 是 **header-only**，没有独立编译单元；但它 `#include` 了 `message/print.hpp`，因此链接时仍需要 `mylib_message`。
 
@@ -60,7 +61,7 @@
 
 ```
 include/file/file.hpp
-  ├── #include "../config.hpp"          → include/config.hpp      （MYLIB_API 导出宏、平台宏）
+  ├── #include "../config.hpp"          → include/config.hpp      （DSWY_API 导出宏、平台宏）
   └── #include "mylib/result.hpp"       → include/mylib/result.hpp（result<T,E> 返回值包装）
 
 include/file/path.hpp
@@ -133,7 +134,9 @@ add_executable(demo main.cpp)
 target_link_libraries(demo PRIVATE mylib_file)   # 自动带上 mylib_message 与 include/ 头路径
 ```
 
-编译要求：**C++20**（使用 `std::span`、`std::string_view` 等）。导出宏 `MYLIB_API` 由 `include/config.hpp` 定义；静态库构建时定义了 `MYLIB_EXPORTS`（实现侧），消费方无需额外宏。
+编译要求：**C++20**（使用 `std::span`、`std::string_view` 等）。导出宏 `DSWY_API` 由 `include/config.hpp` 定义（兼容别名 `MYLIB_API`）；静态构建由 `DSWY_STATIC` / `MYLIB_STATIC` 判定，导出方向由 `DSWY_EXPORTS` / `MYLIB_EXPORTS` 判定，消费方无需额外宏。
+
+构建脚本采用三段结构，顶部引入 `cmake/DSWYDebugConfig.cmake` 统合调试与条件变量；新增代码可链接别名 `dswy_file`，与历史目标 `mylib_file` 等价。
 
 ### 5.2 五步跑通（file 读写）
 
@@ -228,9 +231,9 @@ int main() {
 
 | 平台 | 可执行文件路径获取 | 编码转换后端 | 路径分隔符宏 |
 | --- | --- | --- | --- |
-| Windows | `GetModuleFileNameW` | `MultiByteToWideChar` / `WideCharToMultiByte`（GBK=936，ANSI=`CP_ACP`，UTF-8=`CP_UTF8`） | `MYLIB_PATH_SEPARATOR = '\\'` |
-| macOS | `_NSGetExecutablePath` | `iconv` | `MYLIB_PATH_SEPARATOR = '/'` |
-| Linux | `readlink("/proc/self/exe")` | `iconv`（`system_ansi` 视为 UTF-8） | `MYLIB_PATH_SEPARATOR = '/'` |
+| Windows | `GetModuleFileNameW` | `MultiByteToWideChar` / `WideCharToMultiByte`（GBK=936，ANSI=`CP_ACP`，UTF-8=`CP_UTF8`） | `DSWY_PATH_SEPARATOR = '\\'` |
+| macOS | `_NSGetExecutablePath` | `iconv` | `DSWY_PATH_SEPARATOR = '/'` |
+| Linux | `readlink("/proc/self/exe")` | `iconv`（`system_ansi` 视为 UTF-8） | `DSWY_PATH_SEPARATOR = '/'` |
 
 > POSIX 侧编码转换依赖系统 `iconv`；Windows 侧不需要额外库。
 

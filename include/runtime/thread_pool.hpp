@@ -37,7 +37,7 @@ namespace runtime {
  * thread_pool.hpp 直接引入 runtime/device/cpu_topology.hpp 并把 device 依赖
  * 扩散到所有包含方（runtime_device 不得反向依赖 runtime）。
  */
-MYLIB_API std::uint32_t default_core_threads();
+DSWY_API std::uint32_t default_core_threads();
 
 /**
  * @brief 计算位图中的单个逻辑处理器项
@@ -80,7 +80,7 @@ struct compute_bitmap {
  *
  * 单例模式实现的线程池，支持核心线程和临时线程扩展
  */
-class MYLIB_API thread_pool {
+class DSWY_API thread_pool {
 public:
     // 禁止拷贝和移动
     thread_pool(const thread_pool&) = delete;
@@ -523,7 +523,7 @@ private:
                                                  ///< worker 打印前检查；防退出期
                                                  ///< 线程池×日志模块静态析构竞态 0xC0000005）
     std::atomic<bool> task_log_{ false };       ///< 每任务执行日志开关：init() 时读一次环境变量
-                                                 ///< MYLIB_THREAD_POOL_LOG（=1/true 开启），默认关闭。
+                                                 ///< DSWY_THREAD_POOL_LOG（=1/true 开启），默认关闭；旧键 MYLIB_THREAD_POOL_LOG 兼容。
                                                  ///< 初始化/启动/关闭/异常日志不受此开关影响。
     compute_bitmap bitmap_;                     ///< 计算位图（init 构建；退化时整体清零）
     std::atomic<bool> affinity_enabled_{ false }; ///< 本次 init 是否真正启用亲和性绑定
@@ -560,7 +560,7 @@ private:
  * @brief 获取线程池实例的便捷函数
  * @return 线程池实例引用
  */
-MYLIB_API thread_pool& get_pool();
+DSWY_API thread_pool& get_pool();
 
 /**
  * @brief 当前线程是否正在池任务上下文中执行
@@ -572,6 +572,6 @@ MYLIB_API thread_pool& get_pool();
  * （worker 占线等待，新任务无人消化）。消费方（如 GEMM 行块并行 gemm_mt）
  * 据此在池任务内强制串行回退。
  */
-MYLIB_API bool in_pool_task();
+DSWY_API bool in_pool_task();
 
 }

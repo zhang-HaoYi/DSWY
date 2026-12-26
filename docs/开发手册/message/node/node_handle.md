@@ -18,7 +18,7 @@
 
 - 职责边界：用户与通信系统交互的唯一入口；不直接暴露 transport 细节（`get_transport` 是私有 Pimpl 访问器）。
 - 设计要点：
-  1. 三种创建形态：同进程 sync（`intra_process_transport`）、同进程 async（`queue_transport`）、跨进程（`http_transport`，需 `MYLIB_NODE_ENABLED`）。
+  1. 三种创建形态：同进程 sync（`intra_process_transport`）、同进程 async（`queue_transport`）、跨进程（`http_transport`，需 `DSWY_NODE_ENABLED`）。
   2. 所有 topic/service 名经 `qualify()` 加命名空间前缀后再交给 transport。
   3. 发现/组播载荷是 additive 扩展：`enable_multicast_discovery`、`enable_udp_mcast`。
 
@@ -28,14 +28,16 @@
 #include "message/node/node_handle.h"
 ```
 
-内部引入：`message_base.h`、`transport.h`、`publisher.h`、`subscriber.h`、`typed_payload.h`、`typed_endpoint.h`、`service_server.h`、`service_client.h`；`MYLIB_NODE_ENABLED` 时先引 `network/core/multicast_discovery.hpp`（**必须在 windows.h 之前**）。实现另引 `intra_process_transport.h`、`queue_transport.h`，条件引 `http_transport.h`、`udp_mcast_transport.h`。链接 `mylib_message_node`。
+内部引入：`message_base.h`、`transport.h`、`publisher.h`、`subscriber.h`、`typed_payload.h`、`typed_endpoint.h`、`service_server.h`、`service_client.h`；`DSWY_NODE_ENABLED` 时先引 `network/core/multicast_discovery.hpp`（**必须在 windows.h 之前**）。实现另引 `intra_process_transport.h`、`queue_transport.h`，条件引 `http_transport.h`、`udp_mcast_transport.h`。链接 `mylib_message_node`。
+
+条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范别名为 dswy_message_node。
 
 ## 3. 类型定义
 
 | 类型 | 取值/说明 |
 |---|---|
 | `enum class node_mode` | `sync`（intra_process）、`async`（queue_transport） |
-| `class MYLIB_API node_handle` | Pimpl（`struct impl`）：name/host/port/remote/ns/transport/queue_transport_ptr/master/mcast/discovery |
+| `class DSWY_API node_handle` | Pimpl（`struct impl`）：name/host/port/remote/ns/transport/queue_transport_ptr/master/mcast/discovery |
 
 ## 4. API 参考
 
@@ -53,7 +55,7 @@ static std::shared_ptr<node_handle> create(const std::string& name,
 | `create(name)` | `intra_process_transport`（构造即 `start()`） | 同进程 |
 | `create(name, sync)` | 同上 | — |
 | `create(name, async)` | `queue_transport`（`start()`） | 回调由 `spin_once` 驱动 |
-| `create(name, host, port)` | `http_transport`（`start()`） | port=0 自动分配并回写 `get_port()`；⚠️ `MYLIB_NODE_ENABLED` 未定义时**退化为同进程模式**（host/port 忽略） |
+| `create(name, host, port)` | `http_transport`（`start()`） | port=0 自动分配并回写 `get_port()`；⚠️ `DSWY_NODE_ENABLED` 未定义时**退化为同进程模式**（host/port 忽略） |
 
 ### 4.2 Topic
 
@@ -121,7 +123,7 @@ int get_port() const;     bool is_remote() const;
 
 `connect_master` 流程（与实现一致）：记录 master 地址 → 若是 http transport：`set_master(host, port, name)`（订阅注册/扇出生效）+ `POST /node/register` 注册本节点。
 
-### 4.7 发现与组播载荷（`MYLIB_NODE_ENABLED`）
+### 4.7 发现与组播载荷（`DSWY_NODE_ENABLED`）
 
 ```cpp
 void enable_multicast_discovery(const std::string& group = "239.255.0.1", uint16_t port = 11312);
@@ -177,4 +179,4 @@ int main() {
 ## 7. 常见问题
 
 **`create(name, host, port)` 没有跨进程能力？**
-结论：检查是否链接 `mylib_message_node`（定义 `MYLIB_NODE_ENABLED`）；该宏缺失时工厂方法会走 `#else` 分支退化为同进程模式，host/port 被 `(void)` 忽略（见 §4.1 表）。
+结论：检查是否链接 `mylib_message_node`（定义 `DSWY_NODE_ENABLED`）；该宏缺失时工厂方法会走 `#else` 分支退化为同进程模式，host/port 被 `(void)` 忽略（见 §4.1 表）。

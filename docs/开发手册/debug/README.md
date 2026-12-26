@@ -63,7 +63,7 @@ debug 分支提供两组能力。第一组是运行期调试设施：断言钩�
 | `src/debug/CMakeLists.txt` | 目标 `mylib_debug`，平台源选择与链接配置 |
 | `src/debug/test/CMakeLists.txt` | 目标 `mylib_debug_test`，测试框架可选组件 |
 
-`src/debug/CMakeLists.txt` 用 `mylib_add_library(NAME debug ...)` 建目标，`DEPENDS message`，Windows 加链 `dbghelp`，UNIX 加链 `${CMAKE_DL_LIBS}`。测试框架由选项 `DEBUG_BUILD_TESTING`（默认 `OFF`）或 `MYLIB_BUILD_TESTS` 控制是否 `add_subdirectory(test)`；`DEBUG_BUILD_TESTING` 的定义点已上移 `cmake/Variables.cmake`（T2），`src/debug/CMakeLists.txt` 只保留消费。rhi 侧调试层唯一入口与全部调试/性能旁路开关的统一映射表见 [rhi/debug 统一映射表](../rhi/debug/README.md)。
+`src/debug/CMakeLists.txt` 用 `mylib_add_library(NAME debug ...)` 建目标并追加 `dswy_debug` 别名，`DEPENDS message`，Windows 加链 `dbghelp`，UNIX 加链 `${CMAKE_DL_LIBS}`。测试框架由规范选项 `DSWY_BUILD_TESTING`（默认 `OFF`，与历史入口 `DEBUG_BUILD_TESTING` 双向同步）或 `DSWY_BUILD_TESTS` 控制是否 `add_subdirectory(test)`；统合入口为 `cmake/DSWYDebugConfig.cmake` 与 `include/debug/debug_config.hpp`，`cmake/Variables.cmake` 末尾追加 DSWY_* 派生别名。rhi 侧调试层唯一入口与全部调试/性能旁路开关的统一映射表见 [rhi/debug 统一映射表](../rhi/debug/README.md)。
 
 ### 2.3 手册文件
 
@@ -79,7 +79,7 @@ debug 分支提供两组能力。第一组是运行期调试设施：断言钩�
 | `test_assert` | `tests/debug/test_assert.cpp` | 断言处理器注册/卸载/字段传递、`DEBUG_ASSERT` 宏（仅未定义 `NDEBUG` 时注册该用例） |
 | `test_stacktrace` | `tests/debug/test_stacktrace.cpp` | 栈捕获帧、`to_string` 格式、`print` 冒烟（Debug / Release 两态分支） |
 | `test_symbol` | `tests/debug/test_symbol.cpp` | 空地址解析失败、有效地址解析自洽（成功须有字段、失败不写脏）、Windows 系统 DLL 导出符号正向路径、重复调用结果稳定 |
-| `test_env_primitives` | `tests/debug/test_env_primitives.cpp` | 统一真值表、原始值与规范化读取、`MYLIB_DEBUG_LOG_LEVEL` 生效、级别到 print_type 映射（后两项仅调试层开启态） |
+| `test_env_primitives` | `tests/debug/test_env_primitives.cpp` | 统一真值表、原始值与规范化读取、`DSWY_DEBUG_LOG_LEVEL` 生效（兼容旧键 `MYLIB_DEBUG_LOG_LEVEL`）、级别到 print_type 映射（后两项仅调试层开启态） |
 | `test_joint_debug_layer` | `tests/debug/test_joint_debug_layer.cpp` | T4 两层同开不变量：三宏相等（静态＋运行时）、开态 RHI 分配点栈／NN 回退发生点栈／profile 产出同时成立、关闭态零输出反证 |
 | `test_crash_context` | `tests/debug/test_crash_context.cpp` | T5 崩溃语境：类别名映射、合成 AV 现场字段断言、故障页查询、栈兜底扫描、符号服务器可选、监视器生命周期与合成现场注入 |
 | `test_asan_pipeline` | `tests/debug/test_asan_pipeline.cpp` | T6 ASAN 自拉起管道：`ASAN-TEST-<测试项目>` 指令解析与报告检测（两态），启用态另以 `test_asan_pipeline_injected` 验证 comm::ProcessPipe 自拉起与注入故障检出 |
@@ -146,7 +146,7 @@ CMake（目标名以 `src/debug/CMakeLists.txt` 为准）：
 target_link_libraries(your_app PRIVATE
     mylib_debug)          # 断言、栈回溯、符号解析
 
-# 测试框架需 DEBUG_BUILD_TESTING 或 MYLIB_BUILD_TESTS 打开构建
+# 测试框架需 DSWY_BUILD_TESTING（兼容 DEBUG_BUILD_TESTING）或 DSWY_BUILD_TESTS 打开构建
 target_link_libraries(your_test PRIVATE
     mylib_debug_test)     # 内部依赖 mylib_debug
 ```

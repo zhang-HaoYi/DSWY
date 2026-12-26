@@ -23,8 +23,21 @@
 #endif
 
 #include "runtime/thread_pool.hpp"
-#include "debug/env.hpp"  // T3：统一 env 解析 mylib::debug::env_on
 #include "runtime/device/cpu_topology.hpp"
+
+// ------------------------------------------------------------------------------
+// 头文件声明区（DSWY_* 诊断键由 debug/debug_config.hpp 统一声明）
+// ------------------------------------------------------------------------------
+#include "debug/debug_config.hpp"
+#include "debug/env.hpp"  // 统一 env 解析 mylib::debug::env_on / env_canonical
+
+// ------------------------------------------------------------------------------
+// 变量别名向后兼容区（MYLIB_* 旧键由 debug/env.hpp 自动回退兼容）
+// ------------------------------------------------------------------------------
+
+// ------------------------------------------------------------------------------
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ------------------------------------------------------------------------------
 
 #include <algorithm>
 #include <cctype>
@@ -45,13 +58,13 @@ namespace runtime
         // 调用方（其他模块）经导出函数读取，避免 thread_local 变量跨 DLL 双拷贝。
         thread_local bool t_in_pool_task = false;
 
-        // 每任务执行日志开关的取值解析：MYLIB_THREAD_POOL_LOG 为 "1" 或 "true" 时开启，
+        // 每任务执行日志开关的取值解析：DSWY_THREAD_POOL_LOG 为 "1" 或 "true" 时开启，
         // 未设置/其它值一律关闭。
         // 旧版 worker 每执行一个任务打印一条日志，是吞吐基准最大的单线程噪声源；
         // 默认关闭后由 init() 读一次环境变量缓存，worker 热路径不再查环境。
         bool read_task_log_env()
         {
-            return mylib::debug::env_on("MYLIB_THREAD_POOL_LOG");
+            return mylib::debug::env_on(DSWY_THREAD_POOL_LOG);
         }
 
         // 跨组全局 LP 键：Windows 处理器组恒 64 LP（与 runtime::device::cpu_topology 同口径）
@@ -114,7 +127,7 @@ namespace runtime
      *
      * 退化条件（任一命中即走改造前的共享队列路径，lp_order/lp_class 清空）：
      *  enable_affinity==false、拓扑查询失败、heterogeneous==true、
-     *  测试注入 MYLIB_POOL_FORCE_TOPOLOGY=invalid|heterogeneous；
+     *  测试注入 DSWY_POOL_FORCE_TOPOLOGY=invalid|heterogeneous；
      *  另在 init() 里做二次判定：任一核心线程绑定持久失败（重试 3 次仍失败）
      *  或 2s 启动屏障内汇报不全 → 整机回退（affinity_enabled_=false、位图清零）。
      */
@@ -131,12 +144,12 @@ namespace runtime
         }
 
         // 受控测试注入（不伪造硬件即可真实走一遍退化分支）：
-        //   MYLIB_POOL_FORCE_TOPOLOGY=invalid       → 模拟拓扑查询失败
-        //   MYLIB_POOL_FORCE_TOPOLOGY=heterogeneous → 模拟异构核心（大小核）
-        const std::string forced = mylib::debug::env_canonical("MYLIB_POOL_FORCE_TOPOLOGY");
+        //   DSWY_POOL_FORCE_TOPOLOGY=invalid       → 模拟拓扑查询失败
+        //   DSWY_POOL_FORCE_TOPOLOGY=heterogeneous → 模拟异构核心（大小核）
+        const std::string forced = mylib::debug::env_canonical(DSWY_POOL_FORCE_TOPOLOGY);
         if (forced == "invalid" || forced == "heterogeneous")
         {
-            print(MES::_war, "<Thread_pool> 测试注入 MYLIB_POOL_FORCE_TOPOLOGY=" + forced +
+            print(MES::_war, "<Thread_pool> 测试注入 DSWY_POOL_FORCE_TOPOLOGY=" + forced +
                                  "：按退化路径运行（不绑定亲和性）");
             return;
         }
@@ -865,10 +878,10 @@ namespace runtime
      */
     bool thread_pool::bind_current_thread(std::uint16_t group, std::uint32_t lp, size_t thread_index)
     {
-        // 受控测试注入：MYLIB_POOL_FORCE_BIND_FAIL
+        // 受控测试注入：DSWY_POOL_FORCE_BIND_FAIL
         //   all / 1（兼容旧写法）→ 所有核心线程的每次尝试都失败（覆盖「全部持久失败」）
         //   first               → 仅 1 号核心线程的每次尝试都失败（覆盖「单线程持久失败 → 整机回退」）
-        const std::string forced = mylib::debug::env_canonical("MYLIB_POOL_FORCE_BIND_FAIL");
+        const std::string forced = mylib::debug::env_canonical(DSWY_POOL_FORCE_BIND_FAIL);
         if (forced == "all" || forced == "1" || (forced == "first" && thread_index == 1))
         {
             return false;
@@ -1162,7 +1175,7 @@ namespace runtime
             try
             {
                 // 析构期不打印任务执行日志（同上防静态析构竞态）；
-                // 每任务日志开关默认关（MYLIB_THREAD_POOL_LOG=1/true 恢复），
+                // 每任务日志开关默认关（DSWY_THREAD_POOL_LOG=1/true 恢复），
                 // 避免每条任务一次日志成为吞吐基准的主要噪声。
                 if (task_log_.load(std::memory_order_relaxed) &&
                     !suppress_log_.load(std::memory_order_acquire))

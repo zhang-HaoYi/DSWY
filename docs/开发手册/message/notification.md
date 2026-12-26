@@ -18,7 +18,7 @@
 
 - 职责边界：只发"系统桌面通知"，与日志/控制台输出无关；平台实现完全隔离在 `notification.cpp` 的条件编译块中。
 - 设计要点：
-  1. 与 `console_manager` 同风格：单例 `notification_manager::instance()` + `MYLIB_API` 导出。
+  1. 与 `console_manager` 同风格：单例 `notification_manager::instance()` + `DSWY_API` 导出。
   2. 触发即忘（fire-and-forget）：Windows 在 detach 的后台线程跑消息循环；Linux/macOS 走 `std::system` 子进程。
   3. 静默模式一键取消全部通知（`set_silent(true)`）。
 
@@ -28,7 +28,7 @@
 #include "message/notification.hpp"
 ```
 
-内部引入：`<string>`、`<string_view>`、`../config.hpp`。实现文件按平台引入 Windows `<windows.h>/<shellapi.h>`、Linux/macOS `<cstdlib>`，并以 `MYLIB_PLATFORM_WINDOWS/LINUX/MACOS` 宏区分后端。链接目标：`message` 基础库。
+内部引入：`<string>`、`<string_view>`、`../config.hpp`。实现文件按平台引入 Windows `<windows.h>/<shellapi.h>`、Linux/macOS `<cstdlib>`，并以 `DSWY_PLATFORM_WINDOWS/LINUX/MACOS` 宏区分后端。链接目标：`message` 基础库。
 
 ## 3. 类型定义
 
@@ -84,7 +84,7 @@ inline bool notify(std::string_view title, std::string_view body);
 | Windows 驻留时长 | 后台线程消息循环跑 `timeout_ms + 2000` 毫秒后 `NIM_DELETE` 清理 |
 | Linux 转义 | `shell_escape` 用单引号包裹，内部 `'` 转义为 `'\''`，防 shell 注入 |
 | 静默模式 | `set_silent(true)` 后所有 `notify` 返回 `false`；`is_available` 不受影响 |
-| 平台宏 | 后端选择依赖 `MYLIB_PLATFORM_*`（由构建系统定义），不是 `_WIN32` 等编译器宏 |
+| 平台宏 | 后端选择依赖 `DSWY_PLATFORM_*`（由构建系统定义），不是 `_WIN32` 等编译器宏 |
 
 ## 6. 完整示例
 

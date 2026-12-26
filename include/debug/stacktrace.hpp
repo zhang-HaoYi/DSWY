@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../config.hpp"
+
 #include <vector>
 #include <string>
 #include <cstddef>
@@ -15,7 +17,7 @@ struct stack_frame {
 };
 
 /// 调用栈快照：捕获 + 惰性符号解析
-class stack_trace {
+class DSWY_API stack_trace {
 public:
     /// 捕获当前调用栈
     /// @param skip_frames  跳过栈顶 N 帧（0=当前函数）
@@ -36,7 +38,7 @@ private:
 };
 
 /// 便利函数：快速打印调用栈到 stderr
-void print_stack_trace(int skip_frames = 0);
+DSWY_API void print_stack_trace(int skip_frames = 0);
 
 // ── crash-safe 输出工具（用于断言 / 信号处理器等危险上下文） ──
 namespace detail {

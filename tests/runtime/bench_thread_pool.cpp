@@ -52,10 +52,10 @@
  *            其它进程。差值只按 pt（≈逻辑核）报告并给出 15 pt 阈值，不再断言
  *            差值来源（>200 ms 阈值以下的常驻进程不会出现在列表里）。
  *
- * 探针开关：环境变量 MYLIB_BENCH_PROBE=0/false 关闭每任务探针（默认开启）。
+ * 探针开关：环境变量 DSWY_BENCH_PROBE=0/false 关闭每任务探针（默认开启；旧键 MYLIB_* 由 debug/env.hpp 自动回退）。
  * 同一二进制、同一工作量下另跑一组无探针并行臂，[3.2] 段打印「探针开/关」的
  * 并行墙钟与扩展比差，并如实报出开销百分比（不再声称 <1%）。
- * 注意：MYLIB_BENCH_PROBE=0 时 (b-LP) 的提交序物理核序列仍然打印（采集只发生在
+ * 注意：DSWY_BENCH_PROBE=0 时 (b-LP) 的提交序物理核序列仍然打印（采集只发生在
  * 前 N 个任务、与探针无关）；[3.1] 的停摆分类/时间线才依赖探针。
  *   ④ 任务内 GetCurrentProcessorNumber() 采样直方图
  *      （单轮、无预热；T3 起打印实际 affinity_enabled 状态与提交序物理核序列）。
@@ -75,7 +75,7 @@
  *
  * 日志口径：
  *   - 不设环境变量（默认）        → 每任务日志关闭 = T4 对比的「新默认口径」
- *   - MYLIB_THREAD_POOL_LOG=1/true → 恢复每任务一条 |LOG|，但写入的是日志文件而不是
+ *   - DSWY_THREAD_POOL_LOG=1/true → 恢复每任务一条 |LOG|，但写入的是日志文件而不是
  *     控制台（MES::_log 默认仅落盘，控制台输出需 set_log_enable(true)），且受 MES
  *     异步队列上限（默认 10,000 条）影响、可能丢弃最旧行；日志文件目录见启动头。
  *     = 「改造前等价口径」，仅作参考。
@@ -98,6 +98,20 @@
 #include "runtime/device/cpu_info.hpp"
 #include "runtime/device/cpu_topology.hpp"
 #include "runtime/thread_pool.hpp"
+
+// ------------------------------------------------------------------------------
+// 头文件声明区（DSWY_* 诊断键由 debug/debug_config.hpp 统一声明）
+// ------------------------------------------------------------------------------
+#include "debug/debug_config.hpp"
+#include "debug/env.hpp"
+
+// ------------------------------------------------------------------------------
+// 变量别名向后兼容区（MYLIB_* 旧键由 debug/env.hpp 自动回退兼容）
+// ------------------------------------------------------------------------------
+
+// ------------------------------------------------------------------------------
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ------------------------------------------------------------------------------
 
 #include <algorithm>
 #include <array>
@@ -784,35 +798,14 @@ std::string timestamp_string()
 /// 与 thread_pool.cpp 的 read_task_log_env() 一致，仅用于在输出里标明当前口径。
 bool task_log_env_enabled()
 {
-    const char *raw = std::getenv("MYLIB_THREAD_POOL_LOG");
-    if (raw == nullptr)
-        return false;
-    std::string value(raw);
-    const auto not_space = [](unsigned char ch)
-    { return std::isspace(ch) == 0; };
-    value.erase(value.begin(), std::find_if(value.begin(), value.end(), not_space));
-    value.erase(std::find_if(value.rbegin(), value.rend(), not_space).base(), value.end());
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char ch)
-                   { return static_cast<char>(std::tolower(ch)); });
-    return value == "1" || value == "true";
+    return mylib::debug::env_on(DSWY_THREAD_POOL_LOG);
 }
 
-/// MYLIB_BENCH_PROBE：每任务探针开关。默认开启；=0/false/off/no 关闭。
+/// DSWY_BENCH_PROBE：每任务探针开关。默认开启；=0/false/off/no 关闭。
 /// 关闭后 [3] 表就是「无探针」口径，[3.1]/[3.2] 只打印说明——用于量化探针开销。
 bool bench_probe_env_enabled()
 {
-    const char *raw = std::getenv("MYLIB_BENCH_PROBE");
-    if (raw == nullptr)
-        return true;
-    std::string value(raw);
-    const auto not_space = [](unsigned char ch)
-    { return std::isspace(ch) == 0; };
-    value.erase(value.begin(), std::find_if(value.begin(), value.end(), not_space));
-    value.erase(std::find_if(value.rbegin(), value.rend(), not_space).base(), value.end());
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char ch)
-                   { return static_cast<char>(std::tolower(ch)); });
+    const std::string value = mylib::debug::env_canonical(DSWY_BENCH_PROBE);
     return !(value == "0" || value == "false" || value == "off" || value == "no");
 }
 
@@ -1664,8 +1657,8 @@ void print_submit_sections(const std::array<shape_bench, 2> &shapes)
                   << std::setw(12) << stats.max << "\n";
     }
     std::cout << "    说明：提交延迟取决于池内队列压力（worker 消费速度与每任务日志开关都会改变竞争强度）；\n";
-    std::cout << "          尤其 MYLIB_THREAD_POOL_LOG=1 口径的提交延迟受队列压力影响，仅供参考，不作劣化判据。\n";
-    std::cout << "    on 口径（MYLIB_THREAD_POOL_LOG=1）的「仅提交吞吐」是队列压力伪影——提交循环内任务\n";
+    std::cout << "          尤其 DSWY_THREAD_POOL_LOG=1 口径的提交延迟受队列压力影响，仅供参考，不作劣化判据。\n";
+    std::cout << "    on 口径（DSWY_THREAD_POOL_LOG=1）的「仅提交吞吐」是队列压力伪影——提交循环内任务\n";
     std::cout << "          就被 worker 消费掉、队列没有真实堆积，数值虚高数倍，仅供参考，不作劣化判据。\n";
 }
 
@@ -2315,7 +2308,7 @@ void print_speedup_section(std::size_t threads, std::size_t physical_cores, cons
                   << " 轮，ABBA 交替顺序）\n";
         if (!bench.probe_enabled)
         {
-            std::cout << "    本轮以 MYLIB_BENCH_PROBE=0 运行：探针关闭，没有开/关对照；"
+            std::cout << "    本轮以 DSWY_BENCH_PROBE=0 运行：探针关闭，没有开/关对照；"
                          "对照数据在探针开启的批次里。\n";
             return;
         }
@@ -2370,7 +2363,7 @@ void print_speedup_section(std::size_t threads, std::size_t physical_cores, cons
                   << "%（点估计 "
                   << (paired_median <= 3.0 ? "在 3% 以内" : "超过 3%，如实计入，不得声称 <1%")
                   << "；|配对中位| ≤ MAD 时说明真实开销低于本机噪声底，不能据此声称 <1%）。\n";
-        std::cout << "    口径：T4 对比必须两臂同口径（同二进制、同 MYLIB_BENCH_PROBE 取值）；"
+        std::cout << "    口径：T4 对比必须两臂同口径（同二进制、同 DSWY_BENCH_PROBE 取值）；"
                      "场景③并行臂的等待方式已改为完成事件（最后一个任务 SetEvent），\n";
         std::cout << "          因此本轮并行墙钟比上一版（自旋等待）低约 3 ms——那是等待线程不再抢一个 LP、"
                      "也不再把自身调度延迟算进墙钟，属测量口径修正。\n";
@@ -2388,7 +2381,7 @@ void print_speedup_section(std::size_t threads, std::size_t physical_cores, cons
     if (!probes_ok)
     {
         std::cout << "\n[3.1] 并行阶段探针：不可用（"
-                  << (bench.probe_enabled ? "非 Windows 或探针初始化失败" : "MYLIB_BENCH_PROBE=0 已关闭")
+                  << (bench.probe_enabled ? "非 Windows 或探针初始化失败" : "DSWY_BENCH_PROBE=0 已关闭")
                   << "）\n";
         if (!bench.probe_enabled)
             std::cout << "      本轮 [3] 表就是「无探针」口径；停摆分类与时间线需要探针，"
@@ -2481,7 +2474,7 @@ void print_speedup_section(std::size_t threads, std::size_t physical_cores, cons
     std::cout << "            注意（T2 起的绑定口径）：32 个核心线程绑满全部 LP，提交线程没有保留 LP；若它在一次\n";
     std::cout << "            调度量子里跑不完提交循环，(a2) 会把「提交线程被换下」的等待算进入口时延（偶发 ~14 ms\n";
     std::cout << "            的提交流程暂停）。因此该绝对值不能当池侧指标，(a2b) 逐 worker 首任务入口时延与\n";
-    std::cout << "            场景①② 的提交吞吐更稳；T4 主判据用 MYLIB_BENCH_PROBE=0。\n";
+    std::cout << "            场景①② 的提交吞吐更稳；T4 主判据用 DSWY_BENCH_PROBE=0。\n";
 
     // (a2b) LAN-7：逐 worker 的「首任务入口时延」（每个 worker 最早 t_start 的那条任务）
     std::cout << "\n    (a2b) 逐 worker 首任务入口时延（ms，已升序；LAN-7——比满载爬升更直接地看"
@@ -2903,11 +2896,12 @@ std::string read_first_line(const std::filesystem::path &path)
 }
 
 /// 运行件 HEAD commit：从 exe 所在目录向上找 .git，解析 HEAD → ref → sha（兼容 packed-refs
-/// 与 detached HEAD）；也允许用 MYLIB_BENCH_GIT_HEAD 直接覆盖。只读，不做 git 命令。
+/// 与 detached HEAD）；也允许用 DSWY_BENCH_GIT_HEAD 直接覆盖。只读，不做 git 命令。
 std::string git_head_commit()
 {
-    if (const char *raw = std::getenv("MYLIB_BENCH_GIT_HEAD"); raw != nullptr && raw[0] != '\0')
-        return std::string(raw);
+    std::string git_head_override;
+    if (mylib::debug::env_on(DSWY_BENCH_GIT_HEAD, git_head_override))
+        return git_head_override;
 #if defined(_WIN32)
     try
     {
@@ -3228,7 +3222,7 @@ void abba_bench(std::size_t threads, std::size_t physical_cores, bool probe_enab
     std::cout << "    判据：逐对相对差 = (on − off)/off × 100%，取配对差中位数 + MAD；\n";
     std::cout << "          门限 |中位配对差| ≤ max(2%, 3×MAD)（方案 C7；≥" << kAbbaPairs << " 对）。\n";
     std::cout << "    口径：T4 主判据 = 同二进制 ABBA 配对，不与 T0 20:13 批次跨批比绝对值（不同二进制/等待方式）。\n";
-    std::cout << "    探针：MYLIB_BENCH_PROBE=" << (probe_enabled ? "1" : "0")
+    std::cout << "    探针：DSWY_BENCH_PROBE=" << (probe_enabled ? "1" : "0")
               << (probe_enabled
                       ? "（本段场景③ 逐轮采集探针，用于按 T3 规则标注 LP 态/慢轮；①② 仍是无探针口径）"
                       : "（本段全部无探针——T4 主判据口径；场景③ 慢轮只能按墙钟 ≥1.5× 标注，分类证据见 probe=1 批次）")
@@ -3527,7 +3521,7 @@ void abba_bench(std::size_t threads, std::size_t physical_cores, bool probe_enab
     std::cout << "      · off 臂三层恒 0（旧路径不经过定向投递，合计 " << off_tier_sum
               << "）——这是口径标志，不是缺陷。\n";
 
-    std::cout << "\n    → T4 主判据结论（同二进制 ABBA 配对，MYLIB_BENCH_PROBE=" << (probe_enabled ? "1" : "0")
+    std::cout << "\n    → T4 主判据结论（同二进制 ABBA 配对，DSWY_BENCH_PROBE=" << (probe_enabled ? "1" : "0")
               << "；门限 |中位配对差| ≤ max(2%, 3×MAD)）：\n";
     // 方向约定：positive_better=true 表示「配对差为正 = on 更优」（吞吐类）；
     // false 表示「配对差为正 = on 更差」（延迟/墙钟类）。|中位| 在门限内 = 通过；
@@ -3613,11 +3607,12 @@ std::size_t print_header(std::size_t threads)
     std::cout << "线程池线程数          : " << threads << "（allow_expand=false，无临时线程）\n";
 
     const bool log_enabled = task_log_env_enabled();
-    const char *raw_env = std::getenv("MYLIB_THREAD_POOL_LOG");
+    std::string raw_env;
+    (void)mylib::debug::env_on(DSWY_THREAD_POOL_LOG, raw_env);
     std::cout << "每任务日志            : "
               << (log_enabled ? "开启（恢复每任务一条 |LOG|）" : "关闭（新默认口径）")
-              << "（MYLIB_THREAD_POOL_LOG="
-              << (raw_env != nullptr ? raw_env : "(未设置)")
+              << "（DSWY_THREAD_POOL_LOG="
+              << (raw_env.empty() ? "(未设置)" : raw_env)
               << "，由 init() 读取一次并缓存）\n";
     std::cout << "  日志口径说明        : 每任务日志默认关闭；=1/true 时恢复每任务日志，"
                  "但写入的是日志文件而不是控制台（MES::_log 默认仅落盘，控制台输出需 "
@@ -3630,11 +3625,12 @@ std::size_t print_header(std::size_t threads)
     }
 
     const bool probe_enabled = bench_probe_env_enabled();
-    const char *raw_probe_env = std::getenv("MYLIB_BENCH_PROBE");
+    std::string raw_probe_env;
+    (void)mylib::debug::env_on(DSWY_BENCH_PROBE, raw_probe_env);
     std::cout << "每任务探针            : "
               << (probe_enabled ? "开启（默认；每任务 3 个时间戳 + LP 采样 + 打包事件）"
                                 : "关闭（无探针口径，用于与探针开对比开销）")
-              << "（MYLIB_BENCH_PROBE=" << (raw_probe_env != nullptr ? raw_probe_env : "(未设置)") << "）\n";
+              << "（DSWY_BENCH_PROBE=" << (raw_probe_env.empty() ? "(未设置)" : raw_probe_env) << "）\n";
     if (probe_enabled)
         std::cout << "  探针口径说明        : 同一二进制下会再跑一组无探针并行臂（ABBA 交替），"
                      "[3.2] 段如实报出探针开销百分比。\n";

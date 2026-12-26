@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "../../config.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -16,7 +18,7 @@
 namespace runtime::device {
 
 // 跨平台简易性能监视器
-class PerformanceMonitor {
+class DSWY_API PerformanceMonitor {
 public:
     using clock = std::chrono::steady_clock;
 

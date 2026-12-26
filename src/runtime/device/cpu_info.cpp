@@ -8,6 +8,19 @@
 #include "runtime/device/cpu_info.hpp"
 #include "runtime/device/cpu_topology.hpp"
 
+// ------------------------------------------------------------------------------
+// 头文件声明区（DSWY_DEVICE_X86 / DSWY_DEVICE_ARM 由 debug/debug_config.hpp 统一声明）
+// ------------------------------------------------------------------------------
+#include "debug/debug_config.hpp"
+
+// ------------------------------------------------------------------------------
+// 变量别名向后兼容区（MYLIB_DEVICE_X86 / MYLIB_DEVICE_ARM 双向兼容见统合层）
+// ------------------------------------------------------------------------------
+
+// ------------------------------------------------------------------------------
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ------------------------------------------------------------------------------
+
 #include <thread>
 #include <cstring>
 #include <cstdio>
@@ -31,21 +44,13 @@
 // ------------------------------------------------------------------------------
 // x86 平台：CPUID 相关
 // ------------------------------------------------------------------------------
-#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
-#define MYLIB_DEVICE_X86 1
+#if defined(DSWY_DEVICE_X86) && DSWY_DEVICE_X86
 #ifdef _MSC_VER
 #include <intrin.h>
 #include <immintrin.h>
 #else
 #include <cpuid.h>
 #endif
-#endif
-
-// ------------------------------------------------------------------------------
-// ARM 平台：NEON / SVE / DotProd 特征宏
-// ------------------------------------------------------------------------------
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm__) || defined(_M_ARM) || defined(__ARM_NEON) || defined(__ARM_NEON__)
-#define MYLIB_DEVICE_ARM 1
 #endif
 
 namespace runtime::device {
@@ -228,9 +233,9 @@ cpu_info CpuProbe::query() {
     info.hw_threads = std::thread::hardware_concurrency();
     info.physical_cores = detect_physical_cores();
 
-#if defined(MYLIB_DEVICE_X86)
+#if defined(DSWY_DEVICE_X86) && DSWY_DEVICE_X86
     detect_x86(info);
-#elif defined(MYLIB_DEVICE_ARM)
+#elif defined(DSWY_DEVICE_ARM) && DSWY_DEVICE_ARM
     detect_arm(info);
 #endif
 
@@ -245,7 +250,7 @@ bool CpuProbe::supports(cpu_feature f) {
 // ------------------------------------------------------------------------------
 // x86 / x86_64 —— CPUID
 // ------------------------------------------------------------------------------
-#ifdef MYLIB_DEVICE_X86
+#if defined(DSWY_DEVICE_X86) && DSWY_DEVICE_X86
 
 namespace {
 // 封装 CPUID 调用：MSVC / GCC / Clang 三者签名不同，统一为 (leaf, subleaf, out[4])
@@ -418,12 +423,12 @@ void CpuProbe::detect_x86(cpu_info& info) {
 #endif
     }
 }
-#endif  // MYLIB_DEVICE_X86
+#endif  // DSWY_DEVICE_X86
 
 // ------------------------------------------------------------------------------
 // ARM / AArch64
 // ------------------------------------------------------------------------------
-#ifdef MYLIB_DEVICE_ARM
+#if defined(DSWY_DEVICE_ARM) && DSWY_DEVICE_ARM
 
 void CpuProbe::detect_arm(cpu_info& info) {
     std::vector<cpu_feature> feats;
@@ -489,7 +494,7 @@ void CpuProbe::detect_arm(cpu_info& info) {
 
     info.features = std::move(feats);
 }
-#endif  // MYLIB_DEVICE_ARM
+#endif  // DSWY_DEVICE_ARM
 
 // cpu_info 语义化描述
 std::string cpu_info::to_string() const {

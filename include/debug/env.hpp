@@ -33,26 +33,48 @@ inline std::string canonical_value(const char* raw) {
     return value;
 }
 
+// 兼容读取：优先取 DSWY_ 规范键；未设置或空值时自动回退同名 MYLIB_ 旧键，
+// 保证仅设置旧键的既有脚本与 CTest 环境变量逐位不变。
+inline bool read_env_compat(const char* name, std::string& out) {
+    if (name == nullptr) return false;
+    const char* raw = std::getenv(name);
+    if (raw != nullptr && *raw != '\0') {
+        out.assign(raw);
+        return true;
+    }
+    const std::string key(name);
+    constexpr char kCanonicalPrefix[] = "DSWY_";
+    if (key.compare(0, sizeof(kCanonicalPrefix) - 1, kCanonicalPrefix) == 0) {
+        std::string legacy = "MYLIB_";
+        legacy += key.substr(sizeof(kCanonicalPrefix) - 1);
+        const char* legacy_raw = std::getenv(legacy.c_str());
+        if (legacy_raw != nullptr && *legacy_raw != '\0') {
+            out.assign(legacy_raw);
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace detail
 
 // 原始值读取：已设置且非空时写入 out 并返回 true，供路径类 env 使用（如
 // VK_LAYER_PATH，不做大小写折叠以免破坏路径）。未设置或空值返回 false 且 out 不变。
 inline bool env_on(const char* name, std::string& out) {
-    const char* raw = std::getenv(name);
-    if (raw == nullptr || *raw == '\0') return false;
-    out.assign(raw);
-    return true;
+    return detail::read_env_compat(name, out);
 }
 
 // 规范化读取：返回去首尾空白并转小写后的值，供日志级别等枚举类 env 使用。
 inline std::string env_canonical(const char* name) {
-    return detail::canonical_value(std::getenv(name));
+    std::string raw;
+    if (!detail::read_env_compat(name, raw)) return {};
+    return detail::canonical_value(raw.c_str());
 }
 
 // 统一真值判定：1 / on / enable / true / yes 为真；0 / off / disable / false /
 // no、未设置与其它值一律为假。大小写不敏感，去首尾空白。
 inline bool env_on(const char* name) {
-    const std::string value = detail::canonical_value(std::getenv(name));
+    const std::string value = env_canonical(name);
     return value == "1" || value == "on" || value == "enable" ||
            value == "true" || value == "yes";
 }

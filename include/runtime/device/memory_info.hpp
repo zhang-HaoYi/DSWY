@@ -28,6 +28,6 @@ struct memory_usage {
 
 // 查询系统内存可用量；Windows 下经 GlobalMemoryStatusEx 实现。
 // 失败时返回 valid=false、各字节数为 0 的快照。
-MYLIB_API memory_usage query_memory_usage();
+DSWY_API memory_usage query_memory_usage();
 
 }  // namespace runtime::device

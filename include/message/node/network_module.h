@@ -15,7 +15,9 @@
 #include "service_client.h"
 #include "node_handle.h"
 
-#ifdef MYLIB_NODE_ENABLED
+#include <debug/debug_config.hpp>
+
+#ifdef DSWY_NODE_ENABLED
 #include "http_transport.h"
 #include "node_master.h"
 #endif

@@ -32,7 +32,7 @@
 
 ## 3. 类型定义
 
-### `class MYLIB_API queue_transport : public transport`
+### `class DSWY_API queue_transport : public transport`
 
 `struct config`：
 

@@ -22,7 +22,7 @@ namespace message::core {
  *
  * publish → tree 路由 → 匹配的 subscriber 各自入队 → spin_once 驱动消费
  */
-class MYLIB_API message_bus {
+class DSWY_API message_bus {
 public:
     struct config {
         size_t queue_capacity = 100;                                        ///< 每个订阅者的队列容量

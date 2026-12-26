@@ -1,4 +1,6 @@
 #pragma once
+
+#include "../../config.hpp"
 #include <cstddef>
 #include <vector>
 #include "runtime/memory/memory_token.hpp"
@@ -7,7 +9,7 @@ namespace runtime::memory {
 
 // Arena 作用域分配器：提供批量分配-批量释放的语义
 // 适用于单次推理/训练中频繁分配小对象的场景，避免逐个释放的开销
-class Arena {
+class DSWY_API Arena {
 public:
     // 构造：绑定令牌，指定初始块大小
     Arena(MemoryToken& token, size_t initial_size = 64 * 1024);

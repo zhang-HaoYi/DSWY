@@ -1,4 +1,6 @@
 #pragma once
+
+#include "../../config.hpp"
 #include <cstddef>
 #include <string>
 #include <memory>
@@ -10,7 +12,7 @@ namespace runtime::memory {
 // 内存令牌：绑定模块生命周期，提供预算控制
 // 支持分层创建子令牌
 // 线程安全：所有公开方法都使用互斥锁保护
-class MemoryToken {
+class DSWY_API MemoryToken {
 public:
     // 构造：使用名称和预算创建令牌
     MemoryToken(const char* name, size_t budget);

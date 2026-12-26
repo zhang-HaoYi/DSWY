@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../config.hpp"
+
 #include <cstdint>
 #include <cstddef>
 #include <string>
@@ -45,7 +47,7 @@ struct CrashReport {
 };
 
 /// 访问违例类别转稳定可读名，供报告与断言共用
-const char* access_kind_name(AccessKind kind);
+DSWY_API const char* access_kind_name(AccessKind kind);
 
 /// 由现场原始字段构建报告。VEH 与单元测试共用同一入口，保证字段口径一致。
 /// exception_address 用于解析故障模块与 RVA；栈证据复用 debug::stack_trace。
@@ -59,18 +61,18 @@ CrashReport build_crash_report(std::uint32_t exception_code,
                                const char* scenario);
 
 /// 查询故障地址所在页状态。Windows 走 VirtualQueryEx，POSIX 无等价接口返回 false。
-bool query_fault_page(const void* address, CrashReport& report);
+DSWY_API bool query_fault_page(const void* address, CrashReport& report);
 
 /// 栈内存启发式兜底扫描：从栈指针起读取候选返回地址，挑出落在可执行页的值。
 /// 仅当常规栈回溯无帧时由 build_crash_report 调用，也可单独使用。
-std::string scan_stack_memory(const void* stack_pointer, std::size_t max_words = 160);
+DSWY_API std::string scan_stack_memory(const void* stack_pointer, std::size_t max_words = 160);
 
 /// 可选符号服务器初始化。enable_symbol_server=false 时直接返回 false，不触网。
-bool initialize_symbol_server(const CrashSymbolOptions& options);
+DSWY_API bool initialize_symbol_server(const CrashSymbolOptions& options);
 
 /// 进程内崩溃语境监视器。Windows 挂 VEH，POSIX 挂信号处理器并拦截 __assert_fail。
 /// 处理器保持原崩溃语义（Windows 返回 EXCEPTION_CONTINUE_SEARCH，POSIX 重抛信号），不吞异常。
-class CrashContextMonitor {
+class DSWY_API CrashContextMonitor {
 public:
     explicit CrashContextMonitor(CrashSymbolOptions options = {});
     ~CrashContextMonitor();

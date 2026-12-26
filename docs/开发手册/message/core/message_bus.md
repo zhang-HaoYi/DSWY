@@ -32,7 +32,7 @@
 
 ## 3. 类型定义
 
-### `class message::core::message_bus`（`MYLIB_API`）
+### `class message::core::message_bus`（`DSWY_API`）
 
 `struct config`：
 

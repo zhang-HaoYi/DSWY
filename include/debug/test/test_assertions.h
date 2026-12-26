@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../config.hpp"
+
 /// @file test_assertions.h
 /// @brief 断言宏族与底层实现声明
 
@@ -39,7 +41,7 @@ test_result* current_test_result() noexcept;
 void set_current_test_result(test_result* result) noexcept;
 
 /// @brief 记录一次非致命失败
-void record_failure(const assertion_result& result);
+DSWY_API void record_failure(const assertion_result& result);
 
 /// @brief 记录一次致命失败并抛出 fatal_exception
 [[noreturn]] void record_fatal_failure(const assertion_result& result);

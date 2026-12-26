@@ -25,7 +25,7 @@ namespace message::core {
  *
  * 线程安全：读多写少，使用 shared_mutex。
  */
-class MYLIB_API message_tree {
+class DSWY_API message_tree {
 public:
     using callback_t = std::function<void(const std::string& topic,
                                           const std::string& data)>;

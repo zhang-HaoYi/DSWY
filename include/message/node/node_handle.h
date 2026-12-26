@@ -5,7 +5,9 @@
  * @brief 节点句柄 — ROS 风格核心入口
  */
 
-#ifdef MYLIB_NODE_ENABLED
+#include <debug/debug_config.hpp>
+
+#ifdef DSWY_NODE_ENABLED
 // 网络模块必须在 windows.h 之前引入
 #include "network/core/multicast_discovery.hpp"
 #endif
@@ -54,7 +56,7 @@ enum class node_mode {
  * node->connect_master("127.0.0.1", 11311);
  * @endcode
  */
-class MYLIB_API node_handle {
+class DSWY_API node_handle {
 public:
     ~node_handle();
 
@@ -250,7 +252,7 @@ public:
     int get_port() const;
     bool is_remote() const;
 
-#ifdef MYLIB_NODE_ENABLED
+#ifdef DSWY_NODE_ENABLED
     // ======================== 发现功能 ========================
 
     /**

@@ -1,6 +1,6 @@
 # Runtime 模块 开发者手册
 
-> 版本：v1.3.0 | 最后更新：2026-12-22 | 状态：维护中（线程池计算位图 / 物理核优先定向投递 / 亲和性绑定；CPU 拓扑查询；周期定时采样 periodic_timer；device 侧新增 DXGI 进程内显存枚举、hwinfo 可信静态清单与 additive 环境拦截诊断）
+> 版本：v1.3.1 | 最后更新：2026-12-26 | 状态：维护中（线程池计算位图 / 物理核优先定向投递 / 亲和性绑定；CPU 拓扑查询；周期定时采样 periodic_timer；device 侧新增 DXGI 进程内显存枚举、hwinfo 可信静态清单与 additive 环境拦截诊断）
 
 ## 📖 文档导航
 
@@ -104,22 +104,65 @@ src/runtime/
 ## 🔧 构建配置
 
 ```cmake
-# src/runtime/CMakeLists.txt
+# src/runtime/CMakeLists.txt（三段结构：声明区 -> 别名兼容区 -> 正文合规区）
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/DSWYDebugConfig.cmake")
+
+set(DSWY_RUNTIME_SOURCES
+    runtime.cpp
+    thread_pool.cpp
+    periodic_timer.cpp
+)
+
 add_subdirectory(memory)
 add_subdirectory(device)
 add_subdirectory(registry)
 
-set(MYLIB_RUNTIME_SOURCES
-    runtime.cpp
-    thread_pool.cpp
-)
-
 mylib_add_library(
     NAME runtime
-    SOURCES ${MYLIB_RUNTIME_SOURCES}
+    SOURCES ${DSWY_RUNTIME_SOURCES}
     DEPENDS runtime_memory runtime_device runtime_registry message
 )
+
+# 变量别名向后兼容区
+set(MYLIB_RUNTIME_SOURCES "${DSWY_RUNTIME_SOURCES}")
+add_library(dswy_runtime ALIAS mylib_runtime)
 ```
+
+## 🔗 调试与诊断变量统合（DSWY_*）
+
+按 DSWY 专项基础组件一期整改，本模块调试/诊断变量统一收敛至 debug 层统合入口，CMake 与 C++ 均采用「声明区 -> 变量别名向后兼容区 -> 正文要求合规区」三段结构：
+
+| 层级 | 统合入口 | 职责 |
+|------|----------|------|
+| C++ 宏与环境变量键 | `include/debug/debug_config.hpp` | 声明 `DSWY_*` 规范名与缺省值；派生 `MYLIB_*` / `DEBUG_BUILD_TESTING` 兼容别名；`mylib::debug::env_on` / `env_canonical` 优先取 `DSWY_` 键并回退 `MYLIB_` 键；真值判定统一按 `env_on` 真值表（1/on/enable/true/yes） |
+| CMake 变量 | `cmake/DSWYDebugConfig.cmake` | 由 `MYLIB_*` 派生同名同值 `DSWY_*`；各模块 CMakeLists 顶部按目录深度 include：`src/runtime` 用 `../../cmake/DSWYDebugConfig.cmake`，`src/runtime/<子分支>` 用 `../../../cmake/DSWYDebugConfig.cmake`，`tests/runtime` 用 `../../cmake/DSWYDebugConfig.cmake` |
+
+CMake 源列表与目标别名对照：
+
+| 规范名 | 兼容别名 | 落点 |
+|--------|----------|------|
+| `DSWY_RUNTIME_SOURCES` | `MYLIB_RUNTIME_SOURCES` | `src/runtime/CMakeLists.txt` |
+| `DSWY_DEVICE_SOURCES` / `DSWY_DEVICE_DXGI_LINK` | `MYLIB_DEVICE_SOURCES` / `MYLIB_DEVICE_DXGI_LINK` | `src/runtime/device/CMakeLists.txt` |
+| `DSWY_MEMORY_SOURCES` | `MYLIB_MEMORY_SOURCES` | `src/runtime/memory/CMakeLists.txt` |
+| `DSWY_REGISTRY_SOURCES` | `MYLIB_REGISTRY_SOURCES` | `src/runtime/registry/CMakeLists.txt` |
+| `dswy_runtime` / `dswy_runtime_device` / `dswy_runtime_memory` / `dswy_runtime_registry` | `mylib_runtime` / `mylib_runtime_device` / `mylib_runtime_memory` / `mylib_runtime_registry` | 各模块目标 ALIAS；链接处须先 `get_target_property(<var> <alias> ALIASED_TARGET)` 解析真实目标名 |
+
+诊断环境变量键（正文仅用 `DSWY_*`，旧键由 `include/debug/env.hpp` 自动回退）：
+
+| 规范键 | 兼容旧键 | 用途 |
+|--------|----------|------|
+| `DSWY_THREAD_POOL_LOG` | `MYLIB_THREAD_POOL_LOG` | 每任务执行日志开关（`1`/`true` 开启，默认关闭） |
+| `DSWY_POOL_FORCE_TOPOLOGY` | `MYLIB_POOL_FORCE_TOPOLOGY` | 退化路径测试注入（`invalid`/`heterogeneous`） |
+| `DSWY_POOL_FORCE_BIND_FAIL` | `MYLIB_POOL_FORCE_BIND_FAIL` | 绑定失败测试注入（`all`/`first`，兼容旧值 `1`） |
+| `DSWY_BENCH_PROBE` | `MYLIB_BENCH_PROBE` | 线程池基准每任务探针开关（`0`/`false` 关闭） |
+| `DSWY_BENCH_GIT_HEAD` | `MYLIB_BENCH_GIT_HEAD` | 基准输出 HEAD 覆盖 |
+| `DSWY_T4_DUMP_INVENTORY` | `MYLIB_T4_DUMP_INVENTORY` | `test_device` 真机静态清单读数打印 |
+
+架构条件宏与测试聚合：
+
+- `src/runtime/device/cpu_info.cpp` 不再散落 `#define MYLIB_DEVICE_X86` / `#define MYLIB_DEVICE_ARM`，改由 `include/debug/debug_config.hpp` 统一声明 `DSWY_DEVICE_X86` / `DSWY_DEVICE_ARM`（按编译器预定义宏自动探测并派生旧名别名）。
+- `tests/runtime/CMakeLists.txt` 新增 `test_runtime` 聚合目标（STANDARDS §4.6），覆盖本目录 21 个 `test_*` 目标，不含 `bench_thread_pool` 基准；原单测目标 `test_runtime` 已改名 `test_runtime_entry`（CTest 同名，源文件仍为 `tests/runtime/test_runtime.cpp`）。
+- 回归方式：Release 配置下构建 `test_runtime` 聚合目标，再以 CTest 正则筛选本目录 21 个用例执行。
 
 ## 🎯 能力矩阵
 
@@ -133,7 +176,7 @@ mylib_add_library(
 | 计算位图（物理核优先） | ✅ | compute_bitmap：lp_order 物理核优先序 + lp_class；16C32T 即 0,2,…,30,1,3,…,31 |
 | 核心线程亲和性绑定 | ✅ | 核心线程 i 绑定 lp_order[i]（Windows SetThreadGroupAffinity 单 LP）；任一持久失败整机回退 |
 | 三层定向投递 | ✅ | 物理核空闲 → SMT 兄弟空闲 → 共享溢出 FIFO；提交不阻塞、不拒绝（关闭期除外） |
-| 每任务日志开关 | ✅ | MYLIB_THREAD_POOL_LOG=1/true 恢复；默认关闭，初始化/关闭/异常日志保留 |
+| 每任务日志开关 | ✅ | DSWY_THREAD_POOL_LOG=1/true 恢复（旧键 MYLIB_THREAD_POOL_LOG 兼容）；默认关闭，初始化/关闭/异常日志保留 |
 | CPU 拓扑查询 | ✅ | cpu_topology：LP→物理核 / 处理器组 / NUMA / EfficiencyClass，进程内缓存 + 单源逻辑线程数 |
 | 非 Windows 拓扑与绑定 | 🟡 | 接口保留、valid=false 走旧路径；Linux/macOS 实现为 TODO |
 | 内存预算控制 | ✅ | MemoryToken 分层预算管理 |
@@ -162,6 +205,7 @@ mylib_add_library(
 
 | 版本 | 日期 | 主要变更 |
 |------|------|----------|
+| v1.3.1 | 2026-12-26 | 调试与诊断变量统合到 `include/debug/debug_config.hpp` 与 `cmake/DSWYDebugConfig.cmake`；CMake 源列表、DXGI 条件与设备架构宏统一 `DSWY_*` 规范名并保留 `MYLIB_*` 兼容别名；环境变量读取改走 `mylib::debug::env_on` / `env_canonical`；新增 `test_runtime` 聚合目标，单测 `test_runtime` 更名 `test_runtime_entry` |
 | v1.2.0 | 2026-11-04 | 线程池：新增计算位图 `compute_bitmap`（物理核优先 `lp_order`）、核心线程单 LP 亲和性绑定（Windows）、三层定向投递 + 共享溢出 FIFO、退化路径（拓扑无效/异构/关闭亲和性/任一绑定持久失败）；`init` 追加 `enable_affinity` 参数、无参默认值改为单源 `logical_thread_count()` 并夹紧 + warn、`max_threads=0` 改为按夹紧后 core 推导；每任务日志默认关闭（`MYLIB_THREAD_POOL_LOG`）；device：新增 `cpu_topology`（`query_topology()` / `logical_thread_count()`）并修复 Linux `physical_cores` 恒 1 的解析 bug |
 | v1.1.0 | 2026-08-29 | 新增 device（设备能力检测）与 registry（通用注册表）两个子模块；CMake 集成与导出目标；安装规则更新 |
 | v1.0.0 | 2026-07-26 | 初始发布：内存池 + 线程池统一架构 |

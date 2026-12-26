@@ -32,7 +32,7 @@
 
 ## 3. 类型定义
 
-### `class MYLIB_API intra_process_transport : public transport`
+### `class DSWY_API intra_process_transport : public transport`
 
 私有成员：`own_subs_`（`id → pattern`）、`services_`（`name → handler`）、`running_`（atomic）。MSVC 下 `#pragma warning(disable: 4251)` 抑制 STL 成员导出告警。
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../config.hpp"
+
 /// @file test_case.h
 /// @brief 测试用例基类与自动注册表
 
@@ -10,7 +12,7 @@
 namespace debug::test {
 
 /// @brief 测试用例基类
-class test_case {
+class DSWY_API test_case {
 public:
     virtual ~test_case() = default;
 
@@ -38,7 +40,7 @@ struct test_info {
 };
 
 /// @brief 测试注册表（单例）
-class test_registry {
+class DSWY_API test_registry {
 public:
     static test_registry& instance();
 

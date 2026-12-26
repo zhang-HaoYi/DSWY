@@ -15,7 +15,7 @@
 
 ## 1. 模块定位
 
-- 职责边界：零自有符号的聚合头；引入哪些子头由 `MYLIB_NODE_ENABLED` 决定。
+- 职责边界：零自有符号的聚合头；引入哪些子头由 `DSWY_NODE_ENABLED` 决定。
 
 ## 2. 引入方式与依赖
 
@@ -24,6 +24,8 @@
 ```
 
 内部引入树：
+
+条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范别名为 dswy_message_node。
 
 ```text
 node/network_module.h
@@ -34,7 +36,7 @@ node/network_module.h
 ├── publisher.h / subscriber.h     — JSON 收发
 ├── service_server.h / service_client.h — RPC
 ├── node_handle.h                  — 节点句柄
-└── #ifdef MYLIB_NODE_ENABLED
+└── #ifdef DSWY_NODE_ENABLED
     ├── http_transport.h           — 跨进程 HTTP（含 network/api/http_server|client）
     └── node_master.h              — Master 注册中心
 ```
@@ -57,7 +59,7 @@ node/network_module.h
 
 | 事项 | 事实 |
 |---|---|
-| `MYLIB_NODE_ENABLED` 未定义 | `http_transport.h`/`node_master.h` 不引入；`node_handle` 退化为同进程模式（见 [node_handle.md §5](./node_handle.md)） |
+| `DSWY_NODE_ENABLED` 未定义 | `http_transport.h`/`node_master.h` 不引入；`node_handle` 退化为同进程模式（见 [node_handle.md §5](./node_handle.md)） |
 | 该宏来源 | `src/message/node/CMakeLists.txt` 对 `mylib_message_node` **PUBLIC** 定义，链接该目标即自动生效 |
 | `typed_*` 头 | 不经本聚合头引入，用到类型化载荷时单独引 `typed_endpoint.h`（`node_handle.h` 内部已连带） |
 
@@ -76,4 +78,4 @@ int main() {
 ## 6. 常见问题
 
 **为什么引了 `network_module.h` 还是没有 `http_transport`？**
-结论：`http_transport.h`/`node_master.h` 只在 `MYLIB_NODE_ENABLED` 下引入；该宏由 `mylib_message_node` 目标公开定义，需链接该库（nlohmann_json 存在时才生成）。
+结论：`http_transport.h`/`node_master.h` 只在 `DSWY_NODE_ENABLED` 下引入；该宏由 `mylib_message_node` 目标公开定义，需链接该库（nlohmann_json 存在时才生成）。

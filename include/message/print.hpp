@@ -33,7 +33,7 @@
 namespace MES {
 
     namespace detail {
-        MYLIB_API std::filesystem::path get_executable_path();
+        DSWY_API std::filesystem::path get_executable_path();
     }
 
     enum print_type {
@@ -44,20 +44,20 @@ namespace MES {
     };
 
     // 仅对外暴露这两个接口，干净利落
-    MYLIB_API bool get_log_enable();
-    MYLIB_API void set_log_enable(bool enable);
-    MYLIB_API bool& get_thread_id_enable();
-    MYLIB_API bool& get_is_TTY();
-    MYLIB_API uint64_t& get_count();
-    MYLIB_API uint64_t& get_cursor_pos();
+    DSWY_API bool get_log_enable();
+    DSWY_API void set_log_enable(bool enable);
+    DSWY_API bool& get_thread_id_enable();
+    DSWY_API bool& get_is_TTY();
+    DSWY_API uint64_t& get_count();
+    DSWY_API uint64_t& get_cursor_pos();
 
-    MYLIB_API void set_output_callback(std::function<void(MES::print_type, const std::string&)> callback);
-    MYLIB_API std::function<void(MES::print_type, const std::string&)>& get_output_callback();
+    DSWY_API void set_output_callback(std::function<void(MES::print_type, const std::string&)> callback);
+    DSWY_API std::function<void(MES::print_type, const std::string&)>& get_output_callback();
 
-    MYLIB_API std::string get_type_string(print_type type);
-    MYLIB_API print_type string_to_type(const std::string& str);
+    DSWY_API std::string get_type_string(print_type type);
+    DSWY_API print_type string_to_type(const std::string& str);
 
-    class MYLIB_API LogFileManager {
+    class DSWY_API LogFileManager {
     public:
         explicit LogFileManager(const log_archive_config& config = log_archive_config::default_config());
         ~LogFileManager();
@@ -128,17 +128,17 @@ namespace MES {
         void close_expired_handles();
     };
 
-    MYLIB_API LogFileManager& get_log_file_manager();
+    DSWY_API LogFileManager& get_log_file_manager();
 
-    MYLIB_API void init_log_manager(const log_archive_config& config = log_archive_config::default_config());
+    DSWY_API void init_log_manager(const log_archive_config& config = log_archive_config::default_config());
 
-    MYLIB_API void make_print_string(print_type type, std::string& out_str, std::ostringstream& oss);
+    DSWY_API void make_print_string(print_type type, std::string& out_str, std::ostringstream& oss);
 
 }  // namespace MES
 
-MYLIB_API unsigned int print(MES::print_type type, std::string str, bool is_internal = false);
-MYLIB_API unsigned int print_at(unsigned int row, MES::print_type type, std::string str, bool is_internal = false);
-MYLIB_API std::string input(std::string prompt = "");
+DSWY_API unsigned int print(MES::print_type type, std::string str, bool is_internal = false);
+DSWY_API unsigned int print_at(unsigned int row, MES::print_type type, std::string str, bool is_internal = false);
+DSWY_API std::string input(std::string prompt = "");
 
 // ==================== input 模板重载（支持 {} 格式化和类型转换） ====================
 

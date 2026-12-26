@@ -49,7 +49,7 @@ DEBUG_TEST(device_probe, nvidia_smi_probe_query_safe) {
 // 测试：系统内存可用量查询（Windows 经 GlobalMemoryStatusEx）
 DEBUG_TEST(device_probe, memory_usage_query) {
     memory_usage usage = query_memory_usage();
-#ifdef MYLIB_PLATFORM_WINDOWS
+#if defined(_WIN32)
     DEBUG_EXPECT_TRUE(usage.valid);
     DEBUG_EXPECT_TRUE(usage.total_bytes > 0);
     DEBUG_EXPECT_TRUE(usage.available_bytes > 0);

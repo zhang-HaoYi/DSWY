@@ -42,7 +42,7 @@ enum class consumer_mode {
  * 线程安全：push/pop 可跨线程调用。
  */
 template<typename MsgT = std::string>
-class MYLIB_API message_queue {
+class DSWY_API message_queue {
 public:
     struct config {
         size_t capacity = 100;                              ///< 队列容量

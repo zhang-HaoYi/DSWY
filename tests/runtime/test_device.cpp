@@ -1,7 +1,21 @@
 // tests/test_device.cpp - device 设备能力检测模块测试
-#include "debug/test.hpp"
 #include "runtime/device/device.hpp"
 #include "runtime/device/hwinfo_snapshot.hpp"
+
+// ------------------------------------------------------------------------------
+// 头文件声明区（DSWY_T4_DUMP_INVENTORY 由 debug/debug_config.hpp 统一声明）
+// ------------------------------------------------------------------------------
+#include "debug/debug_config.hpp"
+#include "debug/env.hpp"
+#include "debug/test.hpp"
+
+// ------------------------------------------------------------------------------
+// 变量别名向后兼容区（旧键 MYLIB_T4_DUMP_INVENTORY 由 env.hpp 自动回退）
+// ------------------------------------------------------------------------------
+
+// ------------------------------------------------------------------------------
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ------------------------------------------------------------------------------
 
 #include <chrono>
 #include <cstddef>
@@ -319,7 +333,7 @@ DEBUG_TEST(device, static_inventory_battery_inaccurate_marker) {
 #endif
 }
 
-// T4 静态清单：真机取数旁证；设置 MYLIB_T4_DUMP_INVENTORY=1 时打印读数供对照表取证
+// T4 静态清单：真机取数旁证；设置 DSWY_T4_DUMP_INVENTORY=1 时打印读数供对照表取证
 DEBUG_TEST(device, static_inventory_real_machine) {
     const auto info = query_device();
     const auto& inv = info.inventory_;
@@ -331,7 +345,7 @@ DEBUG_TEST(device, static_inventory_real_machine) {
         DEBUG_EXPECT_FALSE(b.data_accurate_);
     }
 
-    if (std::getenv("MYLIB_T4_DUMP_INVENTORY") != nullptr) {
+    if (mylib::debug::env_on(DSWY_T4_DUMP_INVENTORY)) {
         std::cout << "[t4-inventory] valid=" << inv.valid_
                   << " mainboard=" << inv.mainboard_.vendor_ << ":" << inv.mainboard_.model_ << "\n";
         for (const auto& d : inv.disks_) {

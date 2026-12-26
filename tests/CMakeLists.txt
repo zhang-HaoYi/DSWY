@@ -207,6 +207,8 @@ add_subdirectory(cv)
 add_subdirectory(mycloud)
 add_subdirectory(ling_shu)
 add_subdirectory(core)
+add_subdirectory(id)
+add_subdirectory(file)
 add_subdirectory(misc)
 add_subdirectory(debug)   # debug 分支测试（tests/debug/，聚合目标 test_debug）
 add_subdirectory(engine)

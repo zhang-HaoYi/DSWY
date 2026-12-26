@@ -5,7 +5,7 @@
 
 #include "runtime/device/memory_info.hpp"
 
-#ifdef MYLIB_PLATFORM_WINDOWS
+#if defined(_WIN32)
   #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
   #endif
@@ -16,7 +16,7 @@ namespace runtime::device {
 
 memory_usage query_memory_usage() {
     memory_usage usage;
-#ifdef MYLIB_PLATFORM_WINDOWS
+#if defined(_WIN32)
     MEMORYSTATUSEX status;
     status.dwLength = sizeof(status);
     if (GlobalMemoryStatusEx(&status)) {

@@ -1,5 +1,7 @@
 # ID 唯一标识符模块
 
+> 开发手册：[docs/开发手册/id/README.md](../../docs/开发手册/id/README.md)（分支总览）与 [docs/开发手册/id/uid.md](../../docs/开发手册/id/uid.md)（include/id/uid.hpp 分册）；本文件为头文件目录历史说明，以手册树为准。
+
 ## 模块概述
 
 ID 模块提供唯一标识符（UID）生成与管理功能。采用单例模式管理 UID 的分配与回收，支持通过 UUID 字符串创建对应的唯一数字 ID，并自动复用已释放的 ID 以优化资源利用。
@@ -181,7 +183,7 @@ int main() {
 
 ```
 id/uid.hpp
-├── config.hpp        # 项目配置，MYLIB_API 宏定义
+├── config.hpp        # 项目配置，DSWY_API 宏定义
 ├── <string>          # 字符串支持
 ├── <cstdint>         # 整数类型定义
 ├── <cstddef>         # std::size_t（token 规格常量）
@@ -200,6 +202,18 @@ src/id/uid.cpp
 ├── <windows.h> <bcrypt.h>   # 仅 Windows：BCryptGenRandom（首选熵源）
 │                             # 以 #pragma comment(lib, "bcrypt.lib") 引入链接依赖，无需改 CMake
 ```
+
+---
+
+## 构建与测试
+
+| 项 | 说明 |
+|---|---|
+| 构建目标 | mylib_id，规范别名 dswy_id |
+| 统合入口 | cmake/DSWYDebugConfig.cmake；C++ 侧条件变量见 include/debug/debug_config.hpp |
+| 导出宏兼容 | DSWY_ID_COMPILE_DEFS（别名 MYLIB_ID_COMPILE_DEFS）统一登记 MYLIB_EXPORTS 与 DSWY_EXPORTS；include/config.hpp 以 DSWY_API 为规范导出宏（兼容别名 MYLIB_API），静态构建优先 |
+| 测试目标 | test_id（tests/id/CMakeLists.txt，源文件 tests/id/test_id.cpp），使用 debug::test 框架；既是 id 模块唯一单测目标，也是模块级总编译目标，输出 build/tests/<配置>/id/test_id.exe |
+| 测试覆盖 | UID 创建与递增、引用计数、UID 复用、自动生成与设置、比较与赋值、多线程安全、流输出、sk-32 token 格式与恒定时间比较，共 9 个用例 |
 
 ---
 

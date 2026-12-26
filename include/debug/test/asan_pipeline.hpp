@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file asan_pipeline.hpp
-/// @brief ASAN 自拉起管道（仅 MYLIB_ENABLE_ASAN=ON 时由 mylib_debug_test_asan 实现）
+/// @brief ASAN 自拉起管道（仅 DSWY_ENABLE_ASAN=ON 时由 dswy_debug_test_asan 实现）
 
 #include <string>
 #include <vector>

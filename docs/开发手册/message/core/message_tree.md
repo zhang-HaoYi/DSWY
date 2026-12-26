@@ -28,7 +28,7 @@
 #include "message/core/message_tree.h"
 ```
 
-内部引入：`../../config.hpp`（`MYLIB_API`）与 `<string>/<functional>/<memory>/<vector>/<unordered_map>/<mutex>/<shared_mutex>/<cstdint>`。链接 `message` 基础库（实现于 `src/message/core/message_tree.cpp`）。
+内部引入：`../../config.hpp`（`DSWY_API`）与 `<string>/<functional>/<memory>/<vector>/<unordered_map>/<mutex>/<shared_mutex>/<cstdint>`。链接 `message` 基础库（实现于 `src/message/core/message_tree.cpp`）。
 
 ## 3. 类型定义
 

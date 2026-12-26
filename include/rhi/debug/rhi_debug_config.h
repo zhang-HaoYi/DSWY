@@ -97,6 +97,7 @@
 #  include <string>
 #  include <string_view>
 
+#  include "../../debug/debug_config.hpp"
 #  include "../../debug/env.hpp"
 #  include "../../message/print.hpp"
 #endif
@@ -120,11 +121,11 @@ enum class debug_level {
 };
 
 #if RHI_DEBUG_ENABLE
-// ── 运行期日志级别 env（T3）：MYLIB_DEBUG_LOG_LEVEL ─────────────────────────
+// ── 运行期日志级别 env（T3）：DSWY_DEBUG_LOG_LEVEL（兼容旧键 MYLIB_DEBUG_LOG_LEVEL） ──
 // 补齐「运行期级别无 env 通道」缺口：统一走 mylib::debug::env_canonical 解析，
 // 取值 none/error/warning/info/verbose/all；非法或未设置回退开启态缺省 info。
 inline debug_level debug_level_from_env() {
-    const std::string value = mylib::debug::env_canonical("MYLIB_DEBUG_LOG_LEVEL");
+    const std::string value = mylib::debug::env_canonical(DSWY_DEBUG_LOG_LEVEL);
     if (value == "none") return debug_level::none;
     if (value == "error") return debug_level::error;
     if (value == "warning" || value == "warn") return debug_level::warning;

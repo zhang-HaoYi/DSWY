@@ -1,11 +1,13 @@
 #pragma once
+
+#include "../config.hpp"
 #include "runtime/runtime_config.hpp"
 #include "runtime/memory/memory_allocator.hpp"
 
 namespace runtime {
 
 // Runtime 统一入口：协调线程池和内存池的初始化/关闭
-class Runtime {
+class DSWY_API Runtime {
 public:
     // 一站式初始化
     static void init(const RuntimeConfig& config = {});

@@ -1,3 +1,5 @@
+#include <debug/debug_config.hpp>
+#include <debug/env.hpp>
 #include <debug/test.hpp>
 #include <debug/test/asan_pipeline.hpp>
 #include <debug/test/test_runner.h>
@@ -41,7 +43,7 @@ DEBUG_TEST(asan_pipeline, directive_parse_from_init) {
 }
 
 DEBUG_TEST(asan_pipeline, report_detection) {
-#ifdef MYLIB_ASAN_ACTIVE
+#if DSWY_ASAN_ACTIVE
     DEBUG_EXPECT_TRUE(debug::test::asan_contains_report(
         "==123==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1234"));
     DEBUG_EXPECT_TRUE(debug::test::asan_contains_report(
@@ -52,25 +54,25 @@ DEBUG_TEST(asan_pipeline, report_detection) {
 }
 
 DEBUG_TEST(asan_pipeline, injected_fault_detection) {
-#ifdef MYLIB_ASAN_ACTIVE
+#if DSWY_ASAN_ACTIVE
     // 由 CTest 的 test_asan_pipeline_injected 用例打开门控，避免普通运行递归自拉起。
-    const char* gate = std::getenv("MYLIB_ASAN_PIPELINE_TEST_LIVE");
-    if (gate == nullptr || std::strcmp(gate, "1") != 0) {
+    std::string gate;
+    if (!mylib::debug::env_on(DSWY_ASAN_PIPELINE_TEST_LIVE, gate) || gate != "1") {
         return;
     }
-    set_test_env("MYLIB_ASAN_PIPELINE_TEST_LIVE", "0");
+    set_test_env(DSWY_ASAN_PIPELINE_TEST_LIVE, "0");
     DEBUG_EXPECT_TRUE(debug::test::asan_pipeline_installed());
 
-    set_test_env("MYLIB_ASAN_TEST_INJECT_REPORT", "0");
+    set_test_env(DSWY_ASAN_TEST_INJECT_REPORT, "0");
     const int clean_rc = debug::test::asan_run_parent_pipeline(
         "test_asan_pipeline", {"--debug_filter=asan_pipeline.directive_parse_from_init"});
     DEBUG_EXPECT_EQ(clean_rc, 0);
 
-    set_test_env("MYLIB_ASAN_TEST_INJECT_REPORT", "1");
+    set_test_env(DSWY_ASAN_TEST_INJECT_REPORT, "1");
     const int injected_rc = debug::test::asan_run_parent_pipeline(
         "test_asan_pipeline", {"--debug_filter=asan_pipeline.directive_parse_from_init"});
     DEBUG_EXPECT_EQ(injected_rc, 1);
-    set_test_env("MYLIB_ASAN_TEST_INJECT_REPORT", "0");
+    set_test_env(DSWY_ASAN_TEST_INJECT_REPORT, "0");
 #endif
 }
 

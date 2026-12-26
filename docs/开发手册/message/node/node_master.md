@@ -1,6 +1,6 @@
 # node_master 模块手册
 
-> 模块文件：`include/message/node/node_master.h`（声明）+ `src/message/node/node_master.cpp`（实现，Pimpl，整文件包在 `#ifdef MYLIB_NODE_ENABLED`）
+> 模块文件：`include/message/node/node_master.h`（声明）+ `src/message/node/node_master.cpp`（实现，Pimpl，整文件包在 `#ifdef DSWY_NODE_ENABLED`）
 > 职责：Master 注册中心——节点/主题/服务/订阅的注册发现 REST API（仿 ROS Master），订阅条目带 15 s 心跳 TTL。
 > 相关：[README.md](../README.md) · [node/http_transport.md](./http_transport.md)（订阅注册/扇出消费方）· [node/node_handle.md](./node_handle.md)（`connect_master`）
 
@@ -25,10 +25,12 @@
 ## 2. 引入方式与依赖
 
 ```cpp
-#include "message/node/node_master.h"   // 需 MYLIB_NODE_ENABLED
+#include "message/node/node_master.h"   // 需 DSWY_NODE_ENABLED
 ```
 
 内部引入：`network/api/http_server.hpp`（**必须在 windows.h 之前**）、`message_base.h`、`<string>/<vector>/<unordered_map>/<mutex>/<memory>/<atomic>/<thread>/<functional>`、`../../config.hpp`。实现另引 `network/network.hpp`、`nlohmann/json.hpp`、`<iostream>/<chrono>/<algorithm>`。链接 `mylib_message_node`。
+
+条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范别名为 dswy_message_node。
 
 ## 3. 类型定义
 

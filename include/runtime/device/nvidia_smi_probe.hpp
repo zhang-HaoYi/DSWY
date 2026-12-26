@@ -26,7 +26,7 @@ namespace runtime::device {
 //   --query-gpu=name,vendor,memory.total,memory.used,memory.free
 //   --format=csv,noheader,nounits
 // 显存容量以 MiB 返回，解析后换算为字节填入 gpu_info.vram_bytes。
-class MYLIB_API NvidiaSmiProbe : public GpuProbe {
+class DSWY_API NvidiaSmiProbe : public GpuProbe {
 public:
     // 执行 nvidia-smi 子进程并解析其 CSV 输出；失败或不可用时返回空列表。
     std::vector<gpu_info> query() const override;

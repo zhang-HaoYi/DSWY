@@ -20,7 +20,7 @@
 // ============================================================
 //  Windows 实现：Shell_NotifyIconW
 // ============================================================
-#if defined(MYLIB_PLATFORM_WINDOWS)
+#if defined(DSWY_PLATFORM_WINDOWS)
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -131,7 +131,7 @@ namespace {
 // ============================================================
 //  Linux 实现：notify-send
 // ============================================================
-#elif defined(MYLIB_PLATFORM_LINUX)
+#elif defined(DSWY_PLATFORM_LINUX)
 
 #include <cstdlib>
 
@@ -198,7 +198,7 @@ namespace {
 // ============================================================
 //  macOS 实现：osascript
 // ============================================================
-#elif defined(MYLIB_PLATFORM_MACOS)
+#elif defined(DSWY_PLATFORM_MACOS)
 
 #include <cstdlib>
 
@@ -276,13 +276,13 @@ namespace MES {
     // ---- 平台查询 ----
 
     bool notification_manager::is_available() noexcept {
-#if defined(MYLIB_PLATFORM_WINDOWS)
+#if defined(DSWY_PLATFORM_WINDOWS)
         return true;  // Shell_NotifyIconW 在所有 Windows 版本上可用
-#elif defined(MYLIB_PLATFORM_LINUX)
+#elif defined(DSWY_PLATFORM_LINUX)
         // 简单探查 notify-send 是否在 PATH 中
         int ret = std::system("which notify-send > /dev/null 2>&1");
         return ret == 0;
-#elif defined(MYLIB_PLATFORM_MACOS)
+#elif defined(DSWY_PLATFORM_MACOS)
         return true;  // osascript 在所有 macOS 系统上可用
 #else
         return false;
@@ -290,11 +290,11 @@ namespace MES {
     }
 
     std::string_view notification_manager::backend_name() noexcept {
-#if defined(MYLIB_PLATFORM_WINDOWS)
+#if defined(DSWY_PLATFORM_WINDOWS)
         return "Shell_NotifyIconW";
-#elif defined(MYLIB_PLATFORM_LINUX)
+#elif defined(DSWY_PLATFORM_LINUX)
         return "notify-send";
-#elif defined(MYLIB_PLATFORM_MACOS)
+#elif defined(DSWY_PLATFORM_MACOS)
         return "osascript";
 #else
         return "unsupported";
@@ -306,14 +306,14 @@ namespace MES {
     bool notification_manager::notify(const notification_config& config) {
         if (silent_) return false;
 
-#if defined(MYLIB_PLATFORM_WINDOWS)
+#if defined(DSWY_PLATFORM_WINDOWS)
         // Windows 需在后台线程运行消息循环
         std::thread t(show_notification_windows, config);
         t.detach();
         return true;
-#elif defined(MYLIB_PLATFORM_LINUX)
+#elif defined(DSWY_PLATFORM_LINUX)
         return show_notification_linux(config);
-#elif defined(MYLIB_PLATFORM_MACOS)
+#elif defined(DSWY_PLATFORM_MACOS)
         return show_notification_macos(config);
 #else
         return show_notification_unsupported(config);

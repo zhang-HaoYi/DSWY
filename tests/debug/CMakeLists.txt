@@ -9,13 +9,19 @@
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
+# CMake 变量声明区（DSWY_* 规范名统一入口）
+# ------------------------------------------------------------------------------
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/DSWYDebugConfig.cmake")
+
+# ------------------------------------------------------------------------------
 # 统一输出至 build/tests/<构建类型>/debug
 # ------------------------------------------------------------------------------
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/debug")
 
 # ------------------------------------------------------------------------------
-# 测试目标（每个 test_*.cpp 一个目标并注册 CTest，STANDARDS §4.5）
+# 正文要求合规区（仅使用 DSWY_* 变量与 dswy_* 目标名）
 # ------------------------------------------------------------------------------
+# 测试目标（每个 test_*.cpp 一个目标并注册 CTest，STANDARDS §4.5）
 # 框架自身样例：断言 / 夹具 / 异常 / 死亡测试（迁移自 tests/misc/）
 mylib_add_simple_test(test_debug_test_sample debug_test)
 
@@ -31,11 +37,11 @@ mylib_add_simple_test(test_joint_debug_layer rhi debug_test ai_neural_network_v3
 
 # T6 ASAN 自拉起管道：指令解析与报告检测两态可执行，ProcessPipe 自拉起仅开态运行
 mylib_add_simple_test(test_asan_pipeline debug_test)
-if(TARGET mylib_debug_test_asan)
+if(TARGET dswy_debug_test_asan)
     add_test(NAME test_asan_pipeline_injected
              COMMAND test_asan_pipeline --debug_filter=asan_pipeline.injected_fault_detection)
     set_tests_properties(test_asan_pipeline_injected PROPERTIES
-        ENVIRONMENT "MYLIB_ASAN_PIPELINE_TEST_LIVE=1")
+        ENVIRONMENT "DSWY_ASAN_PIPELINE_TEST_LIVE=1")
 endif()
 
 # ------------------------------------------------------------------------------

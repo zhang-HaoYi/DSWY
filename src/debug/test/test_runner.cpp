@@ -1,3 +1,4 @@
+#include <debug/debug_config.hpp>
 #include <debug/test/test_runner.h>
 #include <debug/test/test_assertions.h>
 #include <debug/test/test_case.h>
@@ -172,7 +173,7 @@ void run_test_with_signal(test_case* tc, test_result& result) {
 
 #endif
 
-// ── ASAN 自拉起管道状态（仅 MYLIB_ASAN_ACTIVE 启用态消费） ──
+// ── ASAN 自拉起管道状态（仅 DSWY_ASAN_ACTIVE 启用态消费） ──
 // 供父实例拉起钩子取用：init() 保存解析后的配置、透传参数与自身项目名。
 runner_config g_init_config;
 std::vector<std::string> g_asan_child_args;
@@ -255,9 +256,9 @@ int run_all_tests() {
 }
 
 int run_all_tests(const runner_config& config) {
-#ifdef MYLIB_ASAN_ACTIVE
+#if DSWY_ASAN_ACTIVE
     // ASAN 启用态：未收到 ASAN-TEST-<测试项目> 指令的实例作为父实例，
-    // 经独立目标 mylib_debug_test_asan 注册的钩子拉起自身并解析子进程 stderr；
+    // 经独立目标 dswy_debug_test_asan 注册的钩子拉起自身并解析子进程 stderr；
     // 收到指令的子实例走原有测试执行逻辑。关闭态本段完全不编译。
     const bool asan_child = !config.asan_test_target.empty() ||
                             !g_init_config.asan_test_target.empty();

@@ -432,6 +432,7 @@ int main() {
 3. **线程安全**：占位符注册表和替换操作均使用互斥锁保护
 4. **平台支持**：内置占位符在 Windows/Linux/macOS 均可用
 5. **C++20 要求**：模板使用 `if constexpr` 和折叠表达式，需 C++17 以上
+6. **条件变量统合**：node 侧源码统一引入 <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED / DSWY_HAS_HTTPLIB（MYLIB_* 别名双向兼容）；CMake 侧三段结构统一引入 cmake/DSWYDebugConfig.cmake，目标规范别名 dswy_message / dswy_message_node，测试聚合目标 test_message（基础单测为 test_message_basic），详见 docs/开发手册/message/README.md §9
 
 ---
 

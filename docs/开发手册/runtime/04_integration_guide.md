@@ -42,7 +42,7 @@ auto token = pool.submit([] { return 42; });
 ```cpp
 #include "runtime/thread_pool.hpp"
 
-auto& pool = runtime::thread::get_pool();
+auto& pool = runtime::get_pool();
 pool.init(4);
 auto token = pool.submit([] { return 42; });
 ```
@@ -50,7 +50,7 @@ auto token = pool.submit([] { return 42; });
 **迁移步骤：**
 
 1. 头文件：`#include "thread/pool.hpp"` → `#include "runtime/thread_pool.hpp"`
-2. 命名空间：`thread::thread_pool` → `runtime::thread::thread_pool`
+2. 命名空间：`thread::thread_pool` → `runtime::thread_pool`
 3. 便捷函数：`thread::get_pool()` → `runtime::get_pool()`
 
 ### CMake 依赖迁移
@@ -146,6 +146,41 @@ int main(int argc, char** argv) {
 ```cmake
 mylib_add_simple_test(test_my_module runtime debug_test)
 ```
+
+## DSWY_* 统合变量与兼容别名（基础组件一期）
+
+本模块调试与诊断相关变量统一由 debug 层统合，CMake 与 C++ 源码均按三段结构组织（声明区 -> 变量别名向后兼容区 -> 正文要求合规区）；正文只使用 `DSWY_*`，旧名通过兼容别名与环境变量回退保持逐位兼容。
+
+| 统合入口 | 包含位置 | 说明 |
+|----------|----------|------|
+| `cmake/DSWYDebugConfig.cmake` | `src/runtime/CMakeLists.txt` 用 `../../cmake/DSWYDebugConfig.cmake`；`src/runtime/memory`、`device`、`registry` 用 `../../../cmake/DSWYDebugConfig.cmake`；`tests/runtime/CMakeLists.txt` 用 `../../cmake/DSWYDebugConfig.cmake` | 由 `MYLIB_*` 派生同名同值 `DSWY_*`；`include_guard(DIRECTORY)` 保证幂等 |
+| `include/debug/debug_config.hpp` | `src/runtime/thread_pool.cpp`、`src/runtime/device/cpu_info.cpp`、`tests/runtime/test_thread_pool_affinity.cpp`、`test_device.cpp`、`bench_thread_pool.cpp` | 声明 `DSWY_*` 宏与环境变量键，并派生 `MYLIB_*` 兼容别名 |
+
+| CMake 规范变量 | 兼容别名 | 目标 ALIAS |
+|----------------|----------|------------|
+| `DSWY_RUNTIME_SOURCES` | `MYLIB_RUNTIME_SOURCES` | `dswy_runtime` → `mylib_runtime` |
+| `DSWY_DEVICE_SOURCES` / `DSWY_DEVICE_DXGI_LINK` | `MYLIB_DEVICE_SOURCES` / `MYLIB_DEVICE_DXGI_LINK` | `dswy_runtime_device` → `mylib_runtime_device` |
+| `DSWY_MEMORY_SOURCES` | `MYLIB_MEMORY_SOURCES` | `dswy_runtime_memory` → `mylib_runtime_memory` |
+| `DSWY_REGISTRY_SOURCES` | `MYLIB_REGISTRY_SOURCES` | `dswy_runtime_registry` → `mylib_runtime_registry` |
+
+链接 ALIAS 名时须先 `get_target_property(<var> <alias> ALIASED_TARGET)` 解析真实目标名；根 CMakeLists.txt 在 WIN32 下包装的 `target_link_libraries` 不接受 ALIAS 名。DXGI 系统库链接条件由 `DSWY_DEVICE_DXGI_LINK` 控制（声明区按 `WIN32` 赋值，别名区同步 `MYLIB_DEVICE_DXGI_LINK`）。CPU 架构宏 `DSWY_DEVICE_X86` / `DSWY_DEVICE_ARM` 统一由 `include/debug/debug_config.hpp` 声明并派生旧名别名，`src/runtime/device/cpu_info.cpp` 不再散落 `#ifndef` 缺省定义。
+
+### 运行期诊断环境变量
+
+读取一律经 `mylib::debug::env_on` / `env_canonical`（`include/debug/env.hpp`）：优先取 `DSWY_` 规范键，未设置或空值时自动回退同名 `MYLIB_` 旧键。
+
+| 规范键 | 兼容旧键 | 用途 |
+|--------|----------|------|
+| `DSWY_THREAD_POOL_LOG` | `MYLIB_THREAD_POOL_LOG` | 每任务日志开关 |
+| `DSWY_POOL_FORCE_TOPOLOGY` | `MYLIB_POOL_FORCE_TOPOLOGY` | 拓扑退化注入 |
+| `DSWY_POOL_FORCE_BIND_FAIL` | `MYLIB_POOL_FORCE_BIND_FAIL` | 绑定失败注入 |
+| `DSWY_BENCH_PROBE` | `MYLIB_BENCH_PROBE` | 基准探针开关 |
+| `DSWY_BENCH_GIT_HEAD` | `MYLIB_BENCH_GIT_HEAD` | 基准 HEAD 覆盖 |
+| `DSWY_T4_DUMP_INVENTORY` | `MYLIB_T4_DUMP_INVENTORY` | 真机静态清单打印 |
+
+### 回归目标与测试路径
+
+`tests/runtime/` 下测试源文件按 `test_<单元名称>.cpp` 命名，输出至 `build/tests/<构建类型>/runtime/`；`bench_thread_pool` 为基准，不注册 CTest。按 STANDARDS §4.6 提供 `test_runtime` 聚合目标，覆盖本目录全部 21 个 `test_*` 目标（不含 `bench_thread_pool`）；新增测试时须同步追加到 `_DSWY_RUNTIME_ALL_TEST_TARGETS`。原统一入口单测目标 `test_runtime` 已改名 `test_runtime_entry`（源文件仍为 `tests/runtime/test_runtime.cpp`），以避免与聚合目标重名。
 
 ## 常见问题
 
