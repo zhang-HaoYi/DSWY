@@ -208,8 +208,7 @@ namespace ui {
 
         void set_clear_color(const color& c) override {
             m_clear_color = c;
-            // 同步到渲染器：DX12 RHI-only 模式由 flush_batch_rhi 的
-            // begin_ui_render_pass 消费（GL 路径忽略）
+            // 同步到渲染器：由渲染器帧内首个默认渲染通道（clear=true）消费
             if (m_renderer) {
                 m_renderer->set_clear_color(c);
             }
@@ -242,7 +241,7 @@ namespace ui {
          *  默认 false ⇒ 一律「记录缓存 + 空转」，SDL 分支不触发。 */
         void set_external_sdl_semantics(bool is_sdl) { m_external_is_sdl = is_sdl; }
 
-        /** @brief 注入外部 RHI 设备（如 DX12 适配器持有的 dx12_device）。
+        /** @brief 注入外部 RHI 设备（如 DX12 适配器持有的 rhi::device 抽象实例）。
          *  必须在 initialize_from_native() 之前调用；置位后渲染器走 RHI-only 路径
          *  （按设备后端选 GLSL/HLSL 源码），不再触碰裸 GL。设备生命周期由调用方管理。 */
         void set_rhi_device(rhi::device* dev) { m_rhi_device = dev; }

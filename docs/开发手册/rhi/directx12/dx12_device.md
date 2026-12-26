@@ -405,7 +405,7 @@ mip_level
 
 ## T16：SM 6.10 / LinAlg 能力查询
 
-- 实现见 [dx12_toolchain](dx12_toolchain.md) §4；新增 `dx12_device::query_shader_capabilities()` 返回 `dx12_device_detail::shader_capability_report`（shader model、linear algebra tier、Wave matrix multiply 支持与 EMULATED 标志）。
+- 实现见 [dx12_toolchain](dx12_toolchain.md) §5；新增 `dx12_device::query_shader_capabilities()` 返回 `dx12_device_detail::shader_capability_report`（shader model、linear algebra tier、Wave matrix multiply 支持与 EMULATED 标志）。
 - `supports_capability` 扩展键：`shader_model_6_10`、`linear_algebra`、`linear_algebra_tier_1_0`、`linear_algebra_matrix_wave_f16_f16_f32`、`linear_algebra_matrix_wave_f32_f32_f32`、`linear_algebra_matrix_emulated_inputs`、`linear_algebra_matrix_emulated_outputs`；`supports_feature` 固定 10 项与 `device_info` 结构不变。
 - 查询需 Agility 1.621 头（`MYLIB_RHI_AGILITY_SDK`）；头缺失/查询失败/驱动不支持时返回 false/0，不虚报。
 - 动态 LinAlg 能力实际可用需 NVIDIA 驱动 635.05，本机 621.40 下按 driver-gated 记录。

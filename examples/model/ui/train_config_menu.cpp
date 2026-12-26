@@ -3,6 +3,7 @@
 // 第 19 项「训练引擎」（[T5-B]）为新增，不改 1..18 的既有编号与语义。
 
 #include "app_config.h"
+#include "pose_model_detect.h"
 #include "train/train_presets.h"
 #include "ui/ui_session.h"
 
@@ -48,9 +49,20 @@ void train_config_menu(TrainAppConfig& app_cfg) {
         menu.add_item(ui::menu_item(1,
             "模型名称",
             "当前: " + app_cfg.model_name));
-        menu.add_item(ui::menu_item(2,
-            "网络配置 (Network Config)",
-            app_cfg.network_config_path.empty() ? "当前: (预设)" : "当前: " + basename_of(app_cfg.network_config_path)));
+        // T4/C2：当前所选网络结构含 pose_head 且训练引擎为 v1 时，状态行显示不支持
+        PoseFact pose_fact;
+        const bool pose_blocked =
+            app_cfg.train_engine != DemoTrainEngine::V3 &&
+            (pose_fact = training_selection_pose(app_cfg.network_config_path,
+                                                 app_cfg.selected_preset_name,
+                                                 app_cfg.model_name)).is_pose;
+        std::string net_desc = app_cfg.network_config_path.empty()
+            ? std::string("当前: (预设)")
+            : "当前: " + basename_of(app_cfg.network_config_path);
+        if (pose_blocked) {
+            net_desc += std::string(" | ") + kPoseV1RejectText;
+        }
+        menu.add_item(ui::menu_item(2, "网络配置 (Network Config)", net_desc));
         menu.add_item(ui::menu_item(3,
             "数据集路径 (Dataset)",
             app_cfg.dataset_path.empty() ? "当前: (未设置)" : "当前: " + basename_of(app_cfg.dataset_path)));
@@ -102,10 +114,13 @@ void train_config_menu(TrainAppConfig& app_cfg) {
             "混合精度 (Autocast)",
             app_cfg.autocast ? "当前: 开启 (fp16)" : "当前: 关闭"));
         // [T5-B] 第 19 项：训练引擎（v1 冻结 / v3 新后端），照推理界面第 9 项的形制
-        menu.add_item(ui::menu_item(19,
-            "训练引擎 (Train Engine)",
+        std::string engine_desc =
             "当前: " + std::string(demo_train_engine_name(app_cfg.train_engine)) +
-                (app_cfg.train_engine == DemoTrainEngine::V1 ? " (v1 冻结基线)" : " (ONNX-only)")));
+            (app_cfg.train_engine == DemoTrainEngine::V1 ? " (v1 冻结基线)" : " (ONNX-only)");
+        if (pose_blocked) {
+            engine_desc += std::string(" | ") + kPoseV1RejectText;
+        }
+        menu.add_item(ui::menu_item(19, "训练引擎 (Train Engine)", engine_desc));
         menu.add_item(ui::menu_item(0, "[返回主菜单]"));
 
         auto result = run_menu(menu);
@@ -125,7 +140,13 @@ void train_config_menu(TrainAppConfig& app_cfg) {
 
             int id = 1;
             for (const auto& preset : MODEL_PRESETS) {
-                net_menu.add_item(ui::menu_item(id++, preset.name, preset.description));
+                std::string desc = preset.description;
+                // T4/C2：v1 引擎下把 pose 预设的结构提示直接显示在选单上
+                if (app_cfg.train_engine != DemoTrainEngine::V3 &&
+                    config_json_has_pose_head(preset.json_config)) {
+                    desc += std::string(" [") + kPoseV1RejectText + "]";
+                }
+                net_menu.add_item(ui::menu_item(id++, preset.name, desc));
             }
             net_menu.add_item(ui::menu_item(id++, "--- 从文件选择 ---", "", false));
 
@@ -151,6 +172,15 @@ void train_config_menu(TrainAppConfig& app_cfg) {
                         // 配置文件路径优先级高于预设，清空预设选择保持文件优先语义
                         app_cfg.selected_preset_name = "";
                         LOG_INFO("已选择配置文件: {}", basename_of(configs[file_idx]));
+                    }
+                }
+                if (app_cfg.train_engine != DemoTrainEngine::V3) {
+                    const PoseFact chosen = training_selection_pose(
+                        app_cfg.network_config_path, app_cfg.selected_preset_name,
+                        app_cfg.model_name);
+                    if (chosen.is_pose) {
+                        LOG_WARN("{}：所选网络结构为 pose（依据: {}）；请把训练引擎切换为 V3",
+                                 kPoseV1RejectText, chosen.basis);
                     }
                 }
             }
@@ -325,6 +355,13 @@ void train_config_menu(TrainAppConfig& app_cfg) {
                     LOG_INFO("训练引擎 (Train Engine): {}", demo_train_engine_name(app_cfg.train_engine));
                     if (app_cfg.train_engine == DemoTrainEngine::V1) {
                         LOG_INFO("V1 训练为冻结基线（仅作数据导出/功能基线；产物三件套逐字不变）");
+                        const PoseFact chosen = training_selection_pose(
+                            app_cfg.network_config_path, app_cfg.selected_preset_name,
+                            app_cfg.model_name);
+                        if (chosen.is_pose) {
+                            LOG_WARN("{}：当前所选网络结构为 pose（依据: {}）；请改选 V3 训练引擎",
+                                     kPoseV1RejectText, chosen.basis);
+                        }
                     } else {
                         LOG_INFO("V3 训练产物: ONNX-only（不写 _config.json；设备支持 CPU 与 RHI-DX12，DX12 强制逐样本档）");
                     }

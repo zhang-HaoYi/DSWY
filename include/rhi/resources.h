@@ -459,6 +459,10 @@ namespace rhi {
         virtual extents2d get_extents() const = 0;
         virtual uint32_t get_image_count() const = 0;
         virtual std::unique_ptr<texture> get_image(uint32_t index) = 0;
+
+        /// 调整交换链尺寸（与窗口尺寸同步重建回缓冲）
+        /// 默认实现返回 false（不支持由交换链承载 resize 的后端，如 GL 走窗口 swap_buffers）
+        virtual bool resize(uint32_t /*width*/, uint32_t /*height*/) { return false; }
     };
 
     // 渲染通道接口

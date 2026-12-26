@@ -7,6 +7,38 @@
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
 
+## [Unreleased] - 2026-12-26（AI/neural_network 专项：yolov8-pose 变体预设与 v3 pose 完整训练 + model 侧联动 + 输出目录统一，T1–T5）
+
+> 方案 `docs/compose/plans/2026-12-26-yolov8-pose变体预设与v3-pose完整训练及model侧联动与输出目录统一.md`（C1–C8；A 段 T1→T2→T3→T4 + 最终质量轮；T2B 导出修复、T4B 训练预览修复；T5 路线 2 独立闭环）。版本未升号（仍 1.14.35）。用户裁定原话：「预设构成=标准 pose + 魔改变体两条」「文件名=yolov8_pose_presets.h」「class 条目文件=class_name.txt」「关键点槽位，颜色由程序根据条目数量自行推导即可」「v1 拒绝=UI 状态行提示」「训练验收=真实数据 e2e」「DXC=统一输出目录登记点」「辣椒苗 是保护框。」「外部的数据集是DSWY成规则前的前体，DSWY与其可能由微小的差异。」「人工验收：实时数据集预览仍然不绘制关键点且不同颜色的框没体现。」「先A吧，后续再说」「不需要入库」「都暂存即可」「小修了吧，不需要质量轮了」。
+
+### ✨ Added
+- **T1 预设**：新增 `include/AI/neural_network/config/yolov8_pose_presets.h` 两条预设（标准 yolov8n-pose，K=17/51 通道；框选-关键点魔改 kpt_shape=[3,3]/flip_idx=[0,1,2]/cbs=[16,16,9]×3），独立 `MYLIB_YOLOV8_POSE_SHARED_TAIL` 宏；`MODEL_PRESETS` 注册 `yolov8n-pose`、`yolov8n-pose-kpt`；`ConfigParser::validate` 配置层放行 pose_head（v1 create 仍失败）；`test_pose_config` 4 用例。
+- **T2 v3 pose 训练**：trainer 声明 det+kpt 任务，DSWY 元数据派生稀疏槽位（class1 offset=3/channels=3、class2 offset=6/channels=3、kpt_channels=9、slot0 padding）；kpt 损失接通 v3/loss（`kpt_vis_is_probability` 入 plan、logit 空间 vis 梯度 p−v、默认 pose loss_scale=4、kpt 锚点与类内压缩）；pose_head 复合算子 CPU 反向 + GPU 前/反向（`pose_decode_shader.h`，继承 GPU 常驻/描述符/命令批/fp16 packed 方案）；梯度对拍、同 seed 位级一致、nan=0、GPU 归因、真实辣椒苗 e2e（loss 147.585→142.152、kpt_pose 10.08→9.75、20 轮）；`test_v3_pose_train` 9、`test_pose_head_train` 2。
+- **T2B 训练产物导出**：`export_ir` 增加 pose_head 标准域展开（无自定义域，321 节点/det+kpt 双输出）；matcher 增加 det+kpt 双输出 pose 识别与 graph_ir 共源常量；导出→回读 hash/权重逐位/数值 max_abs=0；训练 1 轮 `_best`/主/`_final` ONNX 写出并可被 v3 推理加载；`test_pose_head_export` 5/5。
+- **T3 class 条目**：class_name.txt 扩展格式 `#mylib-class-entries v1` + `#kpt_shape=K,3` + `name<TAB>protected|slot=N`（旧纯类名兼容）；库侧 `class_entries`/`class_entries_dataset`/`class_palette`（头源分离，`src/AI/neural_network/models/*.cpp`）；v1/v3 训练写出共用；`make_class_palette`/`class_color_at` 按类别数派生颜色；真实 pose 资产 class_name.txt 扩为 asparagus protected / grass_a,b,c slot 0,1,2；`test_class_entries` 19、`test_model_manager` 17。
+- **T4 model 侧联动**：v1 推理/训练两入口对 pose 状态行拒绝并阻止进入（训练/推理 CLI 共用），v1 det 不误拒；v1/v2/v3 框与标签底色按类多色；V3FrameOutcome 扩展 class_ids/keypoints（v3_build_outcome 搬运、不二次解码/sigmoid）、保护类/无槽位不画、det-only 兜底；真实 pose 资产缺槽位时一次性 WARN（fail-closed）；`test_model_linkage` 7。
+- **T4B 训练预览**：`batch_visualizer` GT/预测框按类别调色板、GT 关键点（类色圆点+描边）；v3 Trainer 两条节拍送入 DswyDataset GT 关键点（letterbox 同式）；旧签名兼容；`test_batch_visualizer` 7、`test_v3_batch_preview` 11；真实辣椒苗预览 PNG。
+- **T5 输出目录**：`mylib_set_output_directory`（ModuleHelpers）+ Variables 根变量登记点；docker-helper → `bin/<cfg>/docker-helper/`、my-cloud 两 exe → `bin/<cfg>/my-cloud/`、hwinfo → `src/runtime/<cfg>/`；不动 Platform.cmake 部署口径、dswy.lib 保持原位、旧平铺保留（用户裁定 A）。
+
+### 🔧 Changed / ✅ Fixed
+- **DSWY 数据与校验**：V5/V6 严格化（类别声明 keypoints 时缺省/空 keypoints、未声明类 v>0 均报错）；辣椒苗数据集按协议修数据（辣椒苗 protected=true、去掉其 keypoints 声明与 num_keypoints、keypoint_slot_by_category 置 null；无合法关键点的标注 id=71 删除，131→130，不伪造坐标）；训练/校验前过 dswy_validator；备份 `%TEMP%/chili_instances_before_T2fix.json`。
+- **手册同步**：yolov8_pose_presets.md、config_parser.md、yolov8_presets.md、v3/{demo,train,executor,multitask,frontend_onnx}.md、data/{batch_visualizer,dswy_dataset}.md、models/{class_entries,class_palette,class_entries_dataset,model_manager}.md、rhi/directx12/{dx12_toolchain,dx12_device}.md、examples/docker-helper/README.md、examples/my-cloud/README.md 等；收尾小修：detect_head schema 改为 8 项（本预设只写 6 键）、cv4 权重改述为三尺度同构、T5 手册裁定口径 A/计数/旧产物清单、my-cloud 测试输出路径。
+
+### 📊 验证
+- A 段最终质量轮：独立重建 14+13 测试目标与 model exit 0、examples 聚合 exit 0、CTest 24/24 Passed（`test_pose_e2e` 缺 npy 资产 SKIP 77）；`test_v3_pose_train` 9/9、`test_pose_head_train` 2/2、`test_dswy_chili_dataset` 4/4、`test_dswy` 45/45、`test_dswy_dataset` 9/9、`test_train_plan` 5/5、`test_train_session` 5/5、`test_train_loss_bridge` 7/7、`test_v3_trainer` 18/18、`test_v3_train_gpu` 7/7、`test_pose_head_export` 5/5、`test_onnx_standard_export` 7/7、`test_onnx_roundtrip` 10/10、`test_onnx_export_multitask` 3/3、`test_trainer_onnx_export` 3/3、`test_class_entries` 19/19、`test_model_manager` 17/17、`test_batch_visualizer` 7/7、`test_v3_batch_preview` 11/11、`test_model_linkage` 7/7、`test_pose_config` 4/4 等；`test_v3_acceptance` ALL PASSED。
+- T5 全量质量轮：`cmake -S . -B build` exit 0；docker-helper/my-cloud/my-cloud-server/hwinfo/dswy/model/test_hwinfo_snapshot Release 构建 exit 0（Debug 抽查成功）；`test_hwinfo_snapshot` Release/Debug 各 5/5；examples 聚合 exit 0；既有 model/tests/module lib 落位无回归。
+- 性能（2026-12-26 本机 RTX 5060 Laptop / DX12，zhizhiworkroom 8train/take8/batch8/640/seed42/yolov8n/autocast=0/5 epoch，epoch0 丢弃）：batch 臂中位 67.7421 ms/图（冷 295.388），persample 臂 137.188 ms/图（冷 149.303）；既有基线 64.3408（清洁窗）/94.696（新 exe 非严格清洁窗）。
+- 真实 pose 资产推理：`model --run --model yolov8n-pose-关键点-框选 --engine v3 --device cpu --camera 9` exit 0；类别条目 4/kpt_shape K=3/保护 1/有槽位 3、spec 来源=类条目槽位、缺槽位 WARN 0；合成输入 0 候选如实记录。
+- STANDARDS §7 自查通过；冻结件（dag_trainer/yolov8_loss/checkpoint_io/detect_dataset）零改动；用户并行改动未被 revert。test_ai 25 个存量红（15 编译 + 10 RHI 补链）与 test_data_parse 既有 ndjson 崩溃非本任务。
+
+### 📌 挂账 / 注意
+- 真实 pose 推理画面级关键点/多色框像素证据与 TUI 状态行/禁用目视待人工验收（examples/model 无 --image 入口，合成输入 0 候选；--video 仅 imshow 无落盘）。
+- `res/` 资产被 .gitignore 忽略：扩展 class_name.txt、辣椒苗数据集、相关 ONNX 不入库（用户裁定「不需要入库」）；交付/复现环境需同步资产。
+- 部署触发保持全部可执行目标（用户裁定 A），旧平铺产物（`build/bin/<cfg>` 根 docker-helper.exe/D3D12/DXC/dxcompiler.dll/dxil.dll/libcrypto/libssl/res、`build/<cfg>/mylib_runtime_hwinfo.lib/.pdb`、`build/examples/my-cloud/<cfg>/` 旧 exe）保留未删；`dswy.lib` 保持 `build/<cfg>` 原位；收紧部署/清理旧物/dswy 落位后续再议。
+- 辣椒苗 id=71 按最严格 DSWY V6 删除（131→130）；如后续要求保留框或修改 V6 口径再调整。
+
+---
+
 ## [Unreleased] - 2026-12-26（My_lib 专项 · 主库篇：DSWY 名称迁移与 README 瘦身）
 
 > 主库层面专项。用户裁定原话：「My_lib专项 主库篇」「名称迁移，根目录涉及的md等文件中的库名称由My_lib切换至DSWY（登山望远，寓意——底座要稳，视野要远）」「主库编译名称由mylib改为dswy并更改根目录对应文件的相应字段」「readme正文保留模块列表压缩其说明，并去除“AI — neural_network 已知限制与未来扩展”」「本次更改仅限主库层面（及cmake总库的编译目标与根目录，不涉及其他模块）」。版本未升号（仍 1.14.35）。

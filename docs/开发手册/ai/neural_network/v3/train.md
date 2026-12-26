@@ -1934,7 +1934,7 @@ T8-6 审计发现 `CPUDispatch::init()` 只由 v1 的 `DagBuilder`→`RuntimeSch
 
 ### 13.18 T4 批次预览（batch-preview，2026-12-18）
 
-**功能与出处**：v3 训练循环在每批数据取材后、上 GPU 前，把当前批次原图 + GT 框（绿框 + `cls=` 标注）画进独立窗口「训练样本」（`cv::imshow` + `cv::waitKey(1)`），与 v1 `DAGTrainer` 同款观感。绘制**复用** `data::batch_visualizer`（`to_batch_inputs` / `to_batch_targets` / `draw_batch_preview`），不新写绘图——手册见 [../data/batch_visualizer.md](../data/batch_visualizer.md)；v1 侧实现参照 `src/AI/neural_network/training/dag_trainer.cpp:2119-2131`。
+**功能与出处**：v3 训练循环在每批数据取材后、上 GPU 前，把当前批次原图 + 按类别着色的 GT 框（`GT cls=` 标注）+ GT 关键点（所属类别色实心圆）画进独立窗口「训练样本」（`cv::imshow` + `cv::waitKey(1)`），与 v1 `DAGTrainer` 同款观感。绘制**复用** `data::batch_visualizer`（`to_batch_inputs` / `to_batch_targets` / `draw_batch_preview`），不新写绘图——手册见 [../data/batch_visualizer.md](../data/batch_visualizer.md)；v1 侧实现参照 `src/AI/neural_network/training/dag_trainer.cpp:2119-2131`。
 
 **开关链路（与 v1 同一字段同款链路）**
 
@@ -1961,13 +1961,13 @@ T8-6 审计发现 `CPUDispatch::init()` 只由 v1 的 `DagBuilder`→`RuntimeSch
 | 路径 | 触发点 | 出图点 |
 |---|---|---|
 | 批化（缺省，`forward_batch`） | 数据阶段打点之后、前向计时之前 | 批首（与 v1 同位置） |
-| 逐样本逃生（`MYLIB_V3_TRAIN_BATCH=0`） | 批首 tick 一次 | 整批取材完成后（窗口每批刷新一次，内容同为本批原图 + GT 框） |
+| 逐样本逃生（`MYLIB_V3_TRAIN_BATCH=0`） | 批首 tick 一次 | 整批取材完成后（窗口每批刷新一次，内容同为本批原图 + GT 框 + GT 关键点） |
 
 每批两条路径各 `tick()` 恰一次（分支互斥），触发节拍同口径。
 
-**零 GPU readback（C6）**：预览输入取自 CPU 侧批数据——批化路径的 `batch_inputs`/`batch_targets`（`fetch` 之后、`forward_batch` 之前）与逐样本路径取材后的 `input`/`target`；路径内只有 CPU 张量复制、CHW→BGR 绘制与 `imshow`，grep `download|readback|synchronize|finish_pending|copy_to_gpu` 在 `src/AI/neural_network/v3/train/trainer.cpp` 零命中（仅注释提及字样）。
+**零 GPU readback（C6）**：预览输入取自 CPU 侧批数据——批化路径的 `batch_inputs`/`batch_targets`（`fetch` 之后、`forward_batch` 之前）与逐样本路径取材后的 `input`/`target`；GT 关键点同样取自 CPU 侧 `DswyDataset::keypoints_for_image(样本下标)` 元数据；路径内只有 CPU 张量复制、CHW→BGR/框/点绘制与 `imshow`，grep `download|readback|synchronize|finish_pending|copy_to_gpu` 在 `src/AI/neural_network/v3/train/trainer.cpp` 零命中（仅注释提及字样）。
 
-**关态零开销**：拷贝、绘制、`imshow` 全部位于 `if (preview_now)` / `if (preview_gate_.tick())` 块内；关态 `tick()` 只读 `enabled`/`every` 两个字段即返回 `false`（不推进游标、不分配、不绘制、不调窗口）。
+**关态零开销**：拷贝、绘制、关键点收集、`imshow` 全部位于 `if (preview_now)` / `if (preview_gate_.tick())` 块内或仅由 show_batch_preview 在触发后调用；关态 `tick()` 只读 `enabled`/`every` 两个字段即返回 `false`（不推进游标、不分配、不绘制、不调窗口）。
 
 **无头/无 OpenCV 环境**：`cv::imshow` 包在 `try/catch (cv::Exception)` 内，打开失败降级为 `[trainer] 批次预览窗口打开失败（训练继续）` 告警，训练不中断；无 OpenCV 构建下绘制段整段被 `#ifdef USE_OPENCV` 剔除，只留触发计数与日志。触发语义 = 触发即计数（`Trainer::preview_fire_count()`），窗口绘制失败不回滚。
 
@@ -1981,7 +1981,26 @@ T8-6 审计发现 `CPUDispatch::init()` 只由 v1 的 `DagBuilder`→`RuntimeSch
 - **验证读数**：修复后 `model.exe --train yolov8n zhizhiworkroom 1 --engine v3`（CWD=build/bin/Release/model，vis 缺省开）普通运行共 10 次全部 exit 0（run1..10，其中最终二进制连续 5 次为收口读数且修复审查轮独立复跑 5/5 exit 0；每次日志 60 行，均含 `[trainer] 批次预览`、`[v3] 训练完成`、`DirectX 12上下文已关闭`、`<ShaderLoader> 已关闭`）；调试器下同命令再次运行 exit 0、无 `0xC000041D`。`test_v3_batch_preview` 新增用例 `trainer_destroy_closes_window`（开态整训析构后查询 `cv::getWindowProperty("训练样本", cv::WND_PROP_VISIBLE)`，窗口必须不存在；本机实测 打开=1 / 析构后仍存在=0）。
 - **遗留观察**：调试器下另见 1 次退出段 `0xC0000005`（落在 `model.exe` 静态析构段，读地址 -1），同命令再跑调试器 exit 0、普通运行 10/10 exit 0，未复现、未归因；用户裁定（2026-12-19）：「退出段 0xC0000005 为预存，成因复杂但无害。」——判为预存无害观察项，非 T4 修复范围，不据此判不通过。
 
-**测试**：`tests/ai/neural_network/v3/test_v3_batch_preview.cpp`（CTest 目标 `test_v3_batch_preview`，登记于 `tests/ai/neural_network/CMakeLists.txt` 末尾追加块）——8 用例：关态 10 tick 触发 0 且游标 0；`every<=0` 关闭；`every=3` 触发位 0/3/6；`every=1` 每批；整训缺省关态触发 0；开态降频整训计数 `every3=3`（总批 8）/`every1=8`；`MYLIB_V3_TRAIN_BATCH=0` 逃生路径计数 8；析构后预览窗口确定性销毁（`trainer_destroy_closes_window`）。实跑 8/8 PASSED。
+**测试**：`tests/ai/neural_network/v3/test_v3_batch_preview.cpp`（CTest 目标 `test_v3_batch_preview`，登记于 `tests/ai/neural_network/CMakeLists.txt` 末尾追加块）——11 用例：关态 10 tick 触发 0 且游标 0；`every<=0` 关闭；`every=3` 触发位 0/3/6；`every=1` 每批；整训缺省关态触发 0；开态降频整训计数 `every3=3`（总批 8）/`every1=8`；`MYLIB_V3_TRAIN_BATCH=0` 逃生路径计数 8；析构后预览窗口确定性销毁（`trainer_destroy_closes_window`）；纯 det stub 开态关键点计数 0（`stub_dataset_has_no_keypoints`）；真实辣椒苗 pose 预览两条节拍都送入关键点（`real_dswy_pose_preview_feeds_keypoints`）；真实辣椒苗 GT 预览 PNG + 像素断言（`real_dswy_gt_preview_png`）。实跑 11/11 PASSED。
+
+**T4B 人工验收修复（2026-12-26）**
+
+**用户反馈原话**：「人工验收：实时数据集预览仍然不绘制关键点且不同颜色的框没体现。并行修复一下吧。」
+
+**根因**：v3 训练预览调用 `data::draw_batch_preview` 旧签名，helper 内 GT 框固定绿 (0,255,0)、无关键点入参；`draw_inference_preview`/`render_inference_cells` 同层固定绿 GT + 固定红预测；Trainer 已持有 `dswy_` 与 `idxs` 但未把 GT 关键点送入绘制层。
+
+**修复**：
+
+- 库侧 `data::batch_visualizer`：GT/预测框改为按类别调色板着色（`make_class_palette`/`class_color_at`，ClassColor(r,g,b)→cv::Scalar(b,g,r)；类别数显式传入，旧签名按 targets 最大 class_id+1 派生；负 id 归 0、越界交给 `class_color_at` 兜底、上限 1024）；GT 为 2px 实线 + `GT cls=N`，预测为 1px 实线 + `pred cls=N xx%`（同类同色时以线宽/前缀/置信度区分）；新增 `PreviewKeypoint`（class_id/slot/x/y/visibility/valid，画布系归一化）与带 num_classes + keypoints 的三个函数重载；GT 关键点为类色实心圆（半径 `max(3,img_size/80)`）+ 1px 深色描边，门禁 valid/visibility>0/x,y∈[0,1]/class_id>=0/slot>=0。旧签名保留，v1 冻结调用无需改源码（仅随 GT 变多色，无关键点）。
+- v3 Trainer：`show_batch_preview` 增 `sample_indices` 参数（与 inputs/targets 逐样本对齐）；仅触发时收集：`DswyDataset::keypoints_for_image(idxs[s])`，按 `kp.annotation_index` 对应 target 行取 cls，过滤 `from_generic`、v=absent、slot<0、越界、保护类、无槽位类、无关键点通道类；坐标用与 `build_kpt_target` 同一 letterbox 公式换算并除以 img_size 归一化；批化与逐样本逃生两条节拍都传 `idxs`。新增 `preview_keypoint_count()` 计数（关态/非 Dswy 恒 0）。
+- artifacts 验证图：`draw_inference_preview` 显式传 `trainer.num_classes()`（与训练预览同一调色板）；`ValPreviewItem` 无样本下标，验证图暂不画 GT 关键点（挂账）。
+
+**验证**：
+
+- `test_batch_visualizer` 7/7：原 2 例改按调色板取色断言；新增 GT 多色与确定性、旧签名兼容、关键点类色/坐标、门禁（valid=false/visibility=0/slot=-1/坐标越界/负 class_id）、越界类色兜底。
+- `test_v3_batch_preview` 11/11：原 8 例 + 纯 det stub 开态（触发 3、关键点 0）+ 真实辣椒苗 pose 预览（批化/逐样本均触发 1、关键点 3）+ 真实数据 PNG 像素断言（6 样本、框类别 4、关键点类色像素 3）。
+- 真实数据预览 PNG：`build/t4b_evidence/t4b_batch_preview_chili.png`（640 画布→1024 拼图；GT 框按类多色 + 类色关键点）。
+- ctest 回归：`test_batch_visualizer`、`test_v3_batch_preview`、`test_v3_trainer`、`test_v3_save_artifacts`、`test_v3_pose_train` 全部 Passed。
 
 ### 13.19 T5 训练提速（perf-optimize，2026-12-19）
 
@@ -2808,6 +2827,9 @@ RTX 5060 Laptop 8GB（驱动 32.0.16.2140）；每次读数前后检查 cmake/MS
 |---|---|
 | tests/ai/neural_network/v3/test_v3_pose_train.cpp | D8 探针、compile_train kpt 入口（稀疏布局 offset/channels 与 max_k=1、loss 节点参数 kpt_vis_is_probability=1）、kpt 损失梯度对拍（两种 vis 口径：logit 口径扰动值、概率口径按 logit z 扰动验证 p-v）、vis 概率边界对拍（p=0/1/fp16 量化边界无 NaN，梯度恒 p-v）、真实数据 e2e（20 轮，先经 dswy_validator 全量校验，loss 趋势与 kpt 指标、nan_grad_count=0、同 seed 位级一致）、TrainRunner pose plan（vis 值梯度=p-1）、DX12 归因、pose_decode CPU↔GPU fp32/fp16 对拍、GPU 反向失败 CPU 回退（回退计数 + 梯度与纯 CPU 一致） |
 | tests/ai/neural_network/operators/test_pose_head_train.cpp | CPU backward_multi 参数+三尺度输入梯度中心差分对拍；vis logit 空间直通模式的 logit 读出对拍 |
+| tests/ai/neural_network/v3/test_pose_head_export.cpp（T2 修复轮） | pose_head 标准域导出 + det+kpt 双输出回读：合成 K=2 图导出/回读同构与两输出 `max_abs=0`、metadata tasks/`species_slots` 与 IR 一致、真实魔改 pose 资产 640 输入导出回读同构与数值对拍、辣椒苗真实数据训练 1 轮后 `_best`/主产物/`_final` 三个 ONNX 均写出且导出件可回读重编译前向 |
 | tests/parser/test_dswy_chili_dataset.cpp | 辣椒苗数据集 V5-V8 全绿（130 标注；id=71 已按 V6 删除）、保护类与槽位口径断言、声明 slot 的类别缺省/空 keypoints 报 V5/V6 |
+
+**导出（T2 修复轮，T4 质量轮必修 2）**：`pose_head` 已加入标准域导出支持面（`export_ir.cpp` 白名单 + 标准算子子图展开，T4 质量轮报告的 `V3C1030` 不支持 `pose_head` 已消除）。展开口径见 [frontend_onnx.md](./frontend_onnx.md) §11.1：逐尺度 CBS×(branch_depth-1)+1×1 尾 → 逐尺度 Reshape → 跨尺度 Concat → 逆解码 Slice/Mul/Add/Sigmoid/Concat/Reshape，形状/切片/锚点/步长常量取 `graph_ir` 共享函数；det+kpt 图导出为两个图输出，回读走双输出 pose 识别（matcher 新增分支，`source_outputs` 保持 IR 声明序）。`Trainer::save_onnx` / `Artifacts` 的 `_best`、主产物、`_final` 走同一导出链路；辣椒苗真实数据训练 1 轮实测三个 ONNX 均写出、metadata kpt `species_slots=[0,1,2]`/`kpt_channels=9`，导出件回读后 `pose_head` 参数 `kpt_shape=[3,3]`、`strides=[8,16,32]`、`branch_depth=3` 并可重编译前向。
 
 **数据修正（以 DSWY 协议为准，修前→修后）**：① 辣椒苗 category 1 加 protected=true、移除 keypoints 与 num_keypoints=3→0；info.keypoint_slot_by_category["1"]=null；② 校验器严格化：V5 对声明 keypoints 的类别要求长度精确 ==3*槽位数（空/缺省也报）、类别未声明时不得有 v>0 点；V6 对非保护且声明 keypoints 的 annotation 要求 v>0 恰为 1（空/缺省记 0 ⇒ 报 V6，不再空数组跳过判绿）。据此细长叶（category 2）唯一的全零关键点标注 id=71 无合法关键点可补，整条标注删除（不伪造坐标）；标注总数 131→130，13 条正关键点标注与 101 条辣椒苗保护占位不变。e2e 真实 loss 序列存在震荡（epoch1 因分配器首轮兜底与 BN/优化器状态跳高），按验收趋势（末轮 < 首轮）判定。数据集被 .gitignore 的 res/ 忽略无法 git 跟踪（记为遗留风险；修前文件已备份到 %TEMP%）。

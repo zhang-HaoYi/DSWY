@@ -25,6 +25,11 @@ add_executable(model
     run/inference_v3_stage.cpp
     run/inference_v3_run.cpp
     run/start_inference.cpp
+    # T4：v1 pose 拒绝判定 / 黑盒层绘制数据与样式 / 类条目槽位 pose spec
+    pose_model_detect.cpp
+    run/outcome_data.cpp
+    run/visual_style.cpp
+    run/pose_spec_from_entries.cpp
 )
 
 target_include_directories(model PRIVATE

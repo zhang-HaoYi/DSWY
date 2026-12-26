@@ -20,23 +20,36 @@
 #include "debug/test.hpp"
 
 #include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/config/yolov8_pose_presets.h"
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/data/batch_visualizer.h"
 #include "AI/neural_network/data/dataset.h"
+#include "AI/neural_network/data/dswy_dataset.h"
+#include "AI/neural_network/models/class_palette.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/composite_operator.h"
 #include "AI/neural_network/v3/train/trainer.h"
 #include "rhi/force_register_all.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #ifdef USE_OPENCV
 #include <opencv2/highgui.hpp>
+#include <opencv2/imgcodecs.hpp>
+#endif
+
+#ifndef SOURCE_DIR
+#define SOURCE_DIR "."
 #endif
 
 using namespace AI::neural_network;
@@ -205,6 +218,36 @@ std::uint64_t run_fit_fire_count(std::size_t n, std::size_t batch, int epochs,
 
 constexpr std::uint64_t kFail = static_cast<std::uint64_t>(-1);
 
+// ── 真实辣椒苗 DSWY 数据（T4B 预览取证：GT 框多色 + GT 关键点）──
+std::filesystem::path chili_ann_path() {
+    return std::filesystem::u8path(
+        std::string(SOURCE_DIR) +
+        reinterpret_cast<const char*>(
+            u8"/examples/model/res/datasets/辣椒苗/annotations/instances.json"));
+}
+std::filesystem::path chili_images_dir() {
+    return std::filesystem::u8path(
+        std::string(SOURCE_DIR) +
+        reinterpret_cast<const char*>(u8"/examples/model/res/datasets/辣椒苗/images"));
+}
+bool chili_available() {
+    std::error_code ec;
+    return std::filesystem::exists(chili_ann_path(), ec) &&
+           std::filesystem::is_directory(chili_images_dir(), ec);
+}
+
+#ifdef USE_OPENCV
+cv::Vec3b to_bgr_vec(const ClassColor& c) {
+    return cv::Vec3b(c.b, c.g, c.r);
+}
+
+bool pixel_is(const cv::Mat& img, int x, int y, const cv::Vec3b& want) {
+    if (x < 0 || y < 0 || x >= img.cols || y >= img.rows) return false;
+    const cv::Vec3b& p = img.at<cv::Vec3b>(y, x);
+    return p[0] == want[0] && p[1] == want[1] && p[2] == want[2];
+}
+#endif
+
 }  // namespace
 
 // ── ① 关态：恒不触发且不推进游标 ──────────────────────────────────────────────
@@ -343,6 +386,225 @@ DEBUG_TEST(v3_batch_preview, trainer_destroy_closes_window) {
     }
     std::cout << "[preview] 析构窗口收口: 打开=" << (opened ? 1 : 0)
               << " 析构后仍存在=" << (still_there ? 1 : 0) << std::endl;
+#endif
+}
+
+// ── ⑨ 纯 det（非 Dswy）开态预览：只画按类着色的 GT 框，关键点计数恒 0 ──────────
+DEBUG_TEST(v3_batch_preview, stub_dataset_has_no_keypoints) {
+    stub_dataset ds(10, kImg, kNc, {"crop", "weed"});
+    auto opts = make_opts(1, 4);
+    opts.train.visualize = true;
+    opts.train.visualize_every = 1;
+    v3train::Trainer tr(make_net(), ds, opts);
+    DEBUG_ASSERT_TRUE(tr.valid());
+    if (!tr.valid()) {
+        std::cout << "[preview] 构造失败: " << tr.error() << std::endl;
+        return;
+    }
+    auto fit = tr.fit();
+    DEBUG_EXPECT_TRUE(fit.ok());
+    DEBUG_EXPECT_TRUE(tr.preview_fire_count() > 0);
+    DEBUG_EXPECT_EQ(tr.preview_keypoint_count(), static_cast<std::uint64_t>(0));
+    std::cout << "[preview] 纯 det stub: 触发=" << tr.preview_fire_count()
+              << " 关键点=0 (非 Dswy 数据集)" << std::endl;
+}
+
+// ── ⑩ 真实辣椒苗 pose 训练预览：两条节拍都真正把 DSWY 关键点送入绘制层 ─────────
+DEBUG_TEST(v3_batch_preview, real_dswy_pose_preview_feeds_keypoints) {
+#ifdef USE_OPENCV
+    if (!chili_available()) {
+        std::cout << "[preview] 辣椒苗数据集缺失，跳过真实 pose 预览用例" << std::endl;
+        return;
+    }
+    auto cfg = ConfigParser::parse_json(yolov8::presets::YOLOV8N_POSE_KEYPOINT_JSON);
+    DEBUG_ASSERT_TRUE(cfg.ok());
+    if (!cfg.ok()) return;
+    NetworkConfig net = std::move(cfg).value();
+    net.operator_fusion = false;
+    net.dataset.img_size = kImg;
+    auto ds_r = v1data::DswyDataset::load_file(chili_ann_path(), chili_images_dir(), kImg, 8);
+    DEBUG_ASSERT_TRUE(ds_r.ok());
+    if (!ds_r.ok()) {
+        std::cout << "[preview] 辣椒苗数据集加载失败: " << ds_r.message() << std::endl;
+        return;
+    }
+    v1data::DswyDataset dataset = std::move(ds_r).value();
+
+    for (const char* batch_env : {static_cast<const char*>(nullptr), "0"}) {
+        if (batch_env == nullptr) {
+            set_batch_env("");  // 批化缺省
+        } else {
+            set_batch_env(batch_env);  // 逐样本逃生
+        }
+        auto opts = make_opts(1, 4);
+        opts.train.visualize = true;
+        opts.train.visualize_every = 1;
+        opts.train.lr = 0.0005f;
+        opts.train_split = std::string("train");
+        opts.max_train_samples = 4;
+        opts.shuffle = false;
+        v3train::Trainer tr(net, dataset, opts);
+        DEBUG_ASSERT_TRUE(tr.valid());
+        if (!tr.valid()) {
+            std::cout << "[preview] pose 训练器构造失败: " << tr.error() << std::endl;
+            set_batch_env("");
+            return;
+        }
+        auto fit = tr.fit();
+        DEBUG_EXPECT_TRUE(fit.ok());
+        if (!fit.ok()) {
+            std::cout << "[preview] pose fit 失败: " << fit.message() << std::endl;
+        }
+        std::cout << "[preview] 真实 pose 节拍="
+                  << (batch_env == nullptr ? "批化" : "逐样本")
+                  << " 触发=" << tr.preview_fire_count()
+                  << " 关键点=" << tr.preview_keypoint_count() << std::endl;
+        DEBUG_EXPECT_TRUE(tr.preview_fire_count() >= 1);
+        DEBUG_EXPECT_TRUE(tr.preview_keypoint_count() > 0);
+    }
+    set_batch_env("");
+#else
+    std::cout << "[preview] 无 OpenCV，跳过真实 pose 预览用例" << std::endl;
+#endif
+}
+
+// ── ⑪ 真实辣椒苗数据渲染训练预览 PNG（GT 框至少 2 类色 + GT 关键点），并做像素断言 ──
+DEBUG_TEST(v3_batch_preview, real_dswy_gt_preview_png) {
+#ifdef USE_OPENCV
+    if (!chili_available()) {
+        std::cout << "[preview] 辣椒苗数据集缺失，跳过真实数据预览 PNG 用例" << std::endl;
+        return;
+    }
+    constexpr int kRealImg = 640;
+    constexpr int kRealClasses = 5;
+    auto ds_r =
+        v1data::DswyDataset::load_file(chili_ann_path(), chili_images_dir(), kRealImg, 8);
+    DEBUG_ASSERT_TRUE(ds_r.ok());
+    if (!ds_r.ok()) return;
+    v1data::DswyDataset dataset = std::move(ds_r).value();
+
+    std::vector<std::vector<float>> inputs;
+    std::vector<std::vector<float>> targets;
+    std::vector<std::vector<v1data::PreviewKeypoint>> keypoints;
+    std::vector<std::vector<std::array<float, 6>>> no_dets;
+    for (std::size_t idx = 0; idx < 6 && idx < dataset.size(); ++idx) {
+        auto sr = dataset.get(idx);
+        if (!sr.ok()) continue;
+        auto sample = std::move(sr).value();
+        inputs.push_back(v1data::to_batch_inputs({sample.input})[0]);
+        targets.push_back(v1data::to_batch_targets({sample.target})[0]);
+        no_dets.emplace_back();
+        // 与 Trainer 的预览关键点收集同口径（见 trainer.cpp collect_preview_keypoints）
+        std::vector<v1data::PreviewKeypoint> one;
+        int iw = 0;
+        int ih = 0;
+        if (dataset.image_size(idx, iw, ih) && iw > 0 && ih > 0) {
+            const float scale = static_cast<float>(kRealImg) / static_cast<float>(std::max(iw, ih));
+            const float pad_x =
+                (static_cast<float>(kRealImg) - static_cast<float>(iw) * scale) * 0.5f;
+            const float pad_y =
+                (static_cast<float>(kRealImg) - static_cast<float>(ih) * scale) * 0.5f;
+            const float* gt = sample.target.data();
+            const std::size_t n_gt = sample.target.size() / 5;
+            const auto& cats = dataset.meta().categories;
+            for (const auto& kp : dataset.keypoints_for_image(idx)) {
+                if (kp.from_generic || kp.slot < 0 ||
+                    kp.v == v1data::dswy_visibility::absent) {
+                    continue;
+                }
+                if (kp.annotation_index < 0 ||
+                    static_cast<std::size_t>(kp.annotation_index) >= n_gt) {
+                    continue;
+                }
+                const int cls = static_cast<int>(
+                    gt[static_cast<std::size_t>(kp.annotation_index) * 5]);
+                if (cls < 0 || cls >= kRealClasses) continue;
+                if (static_cast<std::size_t>(cls) < cats.size() &&
+                    (cats[static_cast<std::size_t>(cls)].protected_flag ||
+                     cats[static_cast<std::size_t>(cls)].keypoint_slot < 0)) {
+                    continue;
+                }
+                v1data::PreviewKeypoint p;
+                p.class_id = cls;
+                p.slot = kp.slot;
+                p.x = (kp.x * scale + pad_x) / static_cast<float>(kRealImg);
+                p.y = (kp.y * scale + pad_y) / static_cast<float>(kRealImg);
+                p.visibility = static_cast<float>(static_cast<int>(kp.v));
+                p.valid = true;
+                one.push_back(p);
+            }
+        }
+        keypoints.push_back(std::move(one));
+    }
+    DEBUG_ASSERT_TRUE(inputs.size() >= 2);
+    if (inputs.size() < 2) return;
+
+    const std::string evidence_dir = std::string(SOURCE_DIR) + "/build/t4b_evidence";
+    std::error_code ec;
+    std::filesystem::create_directories(evidence_dir, ec);
+    const std::string png_path = evidence_dir + "/t4b_batch_preview_chili.png";
+    auto canvas =
+        v1data::draw_batch_preview(inputs, targets, kRealImg, kRealClasses, keypoints, 1024);
+    DEBUG_ASSERT_FALSE(canvas.empty());
+    DEBUG_EXPECT_TRUE(cv::imwrite(png_path, canvas));
+
+    auto cells = v1data::render_inference_cells(inputs, targets, no_dets, kRealImg,
+                                                kRealClasses, keypoints);
+    auto cells_no_kpt =
+        v1data::render_inference_cells(inputs, targets, no_dets, kRealImg, kRealClasses, {});
+    DEBUG_ASSERT_EQ(cells.size(), inputs.size());
+    DEBUG_ASSERT_EQ(cells_no_kpt.size(), inputs.size());
+
+    // GT 框颜色：找至少 2 个不同 class_id，其框左上角像素等于调色板颜色
+    std::vector<int> verified_classes;
+    for (const auto& t : targets) {
+        for (std::size_t b = 0; b * 5 + 4 < t.size(); ++b) {
+            const int cls = static_cast<int>(t[b * 5]);
+            if (cls < 0 || cls >= kRealClasses) continue;
+            if (std::find(verified_classes.begin(), verified_classes.end(), cls) !=
+                verified_classes.end()) {
+                continue;
+            }
+            const int x1 = std::max(0, static_cast<int>(t[b * 5 + 1] * kRealImg));
+            const int y1 = std::max(0, static_cast<int>(t[b * 5 + 2] * kRealImg));
+            const cv::Vec3b want = to_bgr_vec(class_color_at(cls, kRealClasses));
+            bool found = false;
+            for (std::size_t i = 0; i < cells.size() && !found; ++i) {
+                for (int dy = -1; dy <= 1 && !found; ++dy) {
+                    for (int dx = -1; dx <= 1 && !found; ++dx) {
+                        found = pixel_is(cells[i], x1 + dx, y1 + dy, want);
+                    }
+                }
+            }
+            if (found) verified_classes.push_back(cls);
+        }
+    }
+    DEBUG_EXPECT_TRUE(verified_classes.size() >= 2);
+
+    // GT 关键点：找一个"无点渲染不是类色、有点渲染是类色"的中心像素，证明点真的画了
+    int verified_keypoints = 0;
+    for (std::size_t i = 0; i < keypoints.size(); ++i) {
+        for (const auto& kp : keypoints[i]) {
+            const int cx = std::clamp(
+                static_cast<int>(std::lround(kp.x * static_cast<float>(kRealImg))), 0,
+                kRealImg - 1);
+            const int cy = std::clamp(
+                static_cast<int>(std::lround(kp.y * static_cast<float>(kRealImg))), 0,
+                kRealImg - 1);
+            const cv::Vec3b want = to_bgr_vec(class_color_at(kp.class_id, kRealClasses));
+            if (pixel_is(cells[i], cx, cy, want) &&
+                !pixel_is(cells_no_kpt[i], cx, cy, want)) {
+                ++verified_keypoints;
+            }
+        }
+    }
+    DEBUG_EXPECT_TRUE(verified_keypoints > 0);
+    std::cout << "[preview] 真实数据预览 PNG=" << png_path
+              << " 样本=" << inputs.size()
+              << " 框类别数=" << verified_classes.size()
+              << " 关键点类色像素=" << verified_keypoints << std::endl;
+#else
+    std::cout << "[preview] 无 OpenCV，跳过真实数据预览 PNG 用例" << std::endl;
 #endif
 }
 

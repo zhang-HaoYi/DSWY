@@ -17,6 +17,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **AI/neural_network 专项：yolov8-pose 变体预设与 v3 pose 完整训练 + model 侧联动 + 输出目录统一（T1–T5，2026-12-26）** | ✅ 完成（T1–T4 + T2B 导出 + T4B 训练预览 + A 段最终质量轮 + T5 路线 2 全量质量轮通过） | 两条 pose 预设 + MODEL_PRESETS；v3 pose 训练（det+kpt、稀疏槽位 class1 offset3/class2 offset6、logit 空间 vis 梯度、pose_head CPU/GPU 反向、真实辣椒苗 e2e；`kpt_vis_is_probability` 入 plan）；pose 产物 ONNX 标准域导出（det+kpt 双输出、回读 hash/权重逐位/数值对拍）；class_name.txt 扩展格式（槽位/保护/调色板、头源分离）；v1 两入口 pose 拒绝、按类多色、V3FrameOutcome 关键点黑盒、真实 pose 资产槽位元数据与缺槽位一次性 WARN；训练「训练样本」预览多色+GT 关键点；输出目录统一登记点（docker-helper/my-cloud/hwinfo 落位；部署口径保持、dswy.lib 原位）；辣椒苗按 DSWY 修 V5/V6 并删 id=71（131→130）；bench batch 67.7421 ms/图 / persample 137.188 ms/图（既有 64.3408 清洁窗基线）。挂账：真实画面关键点/TUI 目视、res/ 资产不入库、旧平铺与部署收紧后续再议。方案 `docs/compose/plans/2026-12-26-yolov8-pose变体预设与v3-pose完整训练及model侧联动与输出目录统一.md`，详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-26 条目。 |
 | **My_lib 专项 · 主库篇（2026-12-26）** | ✅ 完成（仅主库层面） | 根文档库名 My_lib/MyLib/Mylib → DSWY（登山望远，寓意——底座要稳，视野要远）；umbrella target `mylib` → `dswy`（STATIC 实体库，可 `--target dswy` 编译主库），`MYLIB_PROJECT_NAME`/`vcpkg.json` name 同步；README 保留模块列表并压缩说明、删「AI — neural_network 已知限制与未来扩展」节。模块级 `MYLIB_*` 与 `mylib_*` 未动，详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-26 条目。 |
 | **Robot Control 专项 bug 调优与 UI 反哺 RHI 化（2026-12-26）** | ✅ 完成（T1/T2/T2B/T3/T4/T5/T6/T7 全部质量轮与修复审查轮通过） | RealSense 同步枚举阻塞 detach 超时加固、yolov8pose 关键包实测导入与自动补装、双路 RGB 择一与双目 JPEG q90；3D 初始 yaw=0/pitch=-1.26 与左键 pan/滚轮 zoom/Ctrl+左键 orbit/eye.z>=0；UI 侧裸 GL 276→0、RHI 抽象补齐 GL/DX12 双后端；仿 ROS 动态绑定与格式不匹配弹窗、双侧 tooltip 对称；T5 回归 0x1282 与三视图 GL 状态泄漏修复、T1/T2 包子进程独立可见控制台与日志双写恢复；定向 CTest 14/14、t5-smoke 620 帧 0x1282=0。真机挂账见「已知问题」。方案 `docs/compose/plans/2026-12-25-2026-12-25-robot-control专项bug调优与UI反哺RHI化.md`，详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-26 条目。 |
 | **v3 训练器专项三阶段三：混合精度与 DX12 工具链（T13–T20，2026-12-24）** | ✅ 完成（T13–T16/T10/T18-residual/materialize/T19/T20 各质量轮通过；T17 blocked：驱动 621.40 < 635.05） | E1 ≤100 必达达成（清洁窗中位 64.3408 ms/图；新 exe 非严格清洁窗 94.696 ms/图）；fp16 路线 A/B、RHI 描述符共享 slab 池 + 大缓存、Agility 1.621 + DXC 1.10 静态准备、纯拷贝消除 + GPU→Tensor 直写接管；SM 6.10 LinAlg 硬件矩阵核未引入（驱动门）；LICENSE=MITNC-1.0；publish.bat 删除待 GitHub Actions 打包；库改名与 My_lib 前缀迁移待做。方案 `docs/compose/plans/2026-12-19-v3训练器专项三-性能线10图1s.md`，详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-24 条目。 |
@@ -215,6 +216,8 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - **YOLOv8 batch=16 训练 GL error 0x1281（GL_INVALID_VALUE）**：batch=1 正常，疑似大图/buffer 尺寸相关，排查点 `gl_command.h` 的 `dispatch()`
 - **GPU 多图大 batch 收敛震荡（1.14.15 起）**：梯度断链已修，但多图大 batch loss 仍明显震荡，与 CPU 的绝对收敛差距需用全量 237 图验证（4 图样本方差大，任何方案都会震荡）。⚠️ 关联提示：梯度裁剪/权重衰减作用域在 1.14.26 同一窗口发生变化，勿把窗口前后数值差异全部归因于 GPU 链路
 - **测试退出阶段 0xC0000409**：线程池/日志析构顺序问题（既有），确认无害
+
+- **yolov8-pose 专项收尾挂账（2026-12-26）**：真实 pose 推理画面级关键点/多色框像素证据与 TUI 状态行/禁用目视待人工验收（合成输入 0 候选）；`res/` 资产（扩展 class_name.txt、辣椒苗数据集、ONNX）按用户裁定「不需要入库」不入 git；部署触发保持全部可执行目标（用户裁定 A），旧平铺产物保留未清理、`dswy.lib` 保持 `build/<cfg>` 原位、收紧部署/清理旧物/dswy 落位后续再议；辣椒苗标注 id=71 按最严格 DSWY V6 删除（131→130）；test_ai 25 存量红与 test_data_parse 既有 ndjson 崩溃非本任务。详载 [CHANGELOG.md](CHANGELOG.md) 2026-12-26 条目。
 
 ### 已修（保留结论与教训）
 - ✅ **STANDARDS.md 纳入版本控制（2026-12-18 复核）**：2026-12-11 曾登记「未跟踪待 `git add`」，2026-12-18 `git ls-files` 复核确认已被跟踪，原挂账作废。

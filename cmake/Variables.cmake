@@ -214,6 +214,26 @@ set(MYLIB_INSTALL_BIN_DIR "${CMAKE_INSTALL_BINDIR}")
 set(MYLIB_INSTALL_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/${MYLIB_PROJECT_NAME}")
 
 # ==============================================================================
+# 输出目录统一登记点（T5，C6）
+# ==============================================================================
+# 所有构建产物落位的规则只在本节与 cmake/ModuleHelpers.cmake 的
+# mylib_set_output_directory 登记；新目标优先调用该函数，不再逐目标手写
+# RUNTIME_OUTPUT_DIRECTORY 三连（GENERAL + _DEBUG + _RELEASE）。
+# 构建根由 CMAKE_BINARY_DIR 适配：Windows 为 build/，Linux 为 build-linux/。
+#   KIND=executable  <构建根>/bin/<cfg>/<交付物名称>       STANDARDS §5
+#   KIND=test        <构建根>/tests/<cfg>/<模块>           STANDARDS §4.5
+#   KIND=library     <构建根>/src/<模块>/<cfg>             （模块库，MODULE 必填，与既有默认落位一致）
+# 顶层伞状主库 dswy 仍按历史默认落 <构建根>/<cfg>（本轮不移动，遗留待用户裁定）；
+# 新增顶层库目标先按模块登记，不新增平铺构建根的落位。
+# <cfg> 由生成器表达式 $<CONFIG> 求值：多配置生成器（VS）按配置分目录，
+# 单配置生成器（Ninja/Unix Makefiles）取 CMAKE_BUILD_TYPE，两条路径同一写法。
+# 既有逐目标输出设置保持原样不重排：examples 已是 bin/<cfg>/<名称>、tests 已是
+# tests/<cfg>/<模块>，与新规则一致；重排会放大变更面并覆盖用户并行编辑。
+set(MYLIB_OUTPUT_BIN_ROOT "${CMAKE_BINARY_DIR}/bin")
+set(MYLIB_OUTPUT_TEST_ROOT "${CMAKE_BINARY_DIR}/tests")
+set(MYLIB_OUTPUT_SRC_ROOT "${CMAKE_BINARY_DIR}/src")
+
+# ==============================================================================
 # 模块分类（按依赖层级）
 # ==============================================================================
 # 第一层：基础模块（无外部依赖）

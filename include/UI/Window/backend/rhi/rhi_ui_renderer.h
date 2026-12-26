@@ -137,6 +137,7 @@ namespace ui {
         void flush_batch();
         void flush_batch_rhi();
         void begin_target_pass(rhi::command_buffer* cmd, bool clear);
+        void apply_viewport_scissor(rhi::command_buffer* cmd);
     };
 
 }

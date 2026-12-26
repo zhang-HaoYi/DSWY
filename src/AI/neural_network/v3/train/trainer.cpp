@@ -1432,12 +1432,81 @@ Trainer::~Trainer() {
 #endif
 }
 
-// 当前批次图像网格 + GT 框（v1 dag_trainer.cpp:2119-2131 同款：data::batch_visualizer
-// 绘制 + cv::imshow 独立窗口「训练样本」+ waitKey(1)）。输入是 CPU 侧批数据（取材后、
-// 上 GPU 前），实现内不出现 download / 同步等 GPU readback 调用。触发即计数：窗口绘制
-// 失败（无头/无窗口环境）降级为告警日志，不中断训练也不回滚计数。
+#ifdef USE_OPENCV
+namespace {
+
+// T4B：把训练集 GT 所属关键点换算到画布系归一化坐标（与 build_kpt_target 同一
+// letterbox 公式：scale = img_size / max(iw, ih)，pad = (img_size - w*scale)/2，
+// 画布像素 = x*scale + pad_x，再除以 img_size 归一化）。只收所属点（annotation_index
+// 指向 GT 行）、非通识点、可见（v>0）、保护类/无槽位类/无关键点通道类以外的点；
+// 非 Dswy 数据集（纯 det 训练）返回空，只影响颜色不影响框绘制。
+std::vector<::AI::neural_network::data::PreviewKeypoint> collect_preview_keypoints(
+    const ::AI::neural_network::data::DswyDataset* dswy,
+    const Tensor& target,
+    std::size_t sample_index,
+    int img_size,
+    int num_classes,
+    bool has_kpt,
+    const std::vector<std::int64_t>& class_kpt_channels) {
+    using ::AI::neural_network::data::dswy_visibility;
+    using ::AI::neural_network::data::PreviewKeypoint;
+    std::vector<PreviewKeypoint> out;
+    if (dswy == nullptr || !has_kpt || img_size <= 0) return out;
+    if (target.ndim() != 2 || target.dim(1) != 5 || target.dim(0) == 0) return out;
+    int iw = 0;
+    int ih = 0;
+    if (!dswy->image_size(sample_index, iw, ih) || iw <= 0 || ih <= 0) return out;
+    const float scale = static_cast<float>(img_size) / static_cast<float>(std::max(iw, ih));
+    const float pad_x =
+        (static_cast<float>(img_size) - static_cast<float>(iw) * scale) * 0.5f;
+    const float pad_y =
+        (static_cast<float>(img_size) - static_cast<float>(ih) * scale) * 0.5f;
+    const auto keypoints = dswy->keypoints_for_image(sample_index);
+    if (keypoints.empty()) return out;
+    const auto& categories = dswy->meta().categories;
+    const std::size_t n_gt = target.dim(0);
+    const float* gt = target.data();
+    out.reserve(keypoints.size());
+    for (const auto& kp : keypoints) {
+        if (kp.from_generic) continue;
+        if (kp.v == dswy_visibility::absent) continue;
+        if (kp.slot < 0) continue;
+        const std::size_t g = static_cast<std::size_t>(kp.annotation_index);
+        if (kp.annotation_index < 0 || g >= n_gt) continue;
+        const int cls = static_cast<int>(gt[g * 5 + 0]);
+        if (cls < 0 || cls >= num_classes) continue;
+        // 保护类/无槽位类不画（数据集元数据判据）；无关键点通道的类同样跳过。
+        if (static_cast<std::size_t>(cls) < categories.size()) {
+            const auto& cat = categories[static_cast<std::size_t>(cls)];
+            if (cat.protected_flag || cat.keypoint_slot < 0) continue;
+        }
+        if (cls >= static_cast<int>(class_kpt_channels.size()) ||
+            class_kpt_channels[static_cast<std::size_t>(cls)] <= 0) {
+            continue;
+        }
+        PreviewKeypoint p;
+        p.class_id = cls;
+        p.slot = kp.slot;
+        p.x = (kp.x * scale + pad_x) / static_cast<float>(img_size);
+        p.y = (kp.y * scale + pad_y) / static_cast<float>(img_size);
+        p.visibility = static_cast<float>(static_cast<int>(kp.v));
+        p.valid = true;  // 坐标越界由绘制层门禁再判
+        out.push_back(p);
+    }
+    return out;
+}
+
+} // namespace
+#endif
+
+// 当前批次图像网格 + 按类别着色的 GT 框 + GT 关键点（v1 dag_trainer.cpp:2119-2131
+// 同款：data::batch_visualizer 绘制 + cv::imshow 独立窗口「训练样本」+ waitKey(1)）。
+// 输入是 CPU 侧批数据（取材后、上 GPU 前），实现内不出现 download / 同步等 GPU
+// readback 调用。GT 关键点只在本批触发时按数据集下标收集，关态不产生任何缓冲。
+// 触发即计数：窗口绘制失败（无头/无窗口环境）降级为告警日志，不中断训练也不回滚计数。
 void Trainer::show_batch_preview(const std::vector<Tensor>& inputs,
                                  const std::vector<Tensor>& targets,
+                                 const std::vector<std::size_t>& sample_indices,
                                  int epoch, std::size_t batch_no) {
     ++preview_fire_count_;
 
@@ -1450,8 +1519,23 @@ void Trainer::show_batch_preview(const std::vector<Tensor>& inputs,
     // 开平方；非方图或元素数不足时 draw_batch_preview 返回空图，直接跳过窗口。
     const int flat_per_ch = static_cast<int>(batch_inputs[0].size() / 3);
     const int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
+    // 关键点与 inputs 逐样本对齐（缺索引/缺 target 的样本留空），只在本批触发时构造。
+    std::vector<std::vector<::AI::neural_network::data::PreviewKeypoint>> batch_keypoints;
+    batch_keypoints.reserve(inputs.size());
+    for (std::size_t s = 0; s < inputs.size(); ++s) {
+        if (s < sample_indices.size() && s < targets.size()) {
+            batch_keypoints.push_back(collect_preview_keypoints(
+                dswy_, targets[s], sample_indices[s], img_size, num_classes_, has_kpt_,
+                kpt_spec_.class_kpt_channels));
+        } else {
+            batch_keypoints.emplace_back();
+        }
+    }
+    for (const auto& sample_keypoints : batch_keypoints) {
+        preview_keypoint_count_ += static_cast<std::uint64_t>(sample_keypoints.size());
+    }
     const auto preview = ::AI::neural_network::data::draw_batch_preview(
-        batch_inputs, batch_targets, img_size);
+        batch_inputs, batch_targets, img_size, num_classes_, batch_keypoints);
     if (preview.empty()) return;
     try {
         cv::imshow("训练样本", preview);
@@ -1636,9 +1720,9 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
                 V3TPROF_STAGE("backward", t_backward, 1, 1);
             }
             // 逐样本路径在整批取材完成后出图（与批化路径的批首出图观感一致：窗口
-            // 每批刷新一次，内容都是「本批原图 + GT 框」）
+            // 每批刷新一次，内容都是「本批原图 + GT 框 + GT 关键点」）
             if (preview_now) {
-                show_batch_preview(preview_inputs, preview_targets, epoch, bi + 1);
+                show_batch_preview(preview_inputs, preview_targets, idxs, epoch, bi + 1);
             }
         } else {
         // ── 批维栈化节拍（A1，2026-12-13）───────────────────────────────────
@@ -1680,7 +1764,7 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
             for (const auto& slot : batch_inputs) {
                 if (!slot.empty()) preview_inputs.push_back(slot.front());
             }
-            show_batch_preview(preview_inputs, batch_targets, epoch, bi + 1);
+            show_batch_preview(preview_inputs, batch_targets, idxs, epoch, bi + 1);
         }
         V3TPROF_CONTEXT(static_cast<std::uint64_t>(epoch), static_cast<std::uint64_t>(bi),
                         session_->forward_calls());

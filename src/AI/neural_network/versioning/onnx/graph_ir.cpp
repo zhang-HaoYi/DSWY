@@ -624,6 +624,53 @@ std::vector<int64_t> upsample_scales(size_t factor) {
     return {1, 1, static_cast<int64_t>(factor), static_cast<int64_t>(factor)};
 }
 
+std::vector<int64_t> pose_kpt_flat_shape(size_t kpt_channels) {
+    return {0, static_cast<int64_t>(kpt_channels), -1};
+}
+
+std::vector<int64_t> pose_kpt_mid_shape(size_t kpt_points) {
+    return {0, static_cast<int64_t>(kpt_points), 3, -1};
+}
+
+pose_kpt_slice_spec pose_kpt_xy_slice() {
+    return {{0}, {2}, {2}, {1}};
+}
+
+pose_kpt_slice_spec pose_kpt_vis_slice() {
+    return {{2}, {3}, {2}, {1}};
+}
+
+std::vector<float> pose_anchor_grid(
+    const std::vector<std::pair<size_t, size_t>>& scale_hw) {
+    std::size_t anchors = 0;
+    for (const auto& hw : scale_hw) anchors += hw.first * hw.second;
+    std::vector<float> out(2 * anchors, 0.0f);
+    std::size_t off = 0;
+    for (const auto& hw : scale_hw) {
+        const size_t h = hw.first;
+        const size_t w = hw.second;
+        for (size_t j = 0; j < h * w; ++j) {
+            out[off + j] = static_cast<float>(j % w);
+            out[anchors + off + j] = static_cast<float>(j / w);
+        }
+        off += h * w;
+    }
+    return out;
+}
+
+std::vector<float> pose_stride_values(
+    const std::vector<int>& strides,
+    const std::vector<std::pair<size_t, size_t>>& scale_hw) {
+    std::vector<float> out;
+    for (size_t s = 0; s < scale_hw.size() && s < strides.size(); ++s) {
+        const size_t count = scale_hw[s].first * scale_hw[s].second;
+        for (size_t j = 0; j < count; ++j) {
+            out.push_back(static_cast<float>(strides[s]));
+        }
+    }
+    return out;
+}
+
 std::string join_op_sequence(const std::vector<std::string>& ops) {
     std::string s;
     for (size_t i = 0; i < ops.size(); ++i) {

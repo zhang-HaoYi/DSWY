@@ -10,7 +10,7 @@
 //   E:\文档\work_space\python\除草机-框选-关键点模型\src\keypoint_schema.py
 //   E:\文档\work_space\python\除草机-框选-关键点模型\third_party\ultralytics\cfg\models\v8\yolov8-pose.yaml
 //   examples/yolov8_demo/res/models/yolov8n-pose-关键点-框选/yolov8n-pose-关键点-框选.onnx
-//   （cv4 权重形状 [16,64,3,3]/[16,16,3,3]/[9,16,1,1]，三尺度同形）
+//   （cv4 权重形状 [16,64,3,3]/[16,16,3,3]/[9,16,1,1]，三尺度同构；首层输入通道 64/128/256 不同）
 
 #include "debug/test.hpp"
 #include "AI/neural_network/config/config_parser.h"

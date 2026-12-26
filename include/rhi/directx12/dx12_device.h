@@ -131,6 +131,13 @@ namespace directx12 {
             m_context->present();
         }
 
+        bool resize(uint32_t width, uint32_t height) override {
+            if (!m_context || width == 0 || height == 0) return false;
+            m_context->resize(static_cast<int>(width), static_cast<int>(height));
+            m_extents = extents2d{width, height};
+            return true;
+        }
+
         extents2d get_extents() const override {
             return m_extents;
         }

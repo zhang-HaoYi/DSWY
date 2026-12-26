@@ -1934,6 +1934,12 @@ mylib_add_executable(
 target_link_libraries(test_batch_visualizer PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# 补接线（同 test_v3_batch_preview）：opengl/vulkan 后端注册符号引 DX12 register_backend
+if(WIN32)
+    target_link_libraries(test_batch_visualizer PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_batch_visualizer COMMAND test_batch_visualizer)
 
 # ------------------------------------------------------------------------------
@@ -3614,6 +3620,7 @@ endif()
 if(TARGET mylib_rhi_vulkan)
     target_link_libraries(test_v3_batch_preview PRIVATE mylib_rhi_vulkan)
 endif()
+target_compile_definitions(test_v3_batch_preview PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_v3_batch_preview COMMAND test_v3_batch_preview)
 set_tests_properties(test_v3_batch_preview PROPERTIES TIMEOUT 600)
 
@@ -3793,3 +3800,67 @@ if(TARGET mylib_rhi_vulkan)
 endif()
 add_test(NAME test_pose_head_train COMMAND test_pose_head_train)
 set_tests_properties(test_pose_head_train PROPERTIES TIMEOUT 300)
+
+# ==============================================================================
+# T4：examples/model 联动纯逻辑（v1 pose 拒绝判定 / 调色板取色 / 关键点绘制资格 /
+# V3FrameOutcome 关键点对齐 / class 条目槽位 -> pose head spec / 真实 pose 资产槽位元数据）。
+# 直接编译 examples/model 的四个 helper TU（与 model 目标同一份实现，不双写逻辑）；
+# 真实 pose 资产 class_name.txt 缺失时对应用例打印 [SKIP]，main 返回 77（SKIP_RETURN_CODE）。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_model_linkage
+    SOURCES test_model_linkage.cpp
+        ${CMAKE_SOURCE_DIR}/examples/model/pose_model_detect.cpp
+        ${CMAKE_SOURCE_DIR}/examples/model/run/outcome_data.cpp
+        ${CMAKE_SOURCE_DIR}/examples/model/run/visual_style.cpp
+        ${CMAKE_SOURCE_DIR}/examples/model/run/pose_spec_from_entries.cpp
+    DEPENDS ai_neural_network ai_neural_network_v3 parser debug_test
+)
+target_include_directories(test_model_linkage PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/examples/model
+)
+target_link_libraries(test_model_linkage PRIVATE nlohmann_json::nlohmann_json)
+target_compile_definitions(test_model_linkage PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 补接线（同 test_yolov8_config）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_model_linkage PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_model_linkage PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_model_linkage COMMAND test_model_linkage)
+set_tests_properties(test_model_linkage PROPERTIES SKIP_RETURN_CODE 77)
+
+# ==============================================================================
+# T2 修复轮（T4 质量轮必修 2）：pose_head 标准域导出 + det+kpt 双输出回读 +
+# 数值对拍 + 训练 1 轮快照导出（_best / 主产物 / _final）+ 导出件 v3 前端回读前向。
+# 真实 pose 资产与辣椒苗数据集缺失时对应用例 SKIP，main 返回 77（SKIP_RETURN_CODE）。
+# 末尾纯追加，配方照 test_v3_pose_train 块并补 ai_neural_network_v3_frontend。
+# 定向：
+#   cmake --build build --config Release --target test_pose_head_export
+#   ctest --test-dir build -C Release -R "^test_pose_head_export$" --output-on-failure
+# ==============================================================================
+mylib_add_executable(
+    NAME test_pose_head_export
+    SOURCES v3/test_pose_head_export.cpp
+    DEPENDS ai_neural_network_v3_train ai_neural_network_v3_frontend ai_neural_network_v3
+            ai_neural_network parser debug_test
+)
+target_link_libraries(test_pose_head_export PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(test_pose_head_export PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_pose_head_export PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_pose_head_export PRIVATE mylib_rhi_vulkan)
+endif()
+target_compile_definitions(test_pose_head_export PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME test_pose_head_export COMMAND test_pose_head_export)
+set_tests_properties(test_pose_head_export PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)

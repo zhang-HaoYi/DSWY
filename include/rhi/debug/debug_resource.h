@@ -685,6 +685,11 @@ public:
         return std::make_unique<debug_texture>(std::move(inner_texture));
     }
 
+    bool resize(uint32_t width, uint32_t height) override {
+        RHI_DEBUG_API_CALL("swapchain::resize");
+        return inner->resize(width, height);
+    }
+
     swapchain* get_inner() const { return inner.get(); }
 
 private:

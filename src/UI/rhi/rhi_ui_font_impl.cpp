@@ -319,12 +319,13 @@ void rhi_ui_font_impl::fill_glyph_from_data(const glyph_data& gd, ui_glyph& glyp
     glyph.advance_x = static_cast<float>(gd.advance_x);
     glyph.advance_y = static_cast<float>(gd.advance_y);
     
-    // T4：GL 与 DX12 统一走 RHI 字形图集路径，不再区分后端
+    // T4：GL 与 DX12 统一走 RHI 字形图集路径，不再区分后端。
+    // 图集上传由渲染器在帧初统一批量触发（glyph_atlas::flush_all_dirty），
+    // 此处不再逐字形同步上传（避免首帧逐字形全图上传导致启动长时间黑窗）。
     if (gd.in_atlas && m_atlas) {
         if (!m_atlas_texture) {
             m_atlas_texture = std::make_shared<atlas_texture>();
         }
-        m_atlas->flush_to_gpu();
         m_atlas_texture->set_texture(m_atlas->get_texture(), m_atlas->get_width(), m_atlas->get_height());
         glyph.texture = m_atlas_texture;
         glyph.uv_u0 = gd.atlas_entry.uv.u0;

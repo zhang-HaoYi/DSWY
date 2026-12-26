@@ -4,9 +4,9 @@
 //
 // 只读 IR / WeightBundle，不调用 v1 standard_exporter（C1 边界）。
 // 支持面见 export_ir.h：conv2d / batch_norm / silu / concat / upsample / max_pool2d +
-// c2f / sppf / detect_head（全部展开为标准算子子图，T4-A / T4-B1 / T4-B2）；
-// 其余 op_key ⇒ V3C1030 确定性拒绝 + 节点清单。T4-B2 起本导出器不再产出任何自定义域
-// 节点（custom_nodes 恒 0，opset_import 里不再有 com.mylib.v3）。
+// c2f / sppf / detect_head / pose_head（全部展开为标准算子子图，T4-A / T4-B1 / T4-B2 /
+// T2 修复轮 pose_head）；其余 op_key ⇒ V3C1030 确定性拒绝 + 节点清单。T4-B2 起本导出器
+// 不再产出任何自定义域节点（custom_nodes 恒 0，opset_import 里不再有 com.mylib.v3）。
 //
 // c2f 分解的结构与权重序（逐层对齐 C2fOperator::setup / forward，不按论文猜）：
 //   cv1 CBS（Conv 1x1 → BN → SiLU）→ Split(2, axis=1) →
@@ -23,8 +23,18 @@
 //   cls → [0,nc,-1]）→ 跨尺度 Concat(axis=2) → 单份 DFL（Reshape [0,4,reg_max,-1] →
 //   Transpose [0,2,1,3] → Softmax(axis=1) → Conv(1x1, 权重 = arange(reg_max), 无偏置)
 //   → Reshape [0,4,-1] = dbox）→ cls Sigmoid → 出口 Concat(dbox, cls, axis=1)。
+// pose_head 分解同口径（逐层对齐 PoseHeadOperator::setup / forward_multi，并与
+// matcher::recognize_kpt_branch 的判据同源）：
+//   逐尺度分支（branch_depth-1 个 CBS 3x3/s1/p1 + 1x1 Conv 尾，输出 3K 通道）→
+//   逐尺度 Reshape [0,3K,-1] → 跨尺度 Concat(axis=2) → Reshape [0,K,3,-1] →
+//   xy = Mul(Mul(Slice[0:2], 2.0), strides[A], anchor[2,A])（Add 与 Mul 的自变量顺序
+//   按算子实现：先乘 2、再加 anchor、最后乘 stride）→ vis = Sigmoid(Slice[2:3]) →
+//   Concat(xy, vis, axis=2) → Reshape [0,3K,-1]。
+//   形状/切片/锚点/步长常量取 graph_ir 的共享函数（导出与识别同源，不各写一套）。
+//   只用标准算子（Conv / BatchNormalization / Sigmoid / Mul / Reshape / Concat /
+//   Slice / Add），decode_folded=false 或参数不自洽 ⇒ V3C1032 确定性拒绝。
 // 权重取自 WeightBundle 的 params（CompositeOperator::parameters() 递归序：每 CBS
-// conv 的 w/b 再 BN 的 γ/β）与 running_mean / running_var（BN 出现序）。
+// conv 的 w/b 再 BN 的 γ/β；尾层 w/b）与 running_mean / running_var（BN 出现序）。
 
 #include "AI/neural_network/v3/frontend/onnx/export_ir.h"
 
@@ -559,7 +569,7 @@ mylib::result<void> export_ir_to_onnx(const Ir& ir, const WeightBundle& weights,
         const std::string& k = n.op_key;
         if (k != "conv2d" && k != "batch_norm" && k != "silu" && k != "concat" &&
             k != "upsample" && k != "max_pool2d" && k != "c2f" && k != "sppf" &&
-            k != "detect_head") {
+            k != "detect_head" && k != "pose_head") {
             unsupported.push_back(n.name + "(" + k + ")");
         }
     }
@@ -569,7 +579,7 @@ mylib::result<void> export_ir_to_onnx(const Ir& ir, const WeightBundle& weights,
         return mylib::result<void>::failure(
             mylib::error_code::unsupported,
             "V3C1030 导出失败：本轮标准导出支持面不含 [" + list +
-                "]（复合算子 c2f/sppf/detect_head 均展开为标准算子子图；其余不猜）");
+                "]（复合算子 c2f/sppf/detect_head/pose_head 均展开为标准算子子图；其余不猜）");
     }
 
     // 导出前先 canonicalize（T5 修复轮 P2）：metadata 里的 `mylib_ir_hash` 必须是
@@ -759,6 +769,58 @@ mylib::result<void> export_ir_to_onnx(const Ir& ir, const WeightBundle& weights,
                 }
                 if (!complete || first.size() != 4) continue;
                 shapes[out_v] = {first[0], det_ch, anchors};
+            } else if (n.op_key == "pose_head") {
+                // pose_head 输出形状 [N, 3K, A]：A = 各尺度特征图空间元素数之和
+                // （与 PoseHeadOperator::forward_multi 的跨尺度 Concat(axis=2) 同口径）。
+                std::int64_t kc = 0;
+                std::vector<std::int64_t> in_ch;
+                if (!int_param(n.params, "kpt_channels", kc) || kc <= 0) {
+                    return mylib::result<void>::failure(
+                        mylib::error_code::invalid_argument,
+                        "V3C1032 导出失败：pose_head 节点 " + n.name +
+                            " 缺 kpt_channels 或非正");
+                }
+                if (!int_list_param(n.params, "in_channels_list", in_ch) ||
+                    in_ch.size() != 3) {
+                    return mylib::result<void>::failure(
+                        mylib::error_code::invalid_argument,
+                        "V3C1032 导出失败：pose_head 节点 " + n.name +
+                            " 的 in_channels_list 缺失或不是三尺度");
+                }
+                if (n.inputs.size() != 3) {
+                    return mylib::result<void>::failure(
+                        mylib::error_code::invalid_argument,
+                        "V3C1032 导出失败：pose_head 节点 " + n.name +
+                            " 需要三尺度输入（实际 " + std::to_string(n.inputs.size()) +
+                            " 个）");
+                }
+                std::int64_t anchors = 0;
+                std::int64_t batch = 0;
+                bool complete = true;
+                std::size_t si = 0;
+                for (const auto& [port, v] : n.inputs) {
+                    (void)port;
+                    const auto* sh = shape_of(v);
+                    if (!sh) { complete = false; break; }
+                    if (sh->size() != 4) {
+                        return fail_shape(n.name, " 的输入不是 NCHW 四维");
+                    }
+                    if ((*sh)[1] != in_ch[si]) {
+                        return mylib::result<void>::failure(
+                            mylib::error_code::invalid_argument,
+                            "V3C1032 导出失败：pose_head 节点 " + n.name + " 的第 " +
+                                std::to_string(si) + " 个输入通道数 " +
+                                std::to_string((*sh)[1]) + " 与 in_channels_list[" +
+                                std::to_string(si) + "]=" + std::to_string(in_ch[si]) +
+                                " 不符");
+                    }
+                    if (si == 0) batch = (*sh)[0];
+                    if ((*sh)[2] < 0 || (*sh)[3] < 0) { complete = false; break; }
+                    anchors += (*sh)[2] * (*sh)[3];
+                    ++si;
+                }
+                if (!complete || si != 3) continue;
+                shapes[out_v] = {batch, kc, anchors};
             } else {
                 continue;
             }
@@ -1367,6 +1429,338 @@ mylib::result<void> export_ir_to_onnx(const Ir& ir, const WeightBundle& weights,
                 out->output = {out_v};
                 out->attribute = {attr_int("axis", 1)};
                 g.node.push_back(out);
+            }
+            continue;
+        }
+
+        // ── pose_head：标准域分解（T2 修复轮；C4 标准域硬要求，不用自定义域）──────────
+        // 结构与权重序逐层对齐 PoseHeadOperator::setup / forward_multi，并与
+        // matcher::recognize_kpt_branch 的识别判据同源：
+        //   逐尺度 [CBS x (branch_depth-1), 1x1 Conv 尾] → Reshape [0,3K,-1] →
+        //   Concat(axis=2) → Reshape [0,K,3,-1] → xy/vis 切片、2x、anchor、stride、
+        //   Sigmoid → Concat(xy, vis, axis=2) → Reshape [0,3K,-1]。
+        // 形状/切片/锚点/步长常量取 graph_ir 的共享函数；参数或权重槽不自洽 ⇒ V3C1032。
+        if (n.op_key == "pose_head") {
+            std::int64_t kc = 0, bd = 0;
+            std::vector<std::int64_t> kpt_shape, strides, in_ch, cbs_ch;
+            if (!int_param(n.params, "kpt_channels", kc) ||
+                !int_param(n.params, "branch_depth", bd) ||
+                !int_list_param(n.params, "kpt_shape", kpt_shape) ||
+                !int_list_param(n.params, "strides", strides) ||
+                !int_list_param(n.params, "in_channels_list", in_ch) ||
+                !int_list_param(n.params, "cbs_channels", cbs_ch)) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：pose_head 节点 " + n.name +
+                        " 缺结构参数（kpt_channels / kpt_shape / strides / "
+                        "in_channels_list / decode_folded / branch_depth / cbs_channels）");
+            }
+            const auto bad = [&n](const std::string& why) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：pose_head 节点 " + n.name + " " + why);
+            };
+            const bool decode_folded = bool_param(n.params, "decode_folded", false);
+            if (!decode_folded) {
+                return bad("的 decode_folded 必须为 true（标准子图只表达图内已解码的 "
+                           "letterbox 像素 + vis sigmoid；不做二次解码）");
+            }
+            if (kpt_shape.size() != 2 || kpt_shape[0] < 1 || kpt_shape[1] != 3) {
+                return bad("的 kpt_shape 非法（须为 [K,3]，K >= 1）");
+            }
+            const std::size_t kpt_points = static_cast<std::size_t>(kpt_shape[0]);
+            if (kc <= 0 || kc != kpt_shape[0] * 3) {
+                return bad("的 kpt_channels=" + std::to_string(kc) +
+                           " 与 kpt_shape=[" + std::to_string(kpt_shape[0]) +
+                           ",3] 不互洽（期望 3K=" + std::to_string(kpt_shape[0] * 3) + "）");
+            }
+            if (strides.size() != 3 || strides[0] <= 0 || strides[1] <= 0 ||
+                strides[2] <= 0) {
+                return bad("的 strides 必须是 3 个正整数（三尺度）");
+            }
+            if (!(strides[0] < strides[1] && strides[1] < strides[2])) {
+                return bad("的 strides 必须严格递增（v3 识别侧锚点/步长自证要求）");
+            }
+            if (in_ch.size() != 3 || in_ch[0] <= 0 || in_ch[1] <= 0 || in_ch[2] <= 0) {
+                return bad("的 in_channels_list 必须是 3 个正整数（三尺度）");
+            }
+            if (bd < 1) {
+                return bad("的 branch_depth 必须是正整数（>=1）");
+            }
+            const std::size_t bds = static_cast<std::size_t>(bd);
+            if (cbs_ch.size() != bds * 3) {
+                return bad("的 cbs_channels 长度 " + std::to_string(cbs_ch.size()) +
+                           " 与 3 x branch_depth=" + std::to_string(bds * 3) + " 不一致");
+            }
+            for (std::size_t i = 0; i < cbs_ch.size(); ++i) {
+                if (cbs_ch[i] <= 0) {
+                    return bad("的 cbs_channels[" + std::to_string(i) + "] 必须为正");
+                }
+            }
+            for (std::size_t s = 0; s < 3; ++s) {
+                if (cbs_ch[s * bds + bds - 1] != kc) {
+                    return bad("的尺度 " + std::to_string(s) + " 尾层通道 " +
+                               std::to_string(cbs_ch[s * bds + bds - 1]) +
+                               " 与 kpt_channels=" + std::to_string(kc) +
+                               " 不一致（cbs_channels 末项必须 = 3K）");
+                }
+            }
+            if (n.inputs.size() != 3) {
+                return bad("需要三尺度输入（实际 " + std::to_string(n.inputs.size()) +
+                           " 个）");
+            }
+            const std::size_t expect_params = 3 * ((bds - 1) * 4 + 2);
+            const std::size_t expect_running = 3 * (bds - 1);
+            if (nw->params.size() != expect_params ||
+                nw->running_mean.size() != expect_running ||
+                nw->running_var.size() != expect_running) {
+                return bad("权重槽数不符（参数 " + std::to_string(nw->params.size()) +
+                           " / running " + std::to_string(nw->running_mean.size()) +
+                           "·" + std::to_string(nw->running_var.size()) +
+                           "；按 branch_depth=" + std::to_string(bd) +
+                           " × 3 尺度应为 " + std::to_string(expect_params) + " 参数 + " +
+                           std::to_string(expect_running) + " running）");
+            }
+            // 数据输入（端口序）与逐尺度特征图尺寸：形状必须已推导且通道匹配
+            std::vector<std::string> data_v(3);
+            std::vector<std::size_t> fh(3), fw(3);
+            {
+                std::size_t si = 0;
+                for (const auto& [port, v] : n.inputs) {
+                    (void)port;
+                    const auto* sh = shape_of(v);
+                    if (!sh || sh->size() != 4) {
+                        return bad("的第 " + std::to_string(si) +
+                                   " 个输入不是 NCHW 四维（无形状）");
+                    }
+                    if ((*sh)[1] != in_ch[si]) {
+                        return bad("的第 " + std::to_string(si) + " 个输入通道数 " +
+                                   std::to_string((*sh)[1]) + " 与 in_channels_list[" +
+                                   std::to_string(si) + "]=" +
+                                   std::to_string(in_ch[si]) + " 不符");
+                    }
+                    if ((*sh)[2] <= 0 || (*sh)[3] <= 0) {
+                        return bad("的第 " + std::to_string(si) +
+                                   " 个输入空间维非正（导出需要静态特征图尺寸）");
+                    }
+                    data_v[si] = v;
+                    fh[si] = static_cast<std::size_t>((*sh)[2]);
+                    fw[si] = static_cast<std::size_t>((*sh)[3]);
+                    ++si;
+                }
+            }
+            // 锚点/步长自证：导出图输入维须静态，且 H_s = H_in / stride_s、W_s = W_in /
+            // stride_s（与 matcher 识别侧读出的 strides 常量分段口径一致）。
+            if (opts.input_dims.size() != 4 || opts.input_dims[2] <= 0 ||
+                opts.input_dims[3] <= 0) {
+                return bad("的标准导出要求静态 NCHW 图输入维（opts.input_dims 含正 H/W）");
+            }
+            for (std::size_t s = 0; s < 3; ++s) {
+                const std::int64_t st = strides[s];
+                const std::int64_t want_h = opts.input_dims[2] / st;
+                const std::int64_t want_w = opts.input_dims[3] / st;
+                if (want_h <= 0 || want_w <= 0 ||
+                    static_cast<std::int64_t>(fh[s]) != want_h ||
+                    static_cast<std::int64_t>(fw[s]) != want_w) {
+                    return bad("的尺度 " + std::to_string(s) + " 特征图 " +
+                               std::to_string(fh[s]) + "x" + std::to_string(fw[s]) +
+                               " 与输入维/stride（" + std::to_string(opts.input_dims[2]) +
+                               "x" + std::to_string(opts.input_dims[3]) + " / " +
+                               std::to_string(st) + " = " + std::to_string(want_h) + "x" +
+                               std::to_string(want_w) + "）不自洽，无法通过 v3 前端回读");
+                }
+            }
+
+            // 1) 逐尺度分支（权重槽按 scale-major：每 CBS 4 参数 + 1 running，尾层 2 参数）
+            std::vector<std::string> raw_v(3);
+            std::size_t pidx = 0;
+            std::size_t ridx = 0;
+            for (std::size_t s = 0; s < 3; ++s) {
+                std::string cur = data_v[s];
+                std::size_t layer_in = static_cast<std::size_t>(in_ch[s]);
+                const std::size_t base = s * bds;
+                for (std::size_t b = 0; b + 1 < bds; ++b) {
+                    const std::size_t out_c = static_cast<std::size_t>(cbs_ch[base + b]);
+                    cbs_weights w;
+                    w.conv_w = &nw->params[pidx + 0];
+                    w.conv_b = &nw->params[pidx + 1];
+                    w.gamma = &nw->params[pidx + 2];
+                    w.beta = &nw->params[pidx + 3];
+                    w.mean = &nw->running_mean[ridx];
+                    w.var = &nw->running_var[ridx];
+                    pidx += 4;
+                    ++ridx;
+                    const std::string cscope = n.name + ".s" + std::to_string(s) +
+                                               ".cv" + std::to_string(b + 1);
+                    const std::string l_out = cscope + ".out";
+                    auto r = emit_std_cbs(g, n.name, w, layer_in, out_c, 3, 1, 1,
+                                          cscope, cur, l_out, init_count, elems);
+                    if (!r.ok()) return r;
+                    cur = l_out;
+                    layer_in = out_c;
+                }
+                const std::size_t tail_out =
+                    static_cast<std::size_t>(cbs_ch[base + bds - 1]);
+                const std::string tscope = n.name + ".s" + std::to_string(s) + ".tail";
+                raw_v[s] = n.name + ".s" + std::to_string(s) + ".raw";
+                auto r = emit_std_conv_bias(g, n.name, &nw->params[pidx + 0],
+                                            &nw->params[pidx + 1], layer_in, tail_out,
+                                            1, 1, 0, tscope, cur, raw_v[s], init_count,
+                                            elems);
+                if (!r.ok()) return r;
+                pidx += 2;
+            }
+            if (pidx != expect_params || ridx != expect_running) {
+                return bad("权重槽切分后计数与结构不一致（内部错误）");
+            }
+
+            // 2) 跨尺度拼接口径与解码常量（graph_ir 共享函数，与 matcher 同源）
+            std::vector<std::pair<std::size_t, std::size_t>> hw_runs;
+            hw_runs.reserve(3);
+            for (std::size_t s = 0; s < 3; ++s) hw_runs.emplace_back(fh[s], fw[s]);
+            const std::size_t anchors =
+                fh[0] * fw[0] + fh[1] * fw[1] + fh[2] * fw[2];
+            const std::vector<float> anchor_vals = ver::pose_anchor_grid(hw_runs);
+            const std::vector<int> stride_ints = {static_cast<int>(strides[0]),
+                                                  static_cast<int>(strides[1]),
+                                                  static_cast<int>(strides[2])};
+            const std::vector<float> stride_vals =
+                ver::pose_stride_values(stride_ints, hw_runs);
+
+            // 3) 逐尺度 Reshape [0,3K,-1] → Concat(axis=2)
+            const std::vector<int64_t> flat_shape =
+                ver::pose_kpt_flat_shape(static_cast<std::size_t>(kc));
+            const std::vector<int64_t> mid_shape = ver::pose_kpt_mid_shape(kpt_points);
+            std::vector<std::string> flat_v(3);
+            for (std::size_t s = 0; s < 3; ++s) {
+                const std::string sscope = n.name + ".s" + std::to_string(s);
+                const std::string shape_n = sscope + ".flat.shape";
+                add_int64_initializer(g, shape_n, {3}, flat_shape);
+                ++init_count;
+                flat_v[s] = sscope + ".flat";
+                auto rs = std::make_shared<pnn::node>();
+                rs->name = sscope + ".Reshape";
+                rs->op_type = "Reshape";
+                rs->input = {raw_v[s], shape_n};
+                rs->output = {flat_v[s]};
+                g.node.push_back(rs);
+            }
+            const std::string kpt_cat = n.name + ".kpt_cat";
+            {
+                auto c = std::make_shared<pnn::node>();
+                c->name = n.name + ".kpt.Concat";
+                c->op_type = "Concat";
+                c->input = flat_v;
+                c->output = {kpt_cat};
+                c->attribute = {attr_int("axis", 2)};
+                g.node.push_back(c);
+            }
+
+            // 4) 展开 Reshape [0,K,3,-1] 与 xy/vis 切片（图内折叠的 kpts_decode）
+            const std::string mid_shape_n = n.name + ".kpt_mid.shape";
+            add_int64_initializer(g, mid_shape_n, {4}, mid_shape);
+            ++init_count;
+            const std::string kpt_mid = n.name + ".kpt_mid";
+            {
+                auto rs = std::make_shared<pnn::node>();
+                rs->name = n.name + ".MidReshape";
+                rs->op_type = "Reshape";
+                rs->input = {kpt_cat, mid_shape_n};
+                rs->output = {kpt_mid};
+                g.node.push_back(rs);
+            }
+            auto add_slice = [&](const std::string& tag,
+                                 const ver::pose_kpt_slice_spec& spec,
+                                 const std::string& out_name) {
+                const std::string prefix = n.name + "." + tag;
+                const std::string n_starts = prefix + ".starts";
+                const std::string n_ends = prefix + ".ends";
+                const std::string n_axes = prefix + ".axes";
+                const std::string n_steps = prefix + ".steps";
+                add_int64_initializer(g, n_starts, {1}, spec.starts);
+                add_int64_initializer(g, n_ends, {1}, spec.ends);
+                add_int64_initializer(g, n_axes, {1}, spec.axes);
+                add_int64_initializer(g, n_steps, {1}, spec.steps);
+                init_count += 4;
+                auto sl = std::make_shared<pnn::node>();
+                sl->name = prefix + ".Slice";
+                sl->op_type = "Slice";
+                sl->input = {kpt_mid, n_starts, n_ends, n_axes, n_steps};
+                sl->output = {out_name};
+                g.node.push_back(sl);
+            };
+            const std::string xy_slice = n.name + ".xy_slice";
+            const std::string vis_slice = n.name + ".vis_slice";
+            add_slice("xy", ver::pose_kpt_xy_slice(), xy_slice);
+            add_slice("vis", ver::pose_kpt_vis_slice(), vis_slice);
+
+            const std::string vis_prob = n.name + ".vis_prob";
+            {
+                auto sg = std::make_shared<pnn::node>();
+                sg->name = n.name + ".vis.Sigmoid";
+                sg->op_type = "Sigmoid";
+                sg->input = {vis_slice};
+                sg->output = {vis_prob};
+                g.node.push_back(sg);
+            }
+            const std::string scale2_n = n.name + ".scale2";
+            add_initializer(g, scale2_n, {1}, {ver::kPoseKptCenterScale});
+            const std::string anchor_n = n.name + ".anchor";
+            add_initializer(g, anchor_n, {2, static_cast<std::int64_t>(anchors)},
+                            anchor_vals);
+            const std::string strides_n = n.name + ".strides";
+            add_initializer(g, strides_n, {1, static_cast<std::int64_t>(anchors)},
+                            stride_vals);
+            init_count += 3;
+            elems += 1 + anchor_vals.size() + stride_vals.size();
+
+            const std::string xy_x2 = n.name + ".xy_x2";
+            {
+                auto m = std::make_shared<pnn::node>();
+                m->name = n.name + ".xy.Mul2";
+                m->op_type = "Mul";
+                m->input = {xy_slice, scale2_n};
+                m->output = {xy_x2};
+                g.node.push_back(m);
+            }
+            const std::string xy_center = n.name + ".xy_center";
+            {
+                auto a = std::make_shared<pnn::node>();
+                a->name = n.name + ".xy.AddAnchor";
+                a->op_type = "Add";
+                a->input = {xy_x2, anchor_n};
+                a->output = {xy_center};
+                g.node.push_back(a);
+            }
+            const std::string xy_pixels = n.name + ".xy_pixels";
+            {
+                auto m = std::make_shared<pnn::node>();
+                m->name = n.name + ".xy.MulStride";
+                m->op_type = "Mul";
+                m->input = {xy_center, strides_n};
+                m->output = {xy_pixels};
+                g.node.push_back(m);
+            }
+            const std::string kpt_concat = n.name + ".kpt_concat";
+            {
+                auto c = std::make_shared<pnn::node>();
+                c->name = n.name + ".KptConcat";
+                c->op_type = "Concat";
+                c->input = {xy_pixels, vis_prob};
+                c->output = {kpt_concat};
+                c->attribute = {attr_int("axis", 2)};
+                g.node.push_back(c);
+            }
+            {
+                const std::string out_shape_n = n.name + ".out.shape";
+                add_int64_initializer(g, out_shape_n, {3}, flat_shape);
+                ++init_count;
+                auto ro = std::make_shared<pnn::node>();
+                ro->name = n.name + ".out.Reshape";
+                ro->op_type = "Reshape";
+                ro->input = {kpt_concat, out_shape_n};
+                ro->output = {out_v};
+                g.node.push_back(ro);
             }
             continue;
         }

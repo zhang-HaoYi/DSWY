@@ -47,13 +47,14 @@ namespace ui {
         }
         m_current_width = width;
         m_current_height = height;
-        const bool is_dx = m_rhi_device->get_backend_type() == rhi::backend_type::directx12;
-        // 正交投影（屏幕像素 → NDC）；DX12 Y 向下，GL Y 向上
+        // 正交投影（屏幕像素 → NDC）：GL 与 D3D 视口都把 NDC y=+1 映射到屏幕顶部，
+        // 屏幕坐标 y 向下，故两后端同式 y' = 1 - 2y/h（不可按后端翻转 y 符号，
+        // 否则 DX12 画面上下颠倒）。
         m_projection[0] = 2.0f / width;
-        m_projection[5] = is_dx ? (2.0f / height) : (-2.0f / height);
+        m_projection[5] = -2.0f / height;
         m_projection[10] = -1.0f;
         m_projection[12] = -1.0f;
-        m_projection[13] = is_dx ? -1.0f : 1.0f;
+        m_projection[13] = 1.0f;
         m_projection[15] = 1.0f;
 
         if (!initialize_rhi_resources()) {
@@ -218,14 +219,15 @@ namespace ui {
     void rhi_ui_renderer::resize(int width, int height) {
         m_current_width = width;
         m_current_height = height;
-        const bool is_dx = m_rhi_device &&
-            m_rhi_device->get_backend_type() == rhi::backend_type::directx12;
         m_projection[0] = 2.0f / width;
-        m_projection[5] = is_dx ? (2.0f / height) : (-2.0f / height);
-        m_projection[13] = is_dx ? -1.0f : 1.0f;
+        m_projection[5] = -2.0f / height;
+        m_projection[12] = -1.0f;
+        m_projection[13] = 1.0f;
     }
 
     void rhi_ui_renderer::begin_frame() {
+        // 帧初统一上传上一帧新打包的字形图集（每次仅一次全图上传，避免逐字形同步上传）
+        glyph_atlas::flush_all_dirty();
         m_draw_call_count = 0;
         m_vertex_count = 0;
         m_vertices.clear();
@@ -236,7 +238,17 @@ namespace ui {
     }
 
     void rhi_ui_renderer::end_frame() {
-        if (!m_vertices.empty()) flush_batch();
+        if (!m_vertices.empty()) {
+            flush_batch();
+        } else if (!m_frame_cleared) {
+            // 空帧也清一次默认回缓冲：FLIP_DISCARD 交换链每帧丢弃旧内容
+            const color clear_color(
+                static_cast<uint8_t>(m_clear_color[0] * 255.0f + 0.5f),
+                static_cast<uint8_t>(m_clear_color[1] * 255.0f + 0.5f),
+                static_cast<uint8_t>(m_clear_color[2] * 255.0f + 0.5f),
+                static_cast<uint8_t>(m_clear_color[3] * 255.0f + 0.5f));
+            clear(clear_color);
+        }
     }
 
     void rhi_ui_renderer::clear(const color& c) {
@@ -246,7 +258,6 @@ namespace ui {
         cmd->begin();
         begin_target_pass(cmd, true);
         if (m_target_render_pass && m_target_framebuffer) cmd->end_render_pass();
-        else if (m_target_render_pass && m_target_framebuffer) cmd->end_render_pass();
         else cmd->end_default_render_pass();
         cmd->end();
         cmd->submit_and_wait();
@@ -513,12 +524,9 @@ namespace ui {
 
         auto* cmd = m_rhi_res.command_buffer.get();
         cmd->begin();
-        begin_target_pass(cmd, false);
-        cmd->set_viewport(0, 0, static_cast<float>(m_current_width), static_cast<float>(m_current_height));
-        if (m_scissor_enabled) {
-            rect sc = get_current_scissor();
-            cmd->set_scissor(sc.x, sc.y, sc.width, sc.height);
-        }
+        begin_target_pass(cmd, !m_frame_cleared);
+        m_frame_cleared = true;
+        apply_viewport_scissor(cmd);
         cmd->set_blend_state(true);
         cmd->bind_graphics_pipeline(m_rhi_res.sdf_pipeline.get(), m_rhi_res.pipeline_layout.get());
         cmd->set_graphics_uniform_matrix4f(static_cast<uint32_t>(m_sdf_projection_loc), m_projection);
@@ -589,12 +597,9 @@ namespace ui {
 
         auto* cmd = m_rhi_res.command_buffer.get();
         cmd->begin();
-        begin_target_pass(cmd, false);
-        cmd->set_viewport(0, 0, static_cast<float>(m_current_width), static_cast<float>(m_current_height));
-        if (m_scissor_enabled) {
-            rect sc = get_current_scissor();
-            cmd->set_scissor(sc.x, sc.y, sc.width, sc.height);
-        }
+        begin_target_pass(cmd, !m_frame_cleared);
+        m_frame_cleared = true;
+        apply_viewport_scissor(cmd);
         cmd->set_blend_state(true);
         cmd->bind_graphics_pipeline(m_rhi_res.sdf_text_pipeline.get(), m_rhi_res.pipeline_layout.get());
         cmd->set_graphics_uniform_matrix4f(static_cast<uint32_t>(m_sdf_text_projection_loc), m_projection);
@@ -829,14 +834,9 @@ namespace ui {
 
         auto* cmd = m_rhi_res.command_buffer.get();
         cmd->begin();
-        begin_target_pass(cmd, false);
-        cmd->set_viewport(0, 0, static_cast<float>(m_current_width), static_cast<float>(m_current_height));
-        const rect sc = get_current_scissor();
-        const int32_t sx = (std::max)(0, sc.x);
-        const int32_t sy = (std::max)(0, sc.y);
-        const uint32_t sw = static_cast<uint32_t>((std::max)(0, (std::min)(sc.width, m_current_width - sx)));
-        const uint32_t sh = static_cast<uint32_t>((std::max)(0, (std::min)(sc.height, m_current_height - sy)));
-        cmd->set_scissor(sx, sy, sw, sh);
+        begin_target_pass(cmd, !m_frame_cleared);
+        m_frame_cleared = true;
+        apply_viewport_scissor(cmd);
         cmd->set_blend_state(true);
         cmd->bind_graphics_pipeline(m_rhi_res.main_pipeline.get(), m_rhi_res.pipeline_layout.get());
         cmd->set_graphics_uniform_matrix4f(static_cast<uint32_t>(m_projection_location), m_projection);
@@ -857,6 +857,17 @@ namespace ui {
         m_vertex_count += m_vertices.size();
         m_vertices.clear();
         m_indices.clear();
+    }
+
+    void rhi_ui_renderer::apply_viewport_scissor(rhi::command_buffer* cmd) {
+        if (!cmd) return;
+        cmd->set_viewport(0, 0, static_cast<float>(m_current_width), static_cast<float>(m_current_height));
+        const rect sc = get_current_scissor();
+        const int32_t sx = (std::max)(0, sc.x);
+        const int32_t sy = (std::max)(0, sc.y);
+        const uint32_t sw = static_cast<uint32_t>((std::max)(0, (std::min)(sc.width, m_current_width - sx)));
+        const uint32_t sh = static_cast<uint32_t>((std::max)(0, (std::min)(sc.height, m_current_height - sy)));
+        cmd->set_scissor(sx, sy, sw, sh);
     }
 
 } // namespace ui

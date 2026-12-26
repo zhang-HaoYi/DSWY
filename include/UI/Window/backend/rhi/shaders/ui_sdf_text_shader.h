@@ -45,10 +45,11 @@ inline std::string ui_sdf_text_combined_glsl() {
 // ═══════════════════════════════════════════════════════════════════════════
 // DirectX 12 / HLSL（SM 5.0，原生；顶点复用 k_ui_sdf_vs_hlsl）
 // b0 布局：0..15 u_projection、16..19 u_color、20 u_sdf_scale
+// 矩阵布局：列主序（与 C++ 上传及 OpenGL 约定一致），不可写 row_major。
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_ui_sdf_text_vs_hlsl = R"(
 cbuffer UISDFTextConstants : register(b0) {
-    row_major float4x4 u_projection;
+    float4x4 u_projection;
     float4 u_color;
     float  u_sdf_scale;
     float3 u_pad;
@@ -77,7 +78,7 @@ Texture2D    u_texture : register(t0);
 SamplerState u_sampler : register(s0);
 
 cbuffer UISDFTextConstants : register(b0) {
-    row_major float4x4 u_projection;
+    float4x4 u_projection;
     float4 u_color;
     float  u_sdf_scale;
     float3 u_pad;

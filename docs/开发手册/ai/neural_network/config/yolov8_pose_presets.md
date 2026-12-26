@@ -85,7 +85,7 @@ inline constexpr char YOLOV8N_POSE_KEYPOINT_JSON[];
 | `detect` | 同标准条（`num_classes="auto"`、`[64,64,64]` 分支通道） |
 | `pose_head` | `kpt_channels=9`、`kpt_shape=[3,3]`、`cbs_channels=[16,16,9] x 3`（其余同标准条） |
 
-`cbs_channels` 按 scale-major 展平：每尺度三层（3x3 Conv-BN-SiLU、3x3 Conv-BN-SiLU、1x1 Conv 尾），由 `c4 = max(ch[0]/4, nk)` 与 `nk = K*3` 推出：标准条 `max(16,51)=51`，魔改条 `max(16,9)=16`。魔改条通道已对照仓内真实资产 `examples/yolov8_demo/res/models/yolov8n-pose-关键点-框选/yolov8n-pose-关键点-框选.onnx` 的 `model.22.cv4.{0,1,2}.{0,1,2}` 权重形状（`[16,64,3,3]`/`[16,16,3,3]`/`[9,16,1,1]` 三尺度同形）。
+`cbs_channels` 按 scale-major 展平：每尺度三层（3x3 Conv-BN-SiLU、3x3 Conv-BN-SiLU、1x1 Conv 尾），由 `c4 = max(ch[0]/4, nk)` 与 `nk = K*3` 推出：标准条 `max(16,51)=51`，魔改条 `max(16,9)=16`。魔改条通道已对照仓内真实资产 `examples/yolov8_demo/res/models/yolov8n-pose-关键点-框选/yolov8n-pose-关键点-框选.onnx` 的 `model.22.cv4.{0,1,2}.{0,1,2}` 权重形状（`[16,64,3,3]`/`[16,16,3,3]`/`[9,16,1,1]` 三尺度同构：输出通道模式相同，首层输入通道分别为 64/128/256）。
 
 ### 3.3 共享尾（两版一致）
 
@@ -151,7 +151,7 @@ inline constexpr char YOLOV8N_POSE_KEYPOINT_JSON[];
 
 - 预设字符串是完整 JSON 顶层对象，含 `name`、`operators`、`version`、`loss`、`connections`（魔改条另有顶层 `kpt_shape` / `flip_idx`，标准条有顶层 `kpt_shape`），可直接传给 `ConfigParser::parse_json`。
 - `ConfigParser::validate`：`pose_head` 是 v3 专属复合算子，在 v1 算子工厂注册表中不存在（`OperatorRegistry::create("pose_head")` 仍确定性失败，见 [config_parser.md](./config_parser.md) §3.3）；validate 对该类型做配置层放行，因此两条 pose 预设可通过校验。该放行只影响校验，不改变 v1 创建能力。
-- v3 JSON 前端（`lower_json_config`）把 `detect_head` 与 `pose_head` 两个节点都收为图输出：有 `detect_head` 收 det，有 `pose_head` 再收 kpt（det 在前 kpt 在后）；两者参数 schema 分别为 `detect_head`（6 键）与 `pose_head`（7 键），见 [../v3/multitask.md](../v3/multitask.md)。
+- v3 JSON 前端（`lower_json_config`）把 `detect_head` 与 `pose_head` 两个节点都收为图输出：有 `detect_head` 收 det，有 `pose_head` 再收 kpt（det 在前 kpt 在后）；两者参数 schema 分别为 `detect_head`（8 项；本预设只写 6 键）与 `pose_head`（7 键），见 [../v3/multitask.md](../v3/multitask.md)。
 - 训练侧 `MODEL_PRESETS`（[../../../../../examples/model/train/train_presets.h](../../../../../examples/model/train/train_presets.h)）注册 `yolov8n-pose` 与 `yolov8n-pose-kpt` 两条，训练界面按名称列出。
 
 ### 4.5 测试锚点

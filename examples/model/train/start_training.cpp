@@ -23,6 +23,7 @@
 #include <nlohmann/json.hpp>
 
 #include "message/print.hpp"
+#include "pose_model_detect.h"
 #include "UI/Terminal/control/interactive_menu.h"
 #include "UI/Terminal/control/text_input.h"
 #include "AI/neural_network/training/dag_trainer.h"
@@ -47,6 +48,15 @@ using namespace AI::neural_network::training;
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 namespace app {
+
+// T4/C2：v1 训练入口对 pose 的拒绝判定（结构事实：所选网络配置/预设是否含
+// pose_head 算子）。V3 训练引擎不在此列；v1 训练体本身保持冻结不改。
+static bool pose_blocked_for_v1(const TrainAppConfig& app_cfg, PoseFact& fact) {
+    if (app_cfg.train_engine == DemoTrainEngine::V3) return false;
+    fact = training_selection_pose(app_cfg.network_config_path,
+                                   app_cfg.selected_preset_name, app_cfg.model_name);
+    return fact.is_pose;
+}
 
 // ==================== 训练主体（原 start_training 内联体）====================
 
@@ -325,6 +335,13 @@ static void training_body_v1(TrainAppConfig& app_cfg) {
 // 形制照推理界面：枚举 + 状态行 + 子菜单 + 单一分发。V3 走 v3 训练后端
 // （train/train_v3.cpp，产物 ONNX-only）；其余落 v1 原训练体（冻结，零逻辑改动）。
 static void training_body(TrainAppConfig& app_cfg) {
+    PoseFact pose_fact;
+    if (pose_blocked_for_v1(app_cfg, pose_fact)) {
+        LOG_ERROR("{}：所选训练网络结构为 pose（依据: {}）。请在「配置参数 -> 训练引擎」"
+                  "改选 V3 后重试（本次不启动 v1 训练）",
+                  kPoseV1RejectText, pose_fact.basis);
+        return;
+    }
     if (app_cfg.train_engine == DemoTrainEngine::V3) {
         run_training_v3(app_cfg);
         return;
@@ -355,6 +372,18 @@ void start_training(TrainAppConfig& app_cfg) {
     if (app_cfg.dataset_path.empty()) {
         LOG_ERROR("未设置数据集路径！请在参数中设置。");
         return;
+    }
+
+    // T4/C2：v1 训练入口的 pose 拒绝（状态行提示 + 阻止进入确认菜单/训练）；
+    // 判定基于网络结构事实（配置文件/预设 JSON 是否含 pose_head），不看预设名。
+    {
+        PoseFact pose_fact;
+        if (pose_blocked_for_v1(app_cfg, pose_fact)) {
+            LOG_ERROR("[训练入口] {}：所选训练网络结构为 pose（依据: {}）。请在"
+                      "「配置参数 -> 训练引擎」改选 V3 后重试",
+                      kPoseV1RejectText, pose_fact.basis);
+            return;
+        }
     }
 
     // 确认菜单：配置摘要按行拆分为只读项内嵌展示，操作项位于摘要之后

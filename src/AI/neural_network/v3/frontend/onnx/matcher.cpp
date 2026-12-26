@@ -46,6 +46,13 @@ using g::is_identity_bn;
 using g::kDflSides;
 using g::expand_shape;
 using g::kBnIdentityEps;
+using g::kPoseKptCenterScale;
+using g::pose_anchor_grid;
+using g::pose_kpt_flat_shape;
+using g::pose_kpt_mid_shape;
+using g::pose_kpt_slice_spec;
+using g::pose_kpt_vis_slice;
+using g::pose_kpt_xy_slice;
 using g::kGraphFormFused;
 // 图输入在内部"张量句柄"里的前缀（emit_value 的返回哨兵；不写成 connection）。
 // T5 修复轮 P1：句柄**携带源图输入张量的真实名字**，前端才能把源节点输入绑定到正确的
@@ -442,7 +449,11 @@ private:
     bool recognize_dfl(const std::string& dfl_out, dfl_unit& d);
     // pose 出口第三路（kpt 分支）：识别并吸收 cv4 三尺度 CBS + 图内已折叠的 kpts_decode
     bool recognize_kpt_branch(const std::string& kpt_tensor, kpt_unit& k);
-    bool recognize_detect_head(const std::string& out_tensor);
+    // 出口识别：out_tensor 是检测出口 Concat(dbox, cls)。pose 形态下 kpt 分支可
+    // 来自同一出口的第三路（单输出 3 输入 Concat，kpt_tensor 留空）或独立图输出
+    // （det+kpt 双输出，导出件形态；kpt_tensor = 另一路图输出的张量名）。
+    bool recognize_detect_head(const std::string& out_tensor,
+                               const std::string& kpt_tensor = std::string());
 
     // 顶层数据流递归：返回"产出该张量的内部算子名"（图输入返回 kInputHandle）
     std::string emit_value(const std::string& tensor);
@@ -997,11 +1008,21 @@ bool matcher::recognize_kpt_branch(const std::string& kpt_tensor, kpt_unit& k) {
         return false;
     }
     if (tail_shape.size() != 3 || (tail_shape[0] != 0 && tail_shape[0] != 1) ||
-        tail_shape[1] <= 0 || tail_shape[1] % 3 != 0 || tail_shape[2] != -1) {
+        tail_shape[1] <= 0 || tail_shape[1] % 3 != 0) {
         fail(st_bad_attribute, tail,
              "kpt 分支末段 Reshape 的目标形状不是 [0|1, 3K, -1]（实际 " +
                  shape_text(tail_shape) + "）");
         return false;
+    }
+    {
+        const std::vector<int64_t> want_flat =
+            pose_kpt_flat_shape(static_cast<size_t>(tail_shape[1]));
+        if (tail_shape[1] != want_flat[1] || tail_shape[2] != want_flat[2]) {
+            fail(st_bad_attribute, tail,
+                 "kpt 分支末段 Reshape 的目标形状不是 [0|1, 3K, -1]（实际 " +
+                     shape_text(tail_shape) + "；graph_ir::pose_kpt_flat_shape 判据）");
+            return false;
+        }
     }
     k.kpt_channels = static_cast<size_t>(tail_shape[1]);
     const size_t kpt_points = k.kpt_channels / 3;
@@ -1061,8 +1082,9 @@ bool matcher::recognize_kpt_branch(const std::string& kpt_tensor, kpt_unit& k) {
                  "kpt 分支 vis 侧 Slice 的 starts/ends/axes/steps 不是整型常量");
             return false;
         }
-        if (!seq_equals(st, {2}) || !seq_equals(en, {3}) || !seq_equals(ax, {2}) ||
-            !seq_equals(sp, {1})) {
+        const pose_kpt_slice_spec want_spec = pose_kpt_vis_slice();
+        if (!seq_equals(st, want_spec.starts) || !seq_equals(en, want_spec.ends) ||
+            !seq_equals(ax, want_spec.axes) || !seq_equals(sp, want_spec.steps)) {
             fail(st_bad_attribute, vis_slice,
                  "kpt 分支 vis 侧 Slice 的切法不是 starts=[2] ends=[3] axes=[2] steps=[1]"
                  "（实际 starts=" + shape_text(st) + " ends=" + shape_text(en) +
@@ -1124,7 +1146,7 @@ bool matcher::recognize_kpt_branch(const std::string& kpt_tensor, kpt_unit& k) {
         }
         const std::string cst = c0 ? xy_center_mul->input[0] : xy_center_mul->input[1];
         std::vector<float> v;
-        if (!constant_floats(cst, v) || v.size() != 1 || v[0] != 2.0f) {
+        if (!constant_floats(cst, v) || v.size() != 1 || v[0] != kPoseKptCenterScale) {
             fail(st_bad_attribute, xy_center_mul,
                  "kpt 分支 xy 侧的 2*pred 常量不是标量 2.0（kpts_decode 折叠判据）");
             return false;
@@ -1145,8 +1167,9 @@ bool matcher::recognize_kpt_branch(const std::string& kpt_tensor, kpt_unit& k) {
                  "kpt 分支 xy 侧 Slice 的 starts/ends/axes/steps 不是整型常量");
             return false;
         }
-        if (!seq_equals(st, {0}) || !seq_equals(en, {2}) || !seq_equals(ax, {2}) ||
-            !seq_equals(sp, {1})) {
+        const pose_kpt_slice_spec want_spec = pose_kpt_xy_slice();
+        if (!seq_equals(st, want_spec.starts) || !seq_equals(en, want_spec.ends) ||
+            !seq_equals(ax, want_spec.axes) || !seq_equals(sp, want_spec.steps)) {
             fail(st_bad_attribute, xy_slice,
                  "kpt 分支 xy 侧 Slice 的切法不是 starts=[0] ends=[2] axes=[2] steps=[1]"
                  "（实际 starts=" + shape_text(st) + " ends=" + shape_text(en) +
@@ -1174,8 +1197,9 @@ bool matcher::recognize_kpt_branch(const std::string& kpt_tensor, kpt_unit& k) {
             fail(st_bad_tensor, mid, "kpt 分支 Reshape[0|1,K,3,-1] 的目标形状不是整型常量");
             return false;
         }
-        if (shape.size() != 4 || (shape[0] != 0 && shape[0] != 1) || shape[1] <= 0 ||
-            shape[2] != 3 || shape[3] != -1) {
+        const std::vector<int64_t> want_mid = pose_kpt_mid_shape(kpt_points);
+        if (shape.size() != want_mid.size() || (shape[0] != 0 && shape[0] != 1) ||
+            shape[1] <= 0 || shape[2] != want_mid[2] || shape[3] != want_mid[3]) {
             fail(st_bad_attribute, mid,
                  "kpt 分支的展开 Reshape 目标形状不是 [0|1, K, 3, -1]（实际 " +
                      shape_text(shape) + "）");
@@ -1224,8 +1248,9 @@ bool matcher::recognize_kpt_branch(const std::string& kpt_tensor, kpt_unit& k) {
             return false;
         }
         // 逐尺度形状 [0|1, 3K, -1]（与末段 Reshape 同形，K 必须一致）
-        if (shape.size() != 3 || (shape[0] != 0 && shape[0] != 1) ||
-            shape[1] != tail_shape[1] || shape[2] != -1) {
+        const std::vector<int64_t> want_flat = pose_kpt_flat_shape(k.kpt_channels);
+        if (shape.size() != want_flat.size() || (shape[0] != 0 && shape[0] != 1) ||
+            shape[1] != want_flat[1] || shape[2] != want_flat[2]) {
             fail(st_bad_attribute, r,
                  "kpt 逐尺度展平 Reshape 的目标形状不是 [0|1, " +
                      std::to_string(k.kpt_channels) + ", -1]（实际 " + shape_text(shape) +
@@ -1343,32 +1368,32 @@ bool matcher::recognize_kpt_branch(const std::string& kpt_tensor, kpt_unit& k) {
         fail(st_bad_tensor, xy_anchor_add, "kpt 分支的 anchor 网格常量无法读取为 float");
         return false;
     }
-    if (anchor_vals.size() != 2 * anchors) {
+    std::vector<std::pair<size_t, size_t>> hw_runs;
+    hw_runs.reserve(scales);
+    for (size_t s = 0; s < scales; ++s) hw_runs.emplace_back(runs[s].h, runs[s].w);
+    const std::vector<float> want_anchor = pose_anchor_grid(hw_runs);
+    if (anchor_vals.size() != 2 * anchors || anchor_vals.size() != want_anchor.size()) {
         fail(st_bad_attribute, xy_anchor_add,
              "kpt 分支的 anchor 网格元素数（" + std::to_string(anchor_vals.size()) +
                  "）不是 2×锚点数（" + std::to_string(2 * anchors) + "）");
         return false;
     }
-    {
-        size_t off = 0;
-        for (size_t s = 0; s < scales; ++s) {
-            for (size_t hw = 0; hw < runs[s].count; ++hw) {
-                const float want_x = static_cast<float>(hw % runs[s].w);
-                const float want_y = static_cast<float>(hw / runs[s].w);
-                // 布局：[2, A] 的 row-major ⇒ row0 在 [0, A)、row1 在 [A, 2A)
-                const float got_x = anchor_vals[off + hw];
-                const float got_y = anchor_vals[anchors + off + hw];
-                if (got_x != want_x || got_y != want_y) {
-                    fail(st_bad_attribute, xy_anchor_add,
-                         "kpt 分支的 anchor 网格第 " + std::to_string(s) + " 段第 " +
-                             std::to_string(hw) + " 项不是 (x=" + std::to_string(want_x) +
-                             ", y=" + std::to_string(want_y) + ")（实际 (" +
-                             std::to_string(got_x) + ", " + std::to_string(got_y) + ")）");
-                    return false;
-                }
-            }
-            off += runs[s].count;
+    for (size_t i = 0; i < want_anchor.size(); ++i) {
+        if (anchor_vals[i] == want_anchor[i]) continue;
+        // 布局：[2, A] 的 row-major ⇒ 前 A 项为 x 索引、后 A 项为 y 索引
+        const bool row_y = i >= anchors;
+        size_t local = row_y ? i - anchors : i;
+        size_t s_idx = 0;
+        while (s_idx < scales && local >= runs[s_idx].count) {
+            local -= runs[s_idx].count;
+            ++s_idx;
         }
+        fail(st_bad_attribute, xy_anchor_add,
+             "kpt 分支的 anchor 网格第 " + std::to_string(s_idx) + " 段第 " +
+                 std::to_string(local) + " 项的 " + (row_y ? "y" : "x") +
+                 " 不是期望值（实际 " + std::to_string(anchor_vals[i]) + "，期望 " +
+                 std::to_string(want_anchor[i]) + "；graph_ir::pose_anchor_grid 判据）");
+        return false;
     }
 
     k.kpt_shape = {static_cast<int>(kpt_points), 3};
@@ -1542,7 +1567,8 @@ bool matcher::recognize_dfl(const std::string& dfl_out, dfl_unit& d) {
 // 检测头
 // ==============================================================================
 
-bool matcher::recognize_detect_head(const std::string& out_tensor) {
+bool matcher::recognize_detect_head(const std::string& out_tensor,
+                                    const std::string& kpt_tensor) {
     if (!rule_present("detect_head")) {
         fail(st_unsupported_variant, nullptr,
              "V3C1022 注册表缺 onnx_expand 规则（detect_head），无法按 pattern 匹配");
@@ -1559,7 +1585,11 @@ bool matcher::recognize_detect_head(const std::string& out_tensor) {
              "output0 形态；实际入数 " + std::to_string(out->input.size()) + "）");
         return false;
     }
-    const bool pose_form = (out->input.size() == 3);
+    // pose 形态：单输出 3 输入出口的第三路，或 det+kpt 双输出里由 kpt_tensor 指认的
+    // 独立 kpt 输出（T2 修复轮：导出件 = detect_head + pose_head 两个图输出）。
+    const bool pose_form = (out->input.size() == 3) || !kpt_tensor.empty();
+    const std::string kpt_source =
+        (out->input.size() == 3) ? out->input[2] : kpt_tensor;
     {
         int64_t axis = 0;
         bool f = false;
@@ -1727,7 +1757,7 @@ bool matcher::recognize_detect_head(const std::string& out_tensor) {
     // 否则它们会落到 emit_value 的通用路径上（Reshape/Slice 等无归属 ⇒ V3C1021）。
     kpt_unit kpt;
     if (pose_form) {
-        if (!recognize_kpt_branch(out->input[2], kpt)) return false;
+        if (!recognize_kpt_branch(kpt_source, kpt)) return false;
         // 三尺度对齐：kpt 分支与 det 分支必须吃同一张特征图（照 cls/reg 的同款硬校验）
         if (kpt.branch.size() != scales) {
             fail(st_unrecognized_pattern, out,
@@ -1891,6 +1921,9 @@ bool matcher::recognize_detect_head(const std::string& out_tensor) {
         net_.pose.cbs_channels = cbs_channels;
         net_.pose.decode_folded = true;
         net_.pose.absorbed_nodes = kpt.absorbed;
+        // 独立 kpt 图输出（det+kpt 双输出形态）：把该输出张量记到 pose_head 算子名下，
+        // 供 run() 按 graph.output 声明序回填 source_outputs（多输出导入）。
+        if (out->input.size() != 3) emitted_[kpt_source] = net_.operators[pose_index].name;
         // 诊断（T2 质量门的「吸收前后计数差」）：kpt 段吸收的源节点数
         rep_.pose_form = true;
         rep_.kpt_segment_absorbed = kpt.absorbed;
@@ -2582,13 +2615,75 @@ mylib::result<matched_network> matcher::run() {
             net_.source_outputs.emplace_back(g.output[0].name, handle);
         }
     } else {
-        for (const auto& o : g.output) {
-            const std::string handle = emit_value(o.name);
-            if (failed_) {
+        // T2 修复轮：det+kpt 双输出形态（导出件 = detect_head 出口 Concat(dbox,cls) 与
+        // pose_head 的 kpt 分支两个图输出，与 IR 的 outputs[] 声明序同序）。
+        // 结构显著才走 pose 双输出识别：两路输出分别是一个 2 输入检测出口
+        // Concat(dbox, cls_prob) 与一个形如 Reshape[0|1, 3K, -1] 的 kpt 根；否则按
+        // 通用多输出逐叶发射。
+        bool pose_pair = false;
+        std::string det_out_name, kpt_out_name;
+        if (g.output.size() == 2) {
+            auto peek_reshape_shape = [this](const pnn::node* r,
+                                              std::vector<int64_t>& shape) -> bool {
+                if (!r || r->op_type != "Reshape" || r->input.size() != 2) return false;
+                if (const pnn::tensor* init = initializer(r->input[1])) {
+                    return tensor_ints(*init, shape);
+                }
+                const pnn::node* c = producer(r->input[1]);
+                if (c && c->op_type == "Constant") {
+                    const pnn::attribute* a = c->find_attribute(std_attr::kValue);
+                    if (a && a->t) return tensor_ints(*a->t, shape);
+                }
+                return false;
+            };
+            auto is_detect_exit = [this](const pnn::node* out) {
+                if (!out || out->op_type != "Concat" || out->input.size() != 2) return false;
+                const pnn::node* cls_side = producer(out->input[1]);
+                return cls_side && cls_side->op_type == "Sigmoid";
+            };
+            auto is_kpt_root = [&](const pnn::node* out) {
+                std::vector<int64_t> shape;
+                if (!out || !peek_reshape_shape(out, shape)) return false;
+                return shape.size() == 3 && (shape[0] == 0 || shape[0] == 1) &&
+                       shape[1] > 0 && shape[1] % 3 == 0 && shape[2] == -1;
+            };
+            for (const auto& o : g.output) {
+                const pnn::node* out = producer(o.name);
+                if (is_detect_exit(out) && det_out_name.empty()) {
+                    det_out_name = o.name;
+                } else if (is_kpt_root(out) && kpt_out_name.empty()) {
+                    kpt_out_name = o.name;
+                }
+            }
+            pose_pair = !det_out_name.empty() && !kpt_out_name.empty();
+        }
+        if (pose_pair) {
+            if (!recognize_detect_head(det_out_name, kpt_out_name)) {
                 return mylib::result<matched_network>::failure(
                     matcher_error_code(rep_.status), rep_.detail);
             }
-            net_.source_outputs.emplace_back(o.name, handle);
+            // source_outputs 必须按 graph.output 声明序（前端据此还原 IR.outputs）：
+            // 用 emitted_ 取各输出张量对应的内部算子名（detect / pose 各一）。
+            for (const auto& o : g.output) {
+                auto it = emitted_.find(o.name);
+                if (it == emitted_.end()) {
+                    fail(st_bad_tensor, producer(o.name),
+                         "pose 双输出形态的图输出 \"" + o.name +
+                             "\" 未映射到内部算子（detect_head / pose_head）");
+                    return mylib::result<matched_network>::failure(
+                        matcher_error_code(rep_.status), rep_.detail);
+                }
+                net_.source_outputs.emplace_back(o.name, it->second);
+            }
+        } else {
+            for (const auto& o : g.output) {
+                const std::string handle = emit_value(o.name);
+                if (failed_) {
+                    return mylib::result<matched_network>::failure(
+                        matcher_error_code(rep_.status), rep_.detail);
+                }
+                net_.source_outputs.emplace_back(o.name, handle);
+            }
         }
     }
     if (failed_) {

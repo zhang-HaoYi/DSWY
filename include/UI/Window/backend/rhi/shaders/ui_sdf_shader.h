@@ -103,10 +103,12 @@ inline std::string ui_sdf_combined_glsl() {
 // b0 布局（32 位浮点偏移，与 include/rhi/types.h 的统一约定一致）：
 //   0..15  u_projection、16..19 u_rect、20 u_radius、21 u_border_width、
 //   24..27 u_color、28..31 u_border_color
+// 矩阵布局：C++ 侧按列主序（与 OpenGL 一致）上传，HLSL 用默认列主序，
+// 不可写 row_major（否则矩阵被转置，圆角矩形/文本在 DX12 下错位或不可见）。
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_ui_sdf_vs_hlsl = R"(
 cbuffer UISDFConstants : register(b0) {
-    row_major float4x4 u_projection;
+    float4x4 u_projection;
     float4 u_rect;
     float  u_radius;
     float  u_border_width;
@@ -138,7 +140,7 @@ PSInput main(VSInput input) {
 
 inline const char* k_ui_sdf_fs_hlsl = R"(
 cbuffer UISDFConstants : register(b0) {
-    row_major float4x4 u_projection;
+    float4x4 u_projection;
     float4 u_rect;
     float  u_radius;
     float  u_border_width;

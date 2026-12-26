@@ -40,9 +40,7 @@ add_custom_command(TARGET docker-helper POST_BUILD
     COMMENT "复制 docker-web.html 到输出目录"
 )
 
-# 设置输出目录（与 CMake 一致）
-set_target_properties(docker-helper PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/bin/Debug"
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin/Release"
-)
+# 输出目录统一登记（T5，STANDARDS §5）：交付物落 <构建根>/bin/<cfg>/docker-helper/
+# 平台部署（D3D12/DXC）与资源/app-local 运行时 DLL 均按 $<TARGET_FILE_DIR> 跟随
+# exe 目录，exe 不再平铺 bin/<cfg> 根。
+mylib_set_output_directory(docker-helper KIND executable)

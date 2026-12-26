@@ -215,8 +215,11 @@ if (entries_r.ok()) {
 1. 标签与颜色：`load_class_entries(model_name)` 失败或文件缺失时回退空表；类名取 `entries[i].name`（或旧 API `load_class_names`）。条目数（缺失时用模型 nc）作为 `make_class_palette(count)` 的输入（见 [class_palette.md](./class_palette.md)），按 class_id（绘制用 box 的 class_id）取色；颜色不读文件。
 2. 关键点绘制开关：`entries[i].protected_flag == true` 或 `keypoint_slot < 0` 的类不绘制关键点；`keypoint_slot >= 0` 的类只使用该槽位。
 3. 槽位到输出的映射：K = `entries.keypoint_count()`；pose 输出每个槽位 3 个通道（x、y、vis），槽位 s 对应通道 [3s, 3s+3)，与 v3 decode 的 `kpt_channel/3` 口径一致；不要按类别顺序重编号槽位。
-4. 未占用槽位（如 slot0）永远不绘制；没有 kpt_shape（旧文件/det 模型）时 entries 的 keypoint_count()==0，不绘制关键点，框绘制仍按条目数取色。
+4. 未占用槽位（如某些模型的 slot0 padding）永远不绘制；没有 kpt_shape（旧文件/det 模型）时 entries 的 keypoint_count()==0，不绘制关键点，框绘制仍按条目数取色。
 5. 缺失/非法 class_name.txt：load API 返回空表（缺失）或 parse_error（非法扩展格式）；绘制侧按 cls<id> 回退并可用模型 nc 派生颜色。
+6. 仓库真实 pose 资产：examples/model/res/models/yolov8n-pose-关键点-框选/class_name.txt 与 examples/yolov8_demo/res/models 下同名数据副本（仅数据一致性同步，不改 demo 代码/UI）已为扩展格式 `#mylib-class-entries v1` + `#kpt_shape=3,3` + `asparagus protected` / `grass_a slot=0` / `grass_b slot=1` / `grass_c slot=2`（TAB 分隔、LF、末尾换行、UTF-8）。语义来源仅 python 真源 src/keypoint_schema.py 的 PROTECTED_CROPS=(asparagus)、GRASS_SPECIES=(grass_a, grass_b, grass_c)、KPT_SHAPE=(3,3)、CLASS_KEYPOINT_SLOT（asparagus=None、grass_a=0、grass_b=1、grass_c=2），不是辣椒苗 5 类的 slot1/2+slot0 padding 口径。v3 推理据此走「类条目槽位」head spec 来源；旧纯类名文件仍兼容解析（无槽位）但不画关键点，且模型有 kp 输出时每次运行只打一条 WARN（examples/model/run/inference_v3_stage.cpp:487-502，V3PoseRunState::slot_metadata_notice 一次性门）；判定辅助 pose_entries_have_slot_metadata（examples/model/run/pose_spec_from_entries.h:34）。
+
+T4 实现落点（2026-12-26）：examples/model/pose_model_detect.cpp（v1 pose 拒绝只读结构/模型元数据，不读本文件）、examples/model/run/outcome_data.cpp（V3FrameOutcome 关键点搬运）、examples/model/run/visual_style.cpp（调色板/取色/关键点绘制资格）、examples/model/run/pose_spec_from_entries.cpp（槽位 -> head spec；pose_entries_have_slot_metadata）。单测见 tests/ai/neural_network/test_model_linkage.cpp（keypoint_draw_gate / display_palette_and_color / pose_spec_from_entries / outcome_pose_alignment / real_pose_asset_slot_metadata），用法与取证见 [v3/demo.md](../v3/demo.md) §18。
 
 ## 9. 测试与验收
 

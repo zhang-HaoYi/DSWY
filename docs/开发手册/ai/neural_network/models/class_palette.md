@@ -98,7 +98,10 @@ const std::vector<ClassColor> palette = make_class_palette(count);
 
 - 调色板只在开始时派生一次，绘制循环里按 class_id 索引，不逐框重新派生。
 - 旧纯类名文件（无 kpt_shape）只影响关键点绘制开关；框颜色仍由条目数派生。
+- 仓库真实 pose 资产（examples/model/res/models/yolov8n-pose-关键点-框选/class_name.txt 及其 examples/yolov8_demo 数据副本）已为扩展格式（kpt_shape=3,3、asparagus protected、grass_a/b/c slot=0/1/2），颜色仍只按 4 个条目派生；旧纯类名文件仍兼容解析但不画关键点，且模型有 kp 输出时 v3 推理打一次缺少槽位元数据的 WARN（不改绘制门禁 fail-closed）。
 - 缺失 class_name.txt 时按模型 nc 派生颜色，标签按 `cls<id>` 回退。
+
+T4 实现落点（2026-12-26）：examples/model/run/visual_style.cpp 的 make_display_palette / display_color_for 是 v1/v2 与 v3 绘制共用的取色入口（v1 inference_v1v2.cpp:1049/1257，v3 inference_v3_run.cpp:1155 与 inference_v3_stage.cpp:1091/1113）；条目为空时以模型 nc 兜底，越界 class_id 走 class_color_at。单测 tests/ai/neural_network/test_model_linkage.cpp 的 display_palette_and_color 钉住派生/兜底/越界/负 id 行为（real_pose_asset_slot_metadata 钉住真实 pose 资产的 4 类槽位与绘制资格）；用法与取证见 [v3/demo.md](../v3/demo.md) §18。
 
 ## 7. 测试与验收
 

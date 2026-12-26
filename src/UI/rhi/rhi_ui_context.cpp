@@ -173,20 +173,10 @@ void rhi_ui_context::set_size(int width, int height) {
     }
 }
 
-// present() 实现：提交当前帧到 GPU（T4：全部经 rhi::device/command_buffer 抽象路径）
+// present() 实现：帧内绘制命令均已在渲染器 flush 中经 command_buffer::submit_and_wait
+// 提交到 GPU，真正的缓冲区交换由外部窗口适配器经 rhi::swapchain / 窗口 swap_buffers 完成，
+// 本方法不再提交空命令缓冲（避免每帧空提交开销），无任何后端裸调用。
 void rhi_ui_context::present() {
-    // 渲染命令已在 flush_batch_rhi 中通过 command_buffer::submit_and_wait 提交；
-    // 无 RHI 设备时安全空转，绝不触碰 GL 上下文（DX 窗口无当前 GL 上下文）。
-    auto* dev = m_rhi_device ? m_rhi_device : rhi::get_active_device();
-    if (!dev) return;
-    auto pool = dev->create_command_pool();
-    if (!pool) return;
-    auto cmd = pool->create_command_buffer();
-    if (cmd) {
-        cmd->begin();
-        cmd->end();
-        cmd->submit_and_wait();
-    }
 }
 
 } // namespace ui

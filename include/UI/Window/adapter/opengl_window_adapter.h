@@ -109,12 +109,13 @@ namespace ui {
         void begin_frame() override {
             if (!m_initialized) return;
             m_gl_context->make_current();
-            // 外部窗口模式下 rhi_ui_context::begin_frame 不清屏，由适配器经 RHI 清屏
+            m_ui_context->begin_frame();
+            // 外部窗口模式下 rhi_ui_context::begin_frame 不清屏：在帧初经 RHI 清屏，
+            // 置于 begin_frame 之后使渲染器帧标记置位，后续首个 flush 不再重复清屏。
             if (m_rhi_ui_context) {
                 auto* renderer = dynamic_cast<rhi_ui_renderer*>(m_rhi_ui_context->get_renderer());
                 if (renderer) renderer->clear(m_clear_color);
             }
-            m_ui_context->begin_frame();
         }
 
         void end_frame() override {

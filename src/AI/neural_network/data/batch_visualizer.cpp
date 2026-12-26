@@ -1,11 +1,13 @@
 // batch_visualizer.cpp - 训练批可视化实现
 
 #include "AI/neural_network/data/batch_visualizer.h"
+#include "AI/neural_network/models/class_palette.h"
 
 #include <cmath>
 #include <algorithm>
 
 #ifdef USE_OPENCV
+#include <cstdio>
 #include <opencv2/imgproc.hpp>
 #endif
 
@@ -45,6 +47,15 @@ std::vector<std::vector<float>> to_batch_targets(
 
 namespace {
 
+using ::AI::neural_network::ClassColor;
+using ::AI::neural_network::class_color_at;
+using ::AI::neural_network::kClassPaletteBase;
+using ::AI::neural_network::make_class_palette;
+
+// 调色板规模上限：防止异常标注里的巨大 class_id 触发超长派生；越界仍按
+// class_color_at 在 1024 以内兜底，超过上限回退首色（绘制不失败）。
+constexpr std::size_t kMaxPreviewPaletteClasses = 1024;
+
 // ── 共享：动态网格拼图 ──
 // 将多张已绘制好的 BGR 图片排列到 canvas_size×canvas_size 画布
 cv::Mat compose_grid(const std::vector<cv::Mat>& images, int canvas_size) {
@@ -79,7 +90,7 @@ cv::Mat compose_grid(const std::vector<cv::Mat>& images, int canvas_size) {
 
 // ── CHW float [0,1] → BGR uint8 ──
 cv::Mat chw_to_bgr(const std::vector<float>& chw, int img_size) {
-    if (static_cast<int>(chw.size()) < 3 * img_size * img_size) return cv::Mat();
+    if (img_size <= 0 || static_cast<int>(chw.size()) < 3 * img_size * img_size) return cv::Mat();
     cv::Mat bgr(img_size, img_size, CV_8UC3);
     for (int y = 0; y < img_size; ++y) {
         for (int x = 0; x < img_size; ++x) {
@@ -96,59 +107,136 @@ cv::Mat chw_to_bgr(const std::vector<float>& chw, int img_size) {
     return bgr;
 }
 
-// ── 在图上画 GT 框（绿）──
-void draw_gt_boxes(cv::Mat& img, const std::vector<float>& tgt, int img_size) {
+// ClassColor 为 RGB，OpenCV 的 cv::Scalar 为 BGR 序
+cv::Scalar to_bgr_scalar(const ClassColor& c) {
+    return cv::Scalar(static_cast<double>(c.b), static_cast<double>(c.g),
+                      static_cast<double>(c.r));
+}
+
+// 类别数：显式传入优先（num_classes<=0 时由 targets 及可选 detections 的最大
+// class_id + 1 派生，兼容旧签名冻结调用方）。结果截到调色板上限。
+std::size_t resolve_class_count(
+    int num_classes,
+    const std::vector<std::vector<float>>& batch_targets,
+    const std::vector<std::vector<std::array<float, 6>>>* batch_detections) {
+    if (num_classes > 0) {
+        return std::min(static_cast<std::size_t>(num_classes), kMaxPreviewPaletteClasses);
+    }
+    int max_cls = -1;
+    for (const auto& target : batch_targets) {
+        const std::size_t n = target.size() / 5;
+        for (std::size_t b = 0; b < n; ++b) {
+            const float raw = target[b * 5];
+            if (!std::isfinite(raw)) continue;
+            const int cls = static_cast<int>(raw);
+            if (cls > max_cls) max_cls = cls;
+        }
+    }
+    if (batch_detections != nullptr) {
+        for (const auto& dets : *batch_detections) {
+            for (const auto& d : dets) {
+                if (!std::isfinite(d[4])) continue;
+                const int cls = static_cast<int>(d[4]);
+                if (cls > max_cls) max_cls = cls;
+            }
+        }
+    }
+    if (max_cls < 0) return 0;
+    return std::min(static_cast<std::size_t>(max_cls) + 1, kMaxPreviewPaletteClasses);
+}
+
+// 按 class_id 取框色：负 id 归 0；调色板内直接取，越界交给 class_color_at 兜底，
+// 超过上限回退首色，保证任何标注都能画完。
+cv::Scalar color_for_class(const std::vector<ClassColor>& palette,
+                           std::size_t class_count, int cls_id) {
+    const std::size_t idx = (cls_id < 0) ? 0u : static_cast<std::size_t>(cls_id);
+    if (idx < palette.size()) return to_bgr_scalar(palette[idx]);
+    if (idx < kMaxPreviewPaletteClasses) {
+        return to_bgr_scalar(class_color_at(idx, class_count));
+    }
+    if (palette.empty()) return to_bgr_scalar(kClassPaletteBase[0]);
+    return to_bgr_scalar(palette.front());
+}
+
+// ── 在图上画 GT 框（按类别着色，2px 实线，标签 GT cls=N）──
+void draw_gt_boxes(cv::Mat& img, const std::vector<float>& tgt, int img_size,
+                   const std::vector<ClassColor>& palette, std::size_t class_count) {
     size_t num_boxes = tgt.size() / 5;
     for (size_t b = 0; b < num_boxes; ++b) {
+        if (!std::isfinite(tgt[b * 5 + 0])) continue;
         int cls_id = static_cast<int>(tgt[b * 5 + 0]);
         // target [N,5] 为画布系归一化 ltrb：[cls,l,t,r,b]
         int x1 = std::max(0, static_cast<int>(tgt[b * 5 + 1] * img_size));
         int y1 = std::max(0, static_cast<int>(tgt[b * 5 + 2] * img_size));
         int x2 = std::min(img_size - 1, static_cast<int>(tgt[b * 5 + 3] * img_size));
         int y2 = std::min(img_size - 1, static_cast<int>(tgt[b * 5 + 4] * img_size));
-        cv::rectangle(img, cv::Point(x1, y1), cv::Point(x2, y2),
-                      cv::Scalar(0, 255, 0), 2);
-        cv::putText(img, "cls=" + std::to_string(cls_id),
+        const cv::Scalar color = color_for_class(palette, class_count, cls_id);
+        cv::rectangle(img, cv::Point(x1, y1), cv::Point(x2, y2), color, 2);
+        cv::putText(img, "GT cls=" + std::to_string(cls_id),
                     cv::Point(x1, std::max(0, y1 - 5)),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.6,
-                    cv::Scalar(0, 255, 0), 2);
+                    cv::FONT_HERSHEY_SIMPLEX, 0.6, color, 2);
     }
 }
 
-// ── 在图上画预测框（红）──
-// detections 格式：xc,yc,w,h 归一化（0~1），class_id, confidence
+// ── 在图上画预测框（按类别着色，1px 实线，标签 pred cls=N xx%）──
+// detections 格式：画布系归一化 ltrb [l,t,r,b,class_id,confidence]
 void draw_pred_boxes(cv::Mat& img,
                      const std::vector<std::array<float, 6>>& dets,
-                     int img_size) {
+                     int img_size,
+                     const std::vector<ClassColor>& palette, std::size_t class_count) {
     for (const auto& d : dets) {
         int cls_id = static_cast<int>(d[4]);
         float conf = d[5];
-        // detections 格式：画布系归一化 ltrb [l,t,r,b,class_id,confidence]
         int x1 = std::max(0, static_cast<int>(d[0] * img_size));
         int y1 = std::max(0, static_cast<int>(d[1] * img_size));
         int x2 = std::min(img_size - 1, static_cast<int>(d[2] * img_size));
         int y2 = std::min(img_size - 1, static_cast<int>(d[3] * img_size));
-        cv::rectangle(img, cv::Point(x1, y1), cv::Point(x2, y2),
-                      cv::Scalar(0, 0, 255), 2);
+        const cv::Scalar color = color_for_class(palette, class_count, cls_id);
+        // 预测线与 GT 同为类色时以 1px 细线区分（GT 为 2px 粗线）
+        cv::rectangle(img, cv::Point(x1, y1), cv::Point(x2, y2), color, 1);
         char label[64];
-        std::snprintf(label, sizeof(label), "cls=%d %.0f%%", cls_id, conf * 100.0f);
+        std::snprintf(label, sizeof(label), "pred cls=%d %.0f%%", cls_id, conf * 100.0f);
         cv::putText(img, label,
                     cv::Point(x1, std::max(0, y1 - 5)),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.5,
-                    cv::Scalar(0, 0, 255), 1);
+                    cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1);
     }
 }
 
-} // anonymous namespace
+// ── 在图上画 GT 关键点（按所属框类别着色；深色描边 + 类色实心圆）──
+// 门禁：valid、visibility>0、x/y 在 0..1、class_id>=0、slot>=0；其余跳过。
+void draw_keypoints(cv::Mat& img,
+                    const std::vector<PreviewKeypoint>& keypoints,
+                    int img_size,
+                    const std::vector<ClassColor>& palette, std::size_t class_count) {
+    if (keypoints.empty() || img_size <= 0) return;
+    const int radius = std::max(3, img_size / 80);
+    for (const auto& kp : keypoints) {
+        if (!kp.valid) continue;
+        if (kp.class_id < 0 || kp.slot < 0) continue;
+        if (!(kp.visibility > 0.0f)) continue;
+        if (!std::isfinite(kp.x) || !std::isfinite(kp.y)) continue;
+        if (kp.x < 0.0f || kp.x > 1.0f || kp.y < 0.0f || kp.y > 1.0f) continue;
+        const int cx = std::clamp(
+            static_cast<int>(std::lround(kp.x * static_cast<float>(img_size))), 0, img_size - 1);
+        const int cy = std::clamp(
+            static_cast<int>(std::lround(kp.y * static_cast<float>(img_size))), 0, img_size - 1);
+        const cv::Scalar color = color_for_class(palette, class_count, kp.class_id);
+        cv::circle(img, cv::Point(cx, cy), radius + 1, cv::Scalar(24, 24, 24), -1, cv::LINE_AA);
+        cv::circle(img, cv::Point(cx, cy), radius, color, -1, cv::LINE_AA);
+    }
+}
 
-// ── 公开接口：仅画 GT 框 ──
-
-cv::Mat draw_batch_preview(
+// 共享绘图主体：仅画 GT 框（训练批次预览）
+cv::Mat draw_batch_preview_impl(
     const std::vector<std::vector<float>>& batch_inputs,
     const std::vector<std::vector<float>>& batch_targets,
     int img_size,
-    int canvas_size)
-{
+    int num_classes,
+    const std::vector<std::vector<PreviewKeypoint>>& batch_keypoints,
+    int canvas_size) {
+    const std::size_t class_count = resolve_class_count(num_classes, batch_targets, nullptr);
+    const std::vector<ClassColor> palette = make_class_palette(class_count);
+
     std::vector<cv::Mat> images;
     images.reserve(batch_inputs.size());
 
@@ -156,7 +244,10 @@ cv::Mat draw_batch_preview(
         cv::Mat bgr = chw_to_bgr(batch_inputs[i], img_size);
         if (bgr.empty()) continue;
         if (i < batch_targets.size()) {
-            draw_gt_boxes(bgr, batch_targets[i], img_size);
+            draw_gt_boxes(bgr, batch_targets[i], img_size, palette, class_count);
+        }
+        if (i < batch_keypoints.size()) {
+            draw_keypoints(bgr, batch_keypoints[i], img_size, palette, class_count);
         }
         images.push_back(std::move(bgr));
     }
@@ -164,15 +255,18 @@ cv::Mat draw_batch_preview(
     return compose_grid(images, canvas_size);
 }
 
-// ── 公开接口：GT 框（绿）+ 预测框（红）逐样本原尺寸格子 ──
-// 即 draw_inference_preview 的前半段：只做 CHW→BGR + 画框，不做拼图。
-
-std::vector<cv::Mat> render_inference_cells(
+// 共享绘图主体：GT 框 + 预测框 + GT 关键点逐样本原尺寸格子
+std::vector<cv::Mat> render_inference_cells_impl(
     const std::vector<std::vector<float>>& batch_inputs,
     const std::vector<std::vector<float>>& batch_targets,
     const std::vector<std::vector<std::array<float, 6>>>& batch_detections,
-    int img_size)
-{
+    int img_size,
+    int num_classes,
+    const std::vector<std::vector<PreviewKeypoint>>& batch_keypoints) {
+    const std::size_t class_count =
+        resolve_class_count(num_classes, batch_targets, &batch_detections);
+    const std::vector<ClassColor> palette = make_class_palette(class_count);
+
     std::vector<cv::Mat> images;
     images.reserve(batch_inputs.size());
 
@@ -180,10 +274,14 @@ std::vector<cv::Mat> render_inference_cells(
         cv::Mat bgr = chw_to_bgr(batch_inputs[i], img_size);
         if (bgr.empty()) continue;
         if (i < batch_targets.size()) {
-            draw_gt_boxes(bgr, batch_targets[i], img_size);
+            draw_gt_boxes(bgr, batch_targets[i], img_size, palette, class_count);
         }
         if (i < batch_detections.size()) {
-            draw_pred_boxes(bgr, batch_detections[i], img_size);
+            draw_pred_boxes(bgr, batch_detections[i], img_size, palette, class_count);
+        }
+        if (i < batch_keypoints.size()) {
+            // 关键点最后画：压在框线上也保持可见
+            draw_keypoints(bgr, batch_keypoints[i], img_size, palette, class_count);
         }
         images.push_back(std::move(bgr));
     }
@@ -191,8 +289,61 @@ std::vector<cv::Mat> render_inference_cells(
     return images;
 }
 
-// ── 公开接口：GT 框（绿）+ 预测框（红）──
-// 重构为 render_inference_cells + compose_grid 两段，输出与旧实现逐位一致。
+} // anonymous namespace
+
+// ── 公开接口：仅画 GT 框（旧签名，类别数由 targets 派生）──
+
+cv::Mat draw_batch_preview(
+    const std::vector<std::vector<float>>& batch_inputs,
+    const std::vector<std::vector<float>>& batch_targets,
+    int img_size,
+    int canvas_size)
+{
+    return draw_batch_preview_impl(batch_inputs, batch_targets, img_size, 0, {},
+                                   canvas_size);
+}
+
+// ── 公开接口：GT 框 + GT 关键点（显式类别数）──
+
+cv::Mat draw_batch_preview(
+    const std::vector<std::vector<float>>& batch_inputs,
+    const std::vector<std::vector<float>>& batch_targets,
+    int img_size,
+    int num_classes,
+    const std::vector<std::vector<PreviewKeypoint>>& batch_keypoints,
+    int canvas_size)
+{
+    return draw_batch_preview_impl(batch_inputs, batch_targets, img_size, num_classes,
+                                   batch_keypoints, canvas_size);
+}
+
+// ── 公开接口：GT 框 + 预测框逐样本原尺寸格子（旧签名）──
+
+std::vector<cv::Mat> render_inference_cells(
+    const std::vector<std::vector<float>>& batch_inputs,
+    const std::vector<std::vector<float>>& batch_targets,
+    const std::vector<std::vector<std::array<float, 6>>>& batch_detections,
+    int img_size)
+{
+    return render_inference_cells_impl(batch_inputs, batch_targets, batch_detections,
+                                       img_size, 0, {});
+}
+
+// ── 公开接口：GT 框 + 预测框 + GT 关键点逐样本原尺寸格子（显式类别数）──
+
+std::vector<cv::Mat> render_inference_cells(
+    const std::vector<std::vector<float>>& batch_inputs,
+    const std::vector<std::vector<float>>& batch_targets,
+    const std::vector<std::vector<std::array<float, 6>>>& batch_detections,
+    int img_size,
+    int num_classes,
+    const std::vector<std::vector<PreviewKeypoint>>& batch_keypoints)
+{
+    return render_inference_cells_impl(batch_inputs, batch_targets, batch_detections,
+                                       img_size, num_classes, batch_keypoints);
+}
+
+// ── 公开接口：GT 框 + 预测框拼图（旧签名）──
 
 cv::Mat draw_inference_preview(
     const std::vector<std::vector<float>>& batch_inputs,
@@ -202,7 +353,25 @@ cv::Mat draw_inference_preview(
     int canvas_size)
 {
     return compose_grid(
-        render_inference_cells(batch_inputs, batch_targets, batch_detections, img_size),
+        render_inference_cells_impl(batch_inputs, batch_targets, batch_detections,
+                                    img_size, 0, {}),
+        canvas_size);
+}
+
+// ── 公开接口：GT 框 + 预测框 + GT 关键点拼图（显式类别数）──
+
+cv::Mat draw_inference_preview(
+    const std::vector<std::vector<float>>& batch_inputs,
+    const std::vector<std::vector<float>>& batch_targets,
+    const std::vector<std::vector<std::array<float, 6>>>& batch_detections,
+    int img_size,
+    int num_classes,
+    const std::vector<std::vector<PreviewKeypoint>>& batch_keypoints,
+    int canvas_size)
+{
+    return compose_grid(
+        render_inference_cells_impl(batch_inputs, batch_targets, batch_detections,
+                                    img_size, num_classes, batch_keypoints),
         canvas_size);
 }
 

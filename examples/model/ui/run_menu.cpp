@@ -5,6 +5,7 @@
 #include "ui/run_menu.h"
 
 #include "app_config.h"
+#include "pose_model_detect.h"
 #include "run/run_common.h"
 #include "run/start_inference.h"
 #include "ui/ui_session.h"
@@ -204,7 +205,19 @@ static void run_submenu(RunAppConfig& app_cfg) {
                                   ? std::string("未选窗口")
                                   : app_cfg.screenshot_window_title) + ")";
         }
-        menu.add_item(ui::menu_item(1, "开始推理", status));
+        // T4/C2：v1/v2 引擎 + pose 模型 ⇒ 状态行提示不支持并禁用「开始推理」
+        PoseFact pose_fact;
+        bool pose_blocked = false;
+        if (app_cfg.engine != DemoEngine::V3 && !app_cfg.model_name.empty()) {
+            ModelManager pose_mgr;
+            pose_fact = detect_model_pose(pose_mgr, app_cfg.model_name);
+            pose_blocked = pose_fact.is_pose;
+        }
+        if (pose_blocked) {
+            status += std::string(" | ") + kPoseV1RejectText + "（依据: " +
+                      pose_fact.basis + "）";
+        }
+        menu.add_item(ui::menu_item(1, "开始推理", status, !pose_blocked));
         menu.add_item(ui::menu_item(2, "配置参数", "修改推理参数"));
         menu.add_item(ui::menu_item(0, "[返回]"));
 
@@ -239,8 +252,21 @@ void run_config_menu(RunAppConfig& app_cfg) {
         menu.add_item(ui::menu_item(2, "相机类型 (Camera Type)",
             "当前: " + camera_kind_to_string(app_cfg.camera_kind) +
                 (camera_locked ? lock_reason : ""), !camera_locked));
-        menu.add_item(ui::menu_item(3, "模型选择 (Model)",
-            app_cfg.model_name.empty() ? "当前: (未设置)" : "当前: " + app_cfg.model_name));
+        // T4/C2：当前模型为 pose 且引擎为 v1/v2 时，模型项状态行显示不支持
+        PoseFact pose_fact;
+        bool pose_blocked = false;
+        if (app_cfg.engine != DemoEngine::V3 && !app_cfg.model_name.empty()) {
+            ModelManager pose_mgr;
+            pose_fact = detect_model_pose(pose_mgr, app_cfg.model_name);
+            pose_blocked = pose_fact.is_pose;
+        }
+        std::string model_desc = app_cfg.model_name.empty()
+            ? std::string("当前: (未设置)")
+            : "当前: " + app_cfg.model_name;
+        if (pose_blocked) {
+            model_desc += std::string(" | ") + kPoseV1RejectText;
+        }
+        menu.add_item(ui::menu_item(3, "模型选择 (Model)", model_desc));
         menu.add_item(ui::menu_item(4, "置信度阈值 (Conf Threshold)",
             "当前: " + std::to_string(app_cfg.conf_threshold)));
         menu.add_item(ui::menu_item(5, "NMS IoU 阈值 (IoU Threshold)",
@@ -372,6 +398,14 @@ void run_config_menu(RunAppConfig& app_cfg) {
                 model_result.selected_id <= static_cast<int>(names.size())) {
                 app_cfg.model_name = names[model_result.selected_id - 1];
                 LOG_INFO("已选择模型: {}", app_cfg.model_name);
+                if (app_cfg.engine != DemoEngine::V3) {
+                    ModelManager pose_mgr;
+                    const PoseFact chosen = detect_model_pose(pose_mgr, app_cfg.model_name);
+                    if (chosen.is_pose) {
+                        LOG_WARN("{}：所选模型为 pose（依据: {}）；请把推理引擎切换为 V3",
+                                 kPoseV1RejectText, chosen.basis);
+                    }
+                }
             }
         }
         else if (choice == 4) {

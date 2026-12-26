@@ -22,6 +22,7 @@
 - [12. 锚点与用例索引](#12-锚点与用例索引)
 - [13. tests 目标 test_v3_acceptance（迁出的测试职能）](#13-tests-目标-test_v3_acceptance迁出的测试职能)
 - [17. examples/model 推理侧实时截图流输入源（T4，2026-12-18）](#17-examplesmodel-推理侧实时截图流输入源t42026-12-18)
+- [18. T4 model 侧联动：v1 pose 拒绝、按类多色绘制与关键点绘制（2026-12-26）](#18-t4-model-侧联动v1-pose-拒绝按类多色绘制与关键点绘制2026-12-26)
 
 ## 1. 定位、范围与数字口径
 
@@ -256,7 +257,7 @@ RawPrediction 是「4+nc+kpt_channels 行 × anchors」合并口径。**T6 起�
 2. **kpt 合并**：**3D `[N,3K,A]` 且 `pose_head.decode_folded=true`（真实 pose，T5/T6 起）⇒ 按 anchor 列直接取已解码值**；4D `[1,C,H,W]`（合成 multitask 回归）⇒ 既有逐像素 gather；kpt 为空 ⇒ det-only。布局只按「张量维数 + 计划里 `pose_head.decode_folded`」两个图上事实判定，矛盾 ⇒ `V3P1001` 确定性失败（不猜）。
 3. **letterbox 反算参数**：`raw.letterbox_ratio` / `letterbox_pad` / `image_hw` 来自预处理同一 `letterbox_meta`（相机帧每帧由 `letterbox_bgr_to_nchw` 回填；合成输入为恒等 meta）。
 
-★ **口径更新（T6/T7）**：真实魔改 pose 资产**已接入**（`merge_det_kpt` 3D 路径 + 4 步裁剪链，见 [postprocess.md](./postprocess.md) §13）；**仍未接入**的是「单 ONNX 标注协议导出件的再导入」与导出布局的独立复核（[frontend_onnx.md](./frontend_onnx.md) §11.2、§11.3），接导出件时必须按导出布局复核行序/通道映射（见 §11）。
+★ **口径更新（T6/T7 + T2 修复轮）**：真实魔改 pose 资产**已接入**（`merge_det_kpt` 3D 路径 + 4 步裁剪链，见 [postprocess.md](./postprocess.md) §13）；**T2 修复轮起** pose_head 已能标准域导出为 ONNX，导出件（det+kpt 双输出）可经 v3 前端回读为 `detect_head` + `pose_head` 并重编译前向——库侧闭环由 `test_pose_head_export` 覆盖（合成 K=2、真实魔改资产 640、辣椒苗真实数据训练 1 轮快照；见 [frontend_onnx.md](./frontend_onnx.md) §11.3）；demo 自身的「训练产物 ONNX 再导入实跑」与导出布局独立复核仍待 A 段最终质量轮取证（接导出件时按导出布局复核行序/通道映射，见 §11）。
 
 ## 7. 统计：在途/显示循环、Session::stats() 与时序计数
 
@@ -468,7 +469,7 @@ build\tests\Release\neural_network\test_v3_acceptance.exe --device dx12 [--fp16]
 
 1. **GPU 臂执行 inflight=1**：T10.3 单帧 GPU 执行器（`gpu_output_cache_` 不可当帧数据）⇒ 3 帧在途只在**流水线级**（队列深度 3），执行串行。每帧 GPU 槽/算子实例克隆超出 T10 范围，登记为后续项（方案 §10）。
 2. **demo 无结构化落盘**：候选只打印/画框；落盘在 tests 的 `--out`。若后续需要 demo 落盘，需用户重新裁定（本轮明确「实时相机无落盘需求」）。
-3. **真实多任务资产已接入（T6/T7 更新）**：`merge_det_kpt` 的 3D 已解码路径 + 4 步裁剪链已接真实魔改 pose 资产（本页 §6、[postprocess.md](./postprocess.md) §13）；**仍未接入**的是「单 ONNX 标注协议导出件的再导入」与导出布局独立复核；demo 的「多任务」分支靠 plan 推导触达（§9）：**带 `--task`** 按物种槽位解码、逐值口径不变；**不带 `--task`** 时由 IR pose 事实构造通用 spec（每类 3 点、`class_species` 全 0）**正常出框出点**，但记录层受单点 `Record` 契约限制每条只带点 0，槽位≠0 的类别在通用口径下读点 0、可能被 `low_kp_conf` veto（`n_vetoed` 4 vs 2 是这一口径的必然结果，不是故障）；需要多物种/多点逐值语义**必须提供 `--task`**（§9.1）。原生 17 点官方资产仍缺失（fixture 口径见 [acceptance.md](./acceptance.md) §10.3）。
+3. **真实多任务资产已接入（T6/T7 更新）**：`merge_det_kpt` 的 3D 已解码路径 + 4 步裁剪链已接真实魔改 pose 资产（本页 §6、[postprocess.md](./postprocess.md) §13）；**T2 修复轮起** pose 训练产物 ONNX 导出与 v3 前端回读闭环已有库侧测试（`test_pose_head_export`），demo 对导出件的实跑与导出布局独立复核仍待 A 段最终质量轮补证；demo 的「多任务」分支靠 plan 推导触达（§9）：**带 `--task`** 按物种槽位解码、逐值口径不变；**不带 `--task`** 时由 IR pose 事实构造通用 spec（每类 3 点、`class_species` 全 0）**正常出框出点**，但记录层受单点 `Record` 契约限制每条只带点 0，槽位≠0 的类别在通用口径下读点 0、可能被 `low_kp_conf` veto（`n_vetoed` 4 vs 2 是这一口径的必然结果，不是故障）；需要多物种/多点逐值语义**必须提供 `--task`**（§9.1）。原生 17 点官方资产仍缺失（fixture 口径见 [acceptance.md](./acceptance.md) §10.3）。
 4. **JSON 前端非主路径**：仅用于旧资产兼容，不能承载新能力。
 5. **demo 数字不参与对拍**：本页任何数字都不作为 V1/V2/V3 性能结论。
 6. **资产缺失即报错/77**：office ONNX、旧 JSON+ONNX 缺失时 demo 明确报错退出（不静默）；测试侧沿用 77 跳过口径。
@@ -636,6 +637,7 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 2. **训练参数菜单第 19 项**（examples/model/ui/train_config_menu.cpp）：「训练引擎 (Train Engine)」，1..18 项的编号与语义不变；子菜单两项 `V1 DAGTrainer（冻结基线）` / `V3 训练后端（ONNX-only）` + `[返回]`，当前值带 `[已选]`，选中后 `LOG_INFO` 回显并写回 `app_cfg.train_engine`。
 3. **单一路由分发**（examples/model/train/start_training.cpp）：`training_body()` 只看 `app_cfg.train_engine`——`V3` ⇒ `run_training_v3()`，其余 ⇒ `training_body_v1()`；菜单路径与 `--train` 命令行路径共用该分发。
 4. **CLI / 配置文件暴露（T8-5）**：`--train ... --engine <v1|v3>` 与 `--config` 的 `train.engine`（键值校验 v1/v3，其余按参数错误拒绝）；缺省仍为 V1（冻结基线）。该项只把既有 `TrainAppConfig::train_engine` 从 TUI 暴露到命令行，既有命令缺省行为不变；`--run` 的 `--engine v1|v2|v3` 语义不变。
+5. **T4（2026-12-26）pose 预设入口**：v1 训练引擎下选中含 pose_head 的预设/配置/预设名时，训练子菜单与配置菜单状态行显示「不支持（v1 不支持 pose，请用 v3）」并禁用「开始训练」，确认前与 CLI `--train` 在训练体分发前拒绝；v3 训练引擎继续可选并启动 pose 预设（T1 注册、T2 训练链），详见 §18。
 
 **app 配置 → v3 TrainOptions 映射表**（train_v3.cpp）
 
@@ -659,7 +661,7 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 **产物与落盘口径**
 
 - 目录：`res/models/<model_name>/`；`class_name.txt` 与 v1 同口径，共用库侧 `class_entries_from_dataset` + `save_class_entries_file`：有关键点元数据的 DSWY 数据集写扩展条目格式（`#mylib-class-entries v1` + `#kpt_shape=K,3` + `protected`/`slot` 属性），其余数据集保持旧纯类名逐行格式（按 class id 升序）；格式定义与 T4 消费见 [models/class_entries.md](../models/class_entries.md)。DSWY 类别名取 `DswyDataset::meta().categories`（其 `class_names()` 为空的历史缺口已补齐）。
-- `<name>.onnx`：结构取装配期同一份 IR（含 det 任务 head spec 与输入形状 `{1,3,img,img}`），权重取训练计划的算子表（只导前向节点）；导出走 T4 的标准域导出链路（`frontend::export_ir_to_onnx`，opset 13，自定义域计数 0），`input_dims` 按训练画布，`rule_set_version` / `bitmap_version` 取编译结果（导出端不编造）。
+- `<name>.onnx`：结构取装配期同一份 IR（含 det 任务 head spec 与输入形状 `{1,3,img,img}`），权重取训练计划的算子表（只导前向节点）；导出走 T4 的标准域导出链路（`frontend::export_ir_to_onnx`，opset 13，自定义域计数 0；**T2 修复轮起支持面含 `pose_head`**，det+kpt 图导出为「检测出口 `Concat(dbox,cls)` + kpt 分支」两个图输出，见 [frontend_onnx.md](./frontend_onnx.md) §11.1），`input_dims` 按训练画布，`rule_set_version` / `bitmap_version` 取编译结果（导出端不编造）。
 - **T2 落盘对齐（2026-12-18）起**，训练完成后的目录恰为 `class_name.txt` + `<name>.onnx` + `<name>_best.onnx` + `<name>_final.onnx` + `validation/epoch_N/val_epoch_N.png` + `visualization/`（loss/lr/pr/f1 曲线 csv+png、混淆矩阵、summary），写盘全部落在库侧 `v3::train::Artifacts`（demo 只做配置映射与目录定位），口径与取证见 [train.md](./train.md) §13.9.1。
 - **不写 `_config.json`**（v3 弃用）；日志打印导出报告（nodes/initializers/elements/custom_nodes）与产物清单行。
 - 「导出格式 (Export)」属于 v1 路径，v3 训练不消费；可视化相关项中 `vis_enabled` 接 `visualization/` 总开关、`val_interval > 0` 接验证图开关（与 v1 同门），逐曲线开关 v3 缺省全开、不消费；T5 起验证图/指标只在 `(epoch+1)%val_interval==0` 的验证轮触发，best 仅在验证轮用 `val_loss` 更新（非验证轮不以 `train_loss` 混比）。
@@ -804,3 +806,85 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 - Debug 构型运行期 0xC0000005 为既有 vcpkg debug DLL/环境问题（旧 Debug exe 同样），不归因本次；V1/V2 用 `yolov8n-office-old` 属模型资产差异（`v3` 与 `v1/v2` 各自可用模型），非缺陷。
 - 退出阶段偶发 005xc 属线程池与日志模块的既有退出竞态，按用户裁定不归因本次变更、不声称已规避、对逻辑无影响。
 
+
+## 18. T4 model 侧联动：v1 pose 拒绝、按类多色绘制与关键点绘制（2026-12-26）
+
+> 模块文件：examples/model/pose_model_detect.h / examples/model/pose_model_detect.cpp（v1 pose 判定与统一拒绝文案）、examples/model/run/outcome_data.h / examples/model/run/outcome_data.cpp（V3FrameOutcome 关键点字段与搬运）、examples/model/run/visual_style.h / examples/model/run/visual_style.cpp（调色板/取色/关键点绘制资格/vis 阈值）、examples/model/run/pose_spec_from_entries.h / examples/model/run/pose_spec_from_entries.cpp（class 条目槽位 -> kpt head spec）、examples/model/run/inference_v1v2.cpp、examples/model/run/inference_v3_stage.cpp、examples/model/run/inference_v3_run.cpp、examples/model/ui/run_menu.cpp、examples/model/ui/train_menu.cpp、examples/model/ui/train_config_menu.cpp、examples/model/train/start_training.cpp、examples/model/run/start_inference.cpp、examples/model/CMakeLists.txt、tests/ai/neural_network/test_model_linkage.cpp、tests/ai/neural_network/CMakeLists.txt
+> 交叉链接：[models/class_entries.md](../models/class_entries.md) §8（T4 消费说明）、[models/class_palette.md](../models/class_palette.md) §6（颜色推导）、[train.md](./train.md)（v3 训练链）、本页 §15（训练引擎 v1|v3）、§16（v3 推理入口判定）、§17（截图流）
+> 用户裁定（唯一权威）：v1 对 pose 的拒绝形态 = UI 状态行提示（推理与训练两入口）并阻止进入 v1；v1 冻结不做性能线、pose 与 v1 无关；框绘制不再固定绿、更多颜色与 class 条目挂钩（颜色按条目数量由程序推导）；关键点绘制走黑盒层内部处理（V3FrameOutcome 扩展 kp 字段、v3_build_outcome 搬运），尽量绘制可能存在的关键点数据，det-only 兜底与既有消费方不破坏；保护框（辣椒苗）不绘制关键点。
+
+### 18.1 v1/v2 对 pose 的拒绝（状态行提示 + 阻止进入）
+
+v1/v2 冻结：不新增对 v1 冻结件的改动，不改造 v1 训练/推理语义；pose 与 v1 无关。拒绝判定只看模型结构/元数据事实，`不读取 class_name.txt`（其 kpt_shape 来自数据集元数据，DSWY 做 det 训练也会写 kpt_shape，不能当作模型有 kp 输出的充分条件）。
+
+| 入口 | 判定函数（examples/model/pose_model_detect.h） | 依据（结构/元数据事实） |
+|---|---|---|
+| 训练（TUI 状态行 / 确认前 / CLI `--train`） | examples/model/pose_model_detect.h:37（training_selection_pose） | 所选网络结构 operators[].type 含 pose_head：配置文件 JSON > 显式预设 > model_name 匹配预设 > 默认预设（解析顺序与训练体一致）；预设名/model_name 只是解析键，不是判定依据 |
+| 推理（TUI 状态行 / 开始推理前 / CLI `--run`） | examples/model/pose_model_detect.h:42（detect_model_pose） | ① 模型目录 <名>_config.json 的 operators 含 pose_head；② ONNX metadata mylib_config 含 pose_head；③ ONNX metadata mylib_tasks_json 的任一任务含 kpt（v3 训练导出的 pose 模型）；④ ONNX metadata kpt_shape=[K,3] 或 task=pose 或 head=Pose（Ultralytics 官方 pose 导出） |
+
+> 局限（如实）：若 pose ONNX 被剥离全部 metadata 且模型目录无 _config.json，本守卫无法从文件元数据识别 pose；但 v1 仍会在 T3 识别器/建图阶段确定性失败（pose 不在 v1 识别支持面内），不会静默进入 v1 跑通。
+
+- 统一拒绝文案：examples/model/pose_model_detect.h:46（kPoseV1RejectText = 不支持（v1 不支持 pose，请用 v3））。
+- 训练入口：examples/model/ui/train_menu.cpp:57-68（状态行追加拒绝文案并禁用「开始训练」）；examples/model/ui/train_config_menu.cpp:56-63（网络配置项状态行）、:116-122（训练引擎项状态行）、:141-149（预设选单对 pose 预设加提示）、:173-184 / :353-364（选中预设/切换引擎时的 WARN）；examples/model/train/start_training.cpp:54-59（pose_blocked_for_v1 判定）、:336-343（training_body 分发前拒绝，CLI 路径）、:378-386（start_training 确认菜单前拒绝）。
+- 推理入口：examples/model/ui/run_menu.cpp:208-220（推理子菜单状态行追加拒绝文案并禁用「开始推理」）、:256-269（模型选择项状态行）、:401-408（选中模型后 WARN）；examples/model/run/start_inference.cpp:169-180（开始推理前拒绝，菜单/CLI 共用）。
+- 判定失败/解析失败不误判：按错误路径返回 false（例如只有 class_name.txt 的 kpt_shape、无结构/元数据事实时不会判 pose）；V3 引擎不受影响（guard 条件均为非 V3 引擎，见 start_inference.cpp:159 与 start_training.cpp:55），v3 训练菜单继续可选 pose 预设并启动。
+- v1 det 回归：非 pose 模型（如 yolov8n-office）不触发拒绝，继续走原 v1 识别器与相机路径（取证日志 build/t4_evidence/v1_det_not_rejected.log：T3 识别成功 37 算子/80 类，随后相机 9 初始化失败）。
+- 取证（2026-12-26 本机 Release，build/bin/Release/model/model.exe）：
+  - `model --run --model yolov8n-pose-关键点-框选 --engine v1 --device cpu --camera 9` ⇒ 日志 `不支持（v1 不支持 pose，请用 v3）：模型 … 为 pose 模型（依据: ONNX metadata kpt_shape=[K,3]（Ultralytics pose 导出））`，未进入 v1 推理（build/t4_evidence/v1_infer_reject.log）。
+  - `model --train yolov8n-pose-kpt 辣椒苗 1 --engine v1 --device cpu` ⇒ 日志 `不支持（v1 不支持 pose，请用 v3）：所选训练网络结构为 pose（依据: 预设 yolov8n-pose-kpt 含 pose_head 算子）…（本次不启动 v1 训练）`（build/t4_evidence/v1_train_reject.log）。
+  - `model --train yolov8n-pose-kpt 辣椒苗 1 --engine v3 --device cpu --batch-size 1` ⇒ 未拒绝，`[v3] 使用预设模型: yolov8n-pose-kpt`、`数据集加载成功，样本数: 31`、`[trainer] 装配完成: nc=5 …`、`[v3] 开始训练: 1 轮 … 设备=CPU`（取证进程在启动后被停止，完整 e2e 以 T2 真实数据验收检查点为准；build/t4_evidence/v3_train_pose_start.log）。
+
+### 18.2 按类多色绘制（v1/v2 与 v3）
+
+- 颜色只由 class 条目数派生，不写文件：`make_display_palette(entry_count, fallback_count)`（examples/model/run/visual_style.h:23）在 v1/v2 与 v3 共用；条目数为 0/缺失时用模型 nc（v1 取 detect_head num_classes，v3 取运行时 merged.nc）兜底；`display_color_for`（examples/model/run/visual_style.h:27）对越界 class_id 走库侧 `class_color_at(class_id, count)`，负 id 按 0 处理。
+- 调色板一次派生，不在逐框/逐帧重新派生：v1 在 examples/model/run/inference_v1v2.cpp:1049 进入循环前派生；v3 在 examples/model/run/inference_v3_run.cpp:1155 首帧成功交付时定型（`DisplayPalette palette` + `palette_ready`），绘制调用只索引。
+- 框色与标签底色同步：examples/model/run/inference_v1v2.cpp:1257-1259（框）、:1285-1288（标签底色）；examples/model/run/inference_v3_stage.cpp:1091-1093（框）、:1113-1114（标签底色）。`ClassColor` 是 RGB，OpenCV 用 `cv::Scalar(c.b, c.g, c.r)`；不再出现固定绿 `cv::Scalar(0,255,0)` 的框/标签底色。
+- 标签语义保持：类名取 `load_class_entries(...).names()`，class_id 越界/条目缺失回退 `cls<id>`（v1 与 v3 一致）。
+- v3 的 `V3FrameOutcome.class_count`（运行时 det 类别数）作为条目缺失时的颜色计数兜底；与 `boxes/labels/class_ids/keypoints` 四表对齐（见 18.3）。
+
+### 18.3 关键点数据走黑盒层（V3FrameOutcome 扩展 + 搬运 + 绘制）
+
+- `V3FrameOutcome` 定义移到 examples/model/run/outcome_data.h:28（inference_v3.h:37 包含、并保留原 `V3FrameOutcome` 名称），新增：
+  - `class_ids`（与 boxes 对齐，按类取色/关键点判定）；
+  - `keypoints`（与 boxes 对齐的 `V3KeypointData`：examples/model/run/outcome_data.h:19，字段 valid / slot / x / y / vis）；
+  - `has_keypoint_output`（本帧模型实际产出关键点分支）；
+  - `class_count`（运行时 det 类别数，调色板兜底）。
+- 搬运：examples/model/run/outcome_data.cpp:21（keypoint_from_pose_record）与 :34（outcome_push_pose_record）从 pose 裁剪链 `Record` 取 `kp` / `kp_slot` / `kp_conf`：非目标记录（保护区作物/证据记录）恒无效；目标记录缺 kp/kp_slot 无效；坐标是原图像素、`kp_conf` 已是 sigmoid 概率，**不二次解码/不二次 sigmoid**（沿 T6/C7 契约）。
+- `v3_build_outcome`（examples/model/run/inference_v3_stage.cpp:954）：pose 分支对每条 Record 调 `outcome_push_pose_record`（:1043），det-only 分支对每个 Detection 调 `outcome_push_box`（:1061，关键点占位无效）；`out.has_keypoint_output = (kpt != nullptr)`（:997）、`out.class_count = merged.nc`（:996）。det-only 帧 `has_keypoint_output=false`，行为与旧消费方一致。
+- v3 绘制（examples/model/run/inference_v3_stage.cpp:1074 v3_draw_overlay）：框后按 `keypoints[i]` 画点（同类颜色实心圆 + 暗色描边，:1095-1106），条件全部满足才画：`last.has_keypoint_output`、`kp.valid`、`kp.vis >= kKeypointMinVisible`（visual_style.h:38，0.55，与库默认 keypoint_gate.min_kp_conf 同值）、`keypoint_draw_allowed`（visual_style.h:33：条目存在、非保护类、条目槽位 >=0 且与模型输出槽位一致且 < `entries.keypoint_count()`）。保护框（辣椒苗 protected）与无槽位类不画；det-only 模型不画（has_keypoint_output=false）。**不画骨架连线**：class_name.txt 无 skeleton 字段，当前 DSWY 每类仅 1 个 slot 单点，没有真实骨架数据，不伪造连线。
+- 槽位与输出通道：槽位 s 对应 pose 输出通道 [3s, 3s+3)，不按类序重编号（沿 [models/class_entries.md](../models/class_entries.md) §8）。examples/model 的 v3 推理在无 --task 时优先用 class_name.txt 的 protected/slot 构造显式 slot 物种的 head spec（examples/model/run/pose_spec_from_entries.h:27 / .cpp:14：保护类 -> crop 物种，K 个槽位各一个显式物种，无槽位类 class_species=-1；派生 kpt_channels 必须等于 IR pose 事实）；仓库真实 pose 资产已带扩展槽位元数据，因此 v3 推理正常走「类条目槽位」来源。判定辅助 `pose_entries_have_slot_metadata`（examples/model/run/pose_spec_from_entries.h:34 / .cpp）要求「有 kpt_shape 且至少一个非保护类声明 slot>=0」；不成立（旧纯类名/条目缺失/无槽位/条目数或通道不符）时回退既有通用 spec（每类读全部通道），不改变无类条目模型行为。构造调用点 examples/model/run/inference_v3_stage.cpp:469-544（v3_build_generic_pose_spec_once），spec 来源在日志中回显（类条目槽位/通用）。
+- 缺槽位元数据 WARN（T4 修复）：模型有 kp 输出（IR pose 事实，进入 v3_build_generic_pose_spec_once）但类条目没有可信槽位元数据时，每次运行只打一条 WARN：`[V3] 模型有 kp 输出（IR pose 事实 head=…），但 class_name.txt 缺少槽位元数据（类条目无 #kpt_shape 元数据/类条目为空/没有任何非保护类声明 slot）⇒ 关键点不会绘制；请把 class_name.txt 改为扩展格式（#mylib-class-entries v1、#kpt_shape=K,3、每个非保护类写 slot=N、保护类写 protected）；本次运行只提示一次`；一次性门复用 V3PoseRunState::slot_metadata_notice（examples/model/run/inference_v3.h:81，v3pp::OnceNotice），不逐帧刷屏。绘制门禁保持 fail-closed：无可靠槽位时不盲画；有槽位元数据时不打该 WARN（spec 来源=类条目槽位）。有 kpt_shape 但槽位 spec 因条目数/通道不符失败时走既有回退 WARN（也只在本次运行打一次）。
+- 资产（数据文件，仅元数据；不改 examples/yolov8_demo 代码/UI）：examples/model/res/models/yolov8n-pose-关键点-框选/class_name.txt 与 examples/yolov8_demo/res/models 下同名副本（数据一致性同步）均为扩展格式，内容（TAB 分隔、LF、末尾换行、UTF-8）：
+  头行 `#mylib-class-entries v1`、`#kpt_shape=3,3`、`asparagus<TAB>protected`、`grass_a<TAB>slot=0`、`grass_b<TAB>slot=1`、`grass_c<TAB>slot=2`。语义来源仅 python 真源 src/keypoint_schema.py 的 PROTECTED_CROPS=(asparagus)、GRASS_SPECIES=(grass_a, grass_b, grass_c)、KPT_SHAPE=(3,3)、CLASS_KEYPOINT_SLOT（asparagus=None、grass_a=0、grass_b=1、grass_c=2），不是辣椒苗 5 类 slot1/2+slot0 padding 口径。
+- 取证（2026-12-26 本机 Release，build/bin/Release/model/model.exe；日志 build/t4_evidence/v3_pose_real_asset_slots.log）：真实 pose 资产（class_name.txt 已扩展）运行 `model --run --model yolov8n-pose-关键点-框选 --engine v3 --device cpu --camera 9`（相机 9 不可用，回退确定性合成输入 3 帧）⇒ exit 0；日志 `类别条目: 4 个（kpt_shape K=3，保护类=1，有槽位类=3）`、`形态推导命中 IR pose 事实（kpt_channels=9、kpt_shape=[3,3]、head=n37）`、`通用 pose spec: spec 来源=类条目槽位（class_name.txt 的 protected/slot 与 IR pose 事实，nc=4）…`；无「缺少槽位元数据」WARN。合成输入 0 候选 ⇒ 3 帧均 `records=0 targets=0`，本次 CLI 未产生 kp_slot 0/1/2 的 Record（如实记录）；槽位 spec 的通道/物种映射（kpt_channels=9、slot 0/1/2）与 grass_a/b/c 绘制资格由 test_model_linkage.real_pose_asset_slot_metadata 单测钉住（见 §18.4）。T2 的真实数据 e2e 证明的是训练侧 kpt 目标/损失与导出闭环，不等于推理侧 kp 绘制产出了 Record；推理 kp 画面级验证仍需人工目视。
+- 旧纯类名文件（仅 4 行类名、无 kpt_shape/slot）仍兼容解析为 4 个条目（无保护/无槽位/kpt_shape 空），不画关键点，且模型有 kp 输出时打上面的一次性 WARN；框仍按条目数多色绘制。仓库真实 pose 资产已不再是旧纯类名文件。
+
+### 18.4 测试与验收
+
+| 目标/命令 | 结果 |
+|---|---|
+| `test_model_linkage`（tests/ai/neural_network/test_model_linkage.cpp，7 用例：pose_fact_from_structure / model_pose_fact_from_files / display_palette_and_color / keypoint_draw_gate / outcome_pose_alignment / pose_spec_from_entries / real_pose_asset_slot_metadata） | 7/7 PASSED、exit 0（Release；build/tests/Release/neural_network/test_model_linkage.exe；新增用例内嵌真实 pose 扩展文本并读取仓库资产核对，缺失时 [SKIP]、main 返回 77，CTest SKIP_RETURN_CODE 77） |
+| `test_class_entries`（T3） | 19/19 PASSED、exit 0 |
+| `test_model_manager` | 17/17 PASSED、exit 0 |
+| `test_pose_config`（T1） | 4/4 PASSED、exit 0 |
+| `ctest -C Release -R '^(test_model_linkage|test_class_entries|test_model_manager)$'` | 3/3 Passed（本修复轮复跑） |
+| `cmake --build build --config Release --target model -- /m /v:minimal` | exit 0（build/bin/Release/model/model.exe；POST_BUILD 复制扩展后的 res 资产到运行目录） |
+| `cmake --build build --config Release --target examples -- /m /v:minimal` | exit 0（examples 聚合全绿） |
+| CLI 冒烟（v1 pose 拒绝两入口 / v1 det 不拒 / v3 pose 类条目 spec / v3 office det-only） | 见 18.1、18.3 与 build/t4_evidence/*.log；v3 office `后处理形态推导: 结论=单任务 det-only`、校验和与台账基线一致=3/3 |
+| v3 真实 pose 资产推理（class_name.txt 已扩展） | `--run --model yolov8n-pose-关键点-框选 --engine v3 --device cpu --camera 9` ⇒ exit 0；`类别条目: 4 个（kpt_shape K=3，保护类=1，有槽位类=3）`、`spec 来源=类条目槽位（…nc=4）`、无缺槽位 WARN；合成输入 0 候选（records=0），无 Record kp_slot（build/t4_evidence/v3_pose_real_asset_slots.log） |
+| v3 旧纯类名资产 WARN | 构建产物目录仅本地 fixture（build/bin/Release/model/res/models/pose-legacy-warn-check，旧纯类名 4 行；不入库）运行同一命令 ⇒ exit 0，`缺少槽位元数据` WARN 恰 1 条（3 帧不刷屏），`spec 来源=通用`（build/t4_evidence/v3_pose_legacy_warn.log） |
+
+- 测试资产口径：ONNX 元数据判据用 parser::onnx::to_file 生成最小带 GraphProto 的模型；临时目录用完删除；不写仓库资产。real_pose_asset_slot_metadata 在 SOURCE_DIR 定义下读取 examples/model/res/models/yolov8n-pose-关键点-框选/class_name.txt（与内嵌期望文本逐字比对），资产缺失时该用例打印 [SKIP] 且其它断言全过时 main 返回 77（STANDARDS §4.8，CMake 设 SKIP_RETURN_CODE 77）。
+- 未自动化项：UI 状态行/禁用项与关键点画面级绘制需人工目视（原因：examples/model 推理 CLI 无 --image，TUI 需显示/交互；本轮以 CLI 日志 + 单元测试 + 代码路径取证；合成输入 0 候选，推理 Record kp_slot 0/1/2 未在 CLI 产出）。
+
+### 18.5 易错点
+
+| 易错点 | 后果 | 规避 |
+|---|---|---|
+| 用 class_name.txt 的 kpt_shape 当模型有 kp | DSWY det 训练也会写 kpt_shape，误拒 v1 det 或误画关键点 | 模型结构/ONNX 元数据事实决定；class_name.txt 只提供条目与槽位 |
+| 按类别顺序重编号槽位 | 点位落到错误通道（slot0 padding） | 用条目 slot 与模型输出 kp_slot 一致才画；spec 显式 slot 物种 |
+| v1 拒绝误伤 V3 | v3 pose 预设/模型无法用 | guard 条件限定非 V3 引擎；start_inference.cpp:167、start_training.cpp:55 |
+| 逐框重新派生调色板 | 颜色序不稳定、换模型串色 | v1 循环外派生一次；v3 首帧定型后只索引 |
+| 忘记 RGB->BGR | 颜色通道错位（红蓝互换） | cv::Scalar(c.b, c.g, c.r) |
+| 对已解码 kp 再 sigmoid/再解码 | 数值错误 | 直接搬 Record 的 kp/kp_conf（沿 C7） |
+| 模型有 kp 输出但 class_name.txt 无槽位元数据 | 绘制门禁恒拒绝（fail-closed 不盲画），无提示时难以发现关键点为何不画 | v3 推理每次运行打一次 WARN 提示改为扩展格式（V3PoseRunState::slot_metadata_notice）；资产补 kpt_shape 与 slot/protected；旧纯类名仍兼容解析但不画 |

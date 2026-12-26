@@ -338,6 +338,29 @@ std::vector<int64_t> dfl_reshape_out_shape();
 // Resize 的 scales 初始值（NCHW：`{1,1,f,f}`）
 std::vector<int64_t> upsample_scales(size_t factor);
 
+// pose_head 标准域分解的共享形状与解码常量（导出写、识别读同一套）：
+// - 逐尺度展平目标形状 {0, 3K, -1}（kpt_channels = 3K）；
+// - 展开 Reshape 目标形状 {0, K, 3, -1}（K = kpt_points）；
+// - xy 切片 [0:2] 与 vis 切片 [2:3]（均沿 axis=2），坐标中心缩放系数 2.0；
+// - 锚点网格 [2, A]（前 A 项 x 索引，后 A 项 y 索引，逐尺度 (h,w) 行优先）；
+// - 逐锚点 stride 值 [A]（逐尺度重复该尺度 stride）。
+std::vector<int64_t> pose_kpt_flat_shape(size_t kpt_channels);
+std::vector<int64_t> pose_kpt_mid_shape(size_t kpt_points);
+struct pose_kpt_slice_spec {
+    std::vector<int64_t> starts;
+    std::vector<int64_t> ends;
+    std::vector<int64_t> axes;
+    std::vector<int64_t> steps;
+};
+pose_kpt_slice_spec pose_kpt_xy_slice();
+pose_kpt_slice_spec pose_kpt_vis_slice();
+inline constexpr float kPoseKptCenterScale = 2.0f;
+std::vector<float> pose_anchor_grid(
+    const std::vector<std::pair<size_t, size_t>>& scale_hw);
+std::vector<float> pose_stride_values(
+    const std::vector<int>& strides,
+    const std::vector<std::pair<size_t, size_t>>& scale_hw);
+
 // 识别侧序列自证：observed 为识别器认定的「该内部算子展开后的标准算子名有序序列」
 // （拓扑序，与导出侧发射顺序同口径）。内部转调 `expand_sequence(op_type, shape)`，
 // 不一致返回 serialization_error（消息含两串），把导出与识别钉成同一份规则。

@@ -155,6 +155,8 @@ add_library(mylib_runtime_hwinfo STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/device/hwinfo_snapshot.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/runtime/device/hwinfo_snapshot.hpp
 )
+# 输出目录统一登记（T5）：与 src/runtime 模块库同位，落 <构建根>/src/runtime/<cfg>
+mylib_set_output_directory(mylib_runtime_hwinfo KIND library MODULE runtime)
 target_include_directories(mylib_runtime_hwinfo PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>

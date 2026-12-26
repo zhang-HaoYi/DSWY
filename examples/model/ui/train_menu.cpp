@@ -5,6 +5,7 @@
 #include "ui/train_menu.h"
 
 #include "app_config.h"
+#include "pose_model_detect.h"
 #include "train/start_training.h"
 #include "ui/ui_session.h"
 
@@ -53,7 +54,18 @@ static void train_submenu(TrainAppConfig& app_cfg) {
         }
         // [T5-B] 状态行追加当前训练引擎（与推理子菜单的引擎状态行同款）
         status += std::string(" | 训练引擎: ") + demo_train_engine_name(app_cfg.train_engine);
-        menu.add_item(ui::menu_item(1, "开始训练", status));
+        // T4/C2：v1 训练引擎 + pose 结构 ⇒ 状态行显示不支持并禁用「开始训练」
+        PoseFact pose_fact;
+        const bool pose_blocked =
+            app_cfg.train_engine != DemoTrainEngine::V3 &&
+            (pose_fact = training_selection_pose(app_cfg.network_config_path,
+                                                 app_cfg.selected_preset_name,
+                                                 app_cfg.model_name)).is_pose;
+        if (pose_blocked) {
+            status += std::string(" | ") + kPoseV1RejectText + "（依据: " +
+                      pose_fact.basis + "）";
+        }
+        menu.add_item(ui::menu_item(1, "开始训练", status, !pose_blocked));
         menu.add_item(ui::menu_item(2, "配置参数", "修改训练参数"));
         menu.add_item(ui::menu_item(3, "新建项目", "创建新的模型输出目录"));
         menu.add_item(ui::menu_item(0, "[返回]"));

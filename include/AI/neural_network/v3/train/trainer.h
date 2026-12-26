@@ -410,6 +410,9 @@ public:
     // T4 批次预览：实际触发绘制的次数（关态恒 0；触发即计数，窗口绘制失败不回滚）。
     // 用例据此断言关态零调用与 visualize_every 降频语义。
     std::uint64_t preview_fire_count() const noexcept { return preview_fire_count_; }
+    // T4B 批次预览：实际送入绘制层的 GT 预览关键点总数（关态、纯 det 非 Dswy 数据集
+    // 恒 0；用于验证关键点数据是否真的从数据集进入预览）。
+    std::uint64_t preview_keypoint_count() const noexcept { return preview_keypoint_count_; }
     // T13 混合精度状态（诊断/验收用）：autocast 是否实际生效（仅 GPU/DX12 + 显式开启）、
     // 动态 scaler 是否启用、当前缩放倍率 S、累计丢步数（非有限梯度跳过的优化器步）。
     bool autocast_active() const noexcept { return fp16_active_; }
@@ -442,10 +445,13 @@ private:
                                        float& pose_part, float& vis_part,
                                        std::uint64_t& positives,
                                        const ::AI::neural_network::data::DswyDataset* ds = nullptr) const;
-    // T4 批次预览：当前批次图像网格 + GT 框（v1 dag_trainer 同款窗口「训练样本」）。
+    // T4 批次预览：当前批次图像网格 + 按类别着色的 GT 框 + GT 关键点（v1 dag_trainer
+    // 同款窗口「训练样本」）。sample_indices 为本批样本的数据集下标，与 inputs/targets
+    // 逐样本对齐；关键点仅在本批触发时从 DswyDataset 元数据换算（非 Dswy 数据集无）。
     // 输入全部来自 CPU 侧批数据，实现内无 download/同步等 GPU readback 调用。
     void show_batch_preview(const std::vector<Tensor>& inputs,
                             const std::vector<Tensor>& targets,
+                            const std::vector<std::size_t>& sample_indices,
                             int epoch, std::size_t batch_no);
     // 批内取出一个样本（画布校验）
     mylib::result<::AI::neural_network::data::Sample> fetch(::AI::neural_network::data::Dataset& ds,
@@ -500,6 +506,7 @@ private:
     // T4 批次预览：触发门（构造期从 cfg_ 装载，批循环每批 tick 一次）与触发计数
     BatchPreviewGate preview_gate_;
     std::uint64_t preview_fire_count_ = 0;
+    std::uint64_t preview_keypoint_count_ = 0;
 
     // ── T13 混合精度（路线 A）与动态 loss scale ──
     // 整 run 的精度 scope：init 中 session set_device（权重预热）之前建立，Trainer 析构

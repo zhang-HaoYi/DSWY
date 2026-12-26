@@ -31,6 +31,13 @@ bool read_text_file(const std::filesystem::path& path, std::string& out) {
     return true;
 }
 
+// parser::onnx::parse_from_file 按 UTF-8 解释窄路径；Windows 下 path::string()
+// 是 ANSI 代码页，含中文目录会打不开，这里显式转 UTF-8。
+std::string path_to_utf8(const std::filesystem::path& path) {
+    const std::u8string u8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
 bool json_has_pose_head_operator(const Json& root) {
     if (!root.is_object()) return false;
     const auto it = root.find("operators");
@@ -150,7 +157,7 @@ PoseFact detect_model_pose(const AI::neural_network::ModelManager& mgr,
     // ② ONNX 侧的模型结构 / 导出元数据事实
     const auto onnx_r = mgr.resolve_model_file(model_name, "onnx");
     if (!onnx_r.ok()) return {};
-    const auto parsed = parser::onnx::parse_from_file(onnx_r.value().string());
+    const auto parsed = parser::onnx::parse_from_file(path_to_utf8(onnx_r.value()));
     if (!parsed.ok()) return {};
     const parser::onnx::model& m = parsed.value();
 

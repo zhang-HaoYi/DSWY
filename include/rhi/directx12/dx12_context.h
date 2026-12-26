@@ -438,6 +438,14 @@ namespace directx12 {
             return m_initialized && m_device != nullptr;
         }
 
+        /// 关联原生窗口（context 抽象约定：native_window_handle 为 HWND）
+        /// 创建 DX12 设备与窗口交换链，供上层只依赖 rhi::context 抽象接入
+        bool attach_to_window(void* native_window_handle, uint32_t width, uint32_t height) override {
+            if (!native_window_handle || width == 0 || height == 0) return false;
+            return initialize_with_window(static_cast<HWND>(native_window_handle),
+                                          static_cast<int>(width), static_cast<int>(height));
+        }
+
         ID3D12Device* get_dx12_device() const {
             return m_device.Get();
         }

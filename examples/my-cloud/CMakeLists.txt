@@ -60,4 +60,8 @@ target_link_libraries(my-cloud-server PRIVATE
     mylib_rhi_opengl
 )
 
+# 输出目录统一登记（T5，STANDARDS §5）：客户端与服务器同落 <构建根>/bin/<cfg>/my-cloud/
+mylib_set_output_directory(my-cloud KIND executable)
+mylib_set_output_directory(my-cloud-server KIND executable NAME my-cloud)
+
 # 注意：原 tests/ 下的测试目标已统一迁移到项目根 tests/ 目录

@@ -8,11 +8,44 @@
 
 namespace ui {
 
+namespace {
+    std::mutex& atlas_registry_mutex() {
+        static std::mutex m;
+        return m;
+    }
+
+    std::vector<glyph_atlas*>& atlas_registry() {
+        static std::vector<glyph_atlas*> v;
+        return v;
+    }
+}
+
 glyph_atlas::glyph_atlas(const config& cfg)
     : m_config(cfg), m_width(cfg.initial_width), m_height(cfg.initial_height) {
     // 初始化 CPU 端像素缓冲区（RGBA，4字节/像素）
     m_pixels.resize(m_width * m_height * 4, 0);
     m_shelves.push_back({0, 0, 0, 0});
+    {
+        std::lock_guard<std::mutex> lock(atlas_registry_mutex());
+        atlas_registry().push_back(this);
+    }
+}
+
+glyph_atlas::~glyph_atlas() {
+    std::lock_guard<std::mutex> lock(atlas_registry_mutex());
+    auto& reg = atlas_registry();
+    reg.erase(std::remove(reg.begin(), reg.end(), this), reg.end());
+}
+
+void glyph_atlas::flush_all_dirty() {
+    std::vector<glyph_atlas*> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(atlas_registry_mutex());
+        snapshot = atlas_registry();
+    }
+    for (glyph_atlas* atlas : snapshot) {
+        if (atlas) atlas->flush_to_gpu();
+    }
 }
 
 bool glyph_atlas::pack_glyph(char32_t codepoint, int width, int height,
@@ -125,6 +158,15 @@ bool glyph_atlas::flush_to_gpu() {
         return false;
     }
 
+    // 图集增长后尺寸变化：旧纹理延迟到此处替换（打包期不释放，避免在途引用悬空）
+    if (m_texture) {
+        const rhi::extents3d ext = m_texture->get_extents();
+        if (ext.width != static_cast<uint32_t>(m_width) ||
+            ext.height != static_cast<uint32_t>(m_height)) {
+            m_texture.reset();
+        }
+    }
+
     // 如果纹理不存在或尺寸不匹配，创建新纹理
     if (!m_texture) {
         m_texture = dev->create_texture(
@@ -235,8 +277,7 @@ bool glyph_atlas::grow_atlas(int required_width, int required_height) {
         entry.uv.v1 = static_cast<float>(entry.y + entry.height) / m_height;
     }
 
-    // 释放旧纹理（会重新创建）
-    m_texture.reset();
+    // 旧纹理在下次 flush_to_gpu 时按尺寸不匹配替换（打包期不释放，避免在途引用悬空）
     m_dirty = true;
 
     return true;

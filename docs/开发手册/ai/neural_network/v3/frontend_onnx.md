@@ -1,7 +1,7 @@
 # v3/frontend/onnx（ONNX → IR，v3 规则驱动 matcher + 标准导出）
 
 > 模块文件：include/AI/neural_network/v3/frontend/onnx/matcher.h（v3 matcher 入口）、src/AI/neural_network/v3/frontend/onnx/matcher.cpp（实现）、src/AI/neural_network/v3/frontend/onnx/frontend_onnx.cpp（前端管道）、include/AI/neural_network/v3/frontend/onnx/export_ir.h（IR→ONNX 导出）
-> 职责：标准 ONNX **直接 lowering 到 IR**（不落盘中间 ONNX）；结构匹配由 **v3 自有 matcher** 完成并由注册表 `OnnxRuleDesc::pattern` 驱动（**不调用 v1 ultralytics_recognizer**）；单/多图输入按源图边绑定并去重、多输出 lowering；标准 ONNX 导出（多输出、canonical 化 metadata、复合算子 c2f/sppf/detect_head **全部标准域展开**、**单 ONNX 标注协议**）与 IR→ONNX→IR round-trip。
+> 职责：标准 ONNX **直接 lowering 到 IR**（不落盘中间 ONNX）；结构匹配由 **v3 自有 matcher** 完成并由注册表 `OnnxRuleDesc::pattern` 驱动（**不调用 v1 ultralytics_recognizer**）；单/多图输入按源图边绑定并去重、多输出 lowering；标准 ONNX 导出（多输出、canonical 化 metadata、复合算子 c2f/sppf/detect_head/pose_head **全部标准域展开**、**单 ONNX 标注协议**）与 IR→ONNX→IR round-trip（含 det+kpt 双输出 pose 回读）。
 > 构建目标：`ai_neural_network_v3_frontend`（target 前缀 `mylib_`，src/AI/neural_network/CMakeLists.txt:189）
 > 交叉链接：[frontend_json.md](./frontend_json.md)、[compile.md](./compile.md)、[registry.md](./registry.md)、[ir.md](./ir.md)、[multitask.md](./multitask.md)
 
@@ -88,8 +88,8 @@ CBS（Conv→[BN]→SiLU）在**两条前端**都以 3 个独立算子进 IR（c
 
 - ultralytics yolov8 检测系列（三尺度 CBS/C2f/SPPF/Detect + 两次 nearest 上采样）；
 - 单输出拼接形态 `output0 = [1, 4+nc, 8400]`（官方 office ONNX 实测 84 = 4+80）；
-- **pose（T2/T3 起支持，原「确定性拒绝」口径已作废）**：出口 `Concat(axis=1)` 三输入 `[0]=dbox  [1]=cls(Sigmoid)  [2]=kpt` 时，kpt 分支整段（cv4 三尺度 CBS + 逐尺度 Reshape/Concat/Slice/Mul/Add/Sigmoid + 末 Reshape，实测 50 个源节点）被 `recognize_kpt_branch` 完整识别并吸收为**单个 `pose_head` 节点**，与 `detect_head` 并列发射、共用三尺度 deps（形态判据 src/AI/neural_network/v3/frontend/onnx/matcher.cpp:1562、识别入口 src/AI/neural_network/v3/frontend/onnx/matcher.cpp:971、发射 src/AI/neural_network/v3/frontend/onnx/matcher.cpp:1854）；库内魔改 pose 资产实测 `lower_onnx_file ok=1 nodes=38 outputs=2`（`v_n36=detect_head`、`v_n37=pose_head`）；契约与不支持面见 §6.3/§6.4；
-- **多输出 ONNX 导入**：`graph.output.size() > 1` 时逐输出发射数据流叶子（CBS/Concat/Resize），保持 ONNX 声明序（src/AI/neural_network/v3/frontend/onnx/matcher.cpp:2585）；`detect_head` 不是可逐叶发射的形态：多输出图上 detect 结构会走通用叶子路径并在 DFL 解码段确定性拒绝（T12 口径更正见 §6.2；用例名 `detect_model_with_extra_graph_output_rejected`）。**本版本没有专门的「detect_head 多输出拆分」识别路径**，也没有真实 pose 多头资产用例（T5 残留②按「更名用例 + 手册降级表述」收口，生产语义未改）。
+- **pose（T2/T3 起支持，原「确定性拒绝」口径已作废）**：出口 `Concat(axis=1)` 三输入 `[0]=dbox  [1]=cls(Sigmoid)  [2]=kpt` 时，kpt 分支整段（cv4 三尺度 CBS + 逐尺度 Reshape/Concat/Slice/Mul/Add/Sigmoid + 末 Reshape，实测 50 个源节点）被 `recognize_kpt_branch` 完整识别并吸收为**单个 `pose_head` 节点**，与 `detect_head` 并列发射、共用三尺度 deps（形态判据 src/AI/neural_network/v3/frontend/onnx/matcher.cpp:1562、识别入口 src/AI/neural_network/v3/frontend/onnx/matcher.cpp:971、发射 src/AI/neural_network/v3/frontend/onnx/matcher.cpp:1854）；库内魔改 pose 资产实测 `lower_onnx_file ok=1 nodes=38 outputs=2`（`v_n36=detect_head`、`v_n37=pose_head`）；**T2 修复轮补齐双输出形态**：`graph.output.size()==2` 且一路为 2 输入检测出口 `Concat(dbox, cls_prob)`、另一路为 `Reshape[0|1, 3K, -1]` 的 kpt 根时，两路分别识别为 `detect_head` / `pose_head` 并回填 `source_outputs` 声明序（导出件即此形态，见 §11）；契约与不支持面见 §6.3/§6.4；
+- **多输出 ONNX 导入**：`graph.output.size() > 1` 时，命中「det+kpt 双输出 pose 形态」（2 输出；一路 2 输入检测出口 `Concat` 且 cls 侧为 `Sigmoid`，另一路为 `Reshape[0|1, 3K, -1]` 的 kpt 根）走 `recognize_detect_head(detect_out, kpt_out)` 发射 `detect_head` + `pose_head`（T2 修复轮）；其余多输出逐输出发射数据流叶子（CBS/Concat/Resize），保持 ONNX 声明序（src/AI/neural_network/v3/frontend/onnx/matcher.cpp）；`detect_head` 不是可逐叶发射的形态：多输出图上 detect 结构（非 pose 双输出形态）会走通用叶子路径并在 DFL 解码段确定性拒绝（T12 口径更正见 §6.2；用例名 `detect_model_with_extra_graph_output_rejected`）。**本版本没有专门的「detect_head 多输出拆分张量」识别路径**；pose 双输出形态由 `test_pose_head_export`（合成 K=2 与真实魔改 pose 资产）覆盖。
 - **多图输入导入（P1）**：`graph.input` 的真实名字与声明序保留；每个源节点按源图边绑定到它消费的图输入；**同一图输入喂多个源节点时 IR 只建一个输入（去重）**；两输入/一输入喂两源两类形态实测可编译+可执行（tests/ai/neural_network/v3/test_frontend_onnx_matcher.cpp:391 / :468）；
 - 多输出形态在 IR/ExecPlan 层完全支持（tests/ai/neural_network/v3/test_onnx_roundtrip.cpp:232 / :351 两形态取证：`single_output_concat_form` / `multi_output_form`）。
 - **独立 BN 的 epsilon 入 IR**（`batch_norm.eps` 参数；非 1e-5 才写键，缺省按 v1 的 1e-5）；**复合算子（c2f/sppf/detect_head）内部 BN 的 epsilon 固定 1e-5、不可注入**，源模型非缺省时前端确定性拒绝（V3C1021，报文含节点名与实测 eps），绝不静默按 1e-5 计算（哲学修复轮 M2，见 §6.2）。
@@ -123,7 +123,7 @@ CBS（Conv→[BN]→SiLU）在**两条前端**都以 3 个独立算子进 IR（c
 | 注册表契约 | `OperatorDesc`：`params_schema` 7 项**全 required**、`backends={"cpu"}`、`gpu_backends` 空、**operator 级 `snapshot_visible=false`**（⇒ 不进 `rule_set_version`，既有 5 个 plan_hash 逐字不变） | src/AI/neural_network/v3/compile/lower.cpp:370 |
 | 参数语义校验 | `pose_head_shape_fn`：`kpt_shape=[K,3]` 且 `kpt_channels==3K`（K 无关）、`strides`/`in_channels_list` 各 3 项、`decode_folded` 必须 true、`cbs_channels` 长度 = `branch_depth×3` 且逐尺度尾层 = 3K；任一不符 ⇒ 确定性拒绝（`shape_mismatch`/V3IR3001 族） | src/AI/neural_network/v3/compile/lower.cpp:177 / src/AI/neural_network/v3/compile/lower.cpp:378 |
 | 图输出派生 | `lower` 的 outputs 派生按 `op_key` 收集：`detect_head` 在前、`pose_head` 在后；det-only 图（无 pose_head）走同一分支，字节不变 | src/AI/neural_network/v3/compile/lower.cpp:587 |
-| onnx_expand 规则 | `v3.match.pose_head` / `v3.expand.pose_head` 登记在 `lower.cpp`（`builtin_rules.cpp` 不在该轮允许面），规则随所属算子的 `snapshot_visible` 一起隐藏；expander 只有存在性键、**无导出实现** | src/AI/neural_network/v3/compile/lower.cpp:387 |
+| onnx_expand 规则 | `v3.match.pose_head` / `v3.expand.pose_head` 登记在 `lower.cpp`（`builtin_rules.cpp` 不在该轮允许面），规则随所属算子的 `snapshot_visible` 一起隐藏；**T2 修复轮起标准域导出实现落在 export_ir.cpp**（CBS 分支 + 逆解码段全部标准算子展开，见 §11.1），expander 键本身仅作注册表存在性声明 | src/AI/neural_network/v3/compile/lower.cpp:387 / src/AI/neural_network/v3/frontend/onnx/export_ir.cpp |
 | 前端负例 | 末路不可识别 ⇒ `V3C1021[unrecognized_pattern]`（第三路不是 Reshape）；删 kpt 末段 Reshape 目标形状常量（缺 `kpt_shape`）⇒ `V3C1021[bad_tensor]` | tests/ai/neural_network/v3/test_frontend_onnx_matcher.cpp:577 / tests/ai/neural_network/v3/test_frontend_onnx_matcher.cpp:602 |
 
 ### 6.4 已解码约定（C7：解码不重复执行）
@@ -147,9 +147,9 @@ CBS（Conv→[BN]→SiLU）在**两条前端**都以 3 个独立算子进 IR（c
 | `V3C1021` | ONNX 结构匹配失败（不支持算子/图形态/图输入形态/未识别节点）；诊断携带节点清单 | src/AI/neural_network/v3/frontend/onnx/frontend_onnx.cpp:251 |
 | `V3C1022` | 注册表缺 onnx_expand 规则 / pattern 与观察序列不一致 / matcher 键未知 / canonicalize 失败 | src/AI/neural_network/v3/frontend/onnx/matcher.cpp:2801 |
 | `V3C1023` | 任务配置（task_config JSON）解析失败：非对象/缺 `tasks[]`/缺字段/类型不符/文件打不开/head spec 应用失败 | src/AI/neural_network/v3/frontend/json/task_config.cpp:86 |
-| `V3C1030` | 导出：支持面外节点（如 nms；c2f/sppf/detect_head 都已走标准域分解，都不走本码）、IR 含 bridge、图输入数 ≠ 1、IR 无法 canonicalize、IR 无输出 | src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:342 |
-| `V3C1031` | 导出：形状推导失败（输入维不足/输出维非正/节点输出无形状/复合算子缺结构参数） | src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:418 |
-| `V3C1032` | 导出：缺权重包 / 权重槽数或元素数与结构不符 / 复合算子权重 initializer 形状与元素数不符 / detect_head 的 `block_order=reg_first`（标准子图不承载 raw 块顺序，见 §11.1） | src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:651 |
+| `V3C1030` | 导出：支持面外节点（如 nms；c2f/sppf/detect_head/pose_head 都已走标准域分解，都不走本码）、IR 含 bridge、图输入数 ≠ 1、IR 无法 canonicalize、IR 无输出 | src/AI/neural_network/v3/frontend/onnx/export_ir.cpp |
+| `V3C1031` | 导出：形状推导失败（输入维不足/输出维非正/节点输出无形状/复合算子缺结构参数） | src/AI/neural_network/v3/frontend/onnx/export_ir.cpp |
+| `V3C1032` | 导出：缺权重包 / 权重槽数或元素数与结构不符 / 复合算子权重 initializer 形状与元素数不符 / detect_head 的 `block_order=reg_first`（标准子图不承载 raw 块顺序，见 §11.1）/ pose_head 结构参数不自洽（`decode_folded=false`、`kpt_shape` 非 `[K,3]`、`kpt_channels!=3K`、`strides` 非三尺度严格递增、`in_channels_list` 非三尺度、`branch_depth`/`cbs_channels` 长度不符、尾层 != 3K、权重槽数不符、特征图尺寸与输入维/stride 不自洽或图输入维非静态） | src/AI/neural_network/v3/frontend/onnx/export_ir.cpp |
 | `V3C1033` | 导出写盘失败（自研 writer 报错） | src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:802 |
 | `V3W1001`-`V3W1004` | 回填：缺同名节点 / 参数个数不等 / 形状不符 / 轴置换非法 | include/AI/neural_network/v3/frontend/weight_bind.h:14 |
 
@@ -179,6 +179,11 @@ CBS（Conv→[BN]→SiLU）在**两条前端**都以 3 个独立算子进 IR（c
 | `c2f_standard_decomposition_parity_shortcut` / `..._plain`（T4-A） | tests/ai/neural_network/v3/test_onnx_roundtrip.cpp:924 / :968 | c2f 标准域分解：`custom_nodes=0`、算子集合含 Conv/BN/Sigmoid/Mul/Split/Concat/Add、重导入回吸成 1 节点、完整张量 `max_abs=0` |
 | `sppf_standard_decomposition_parity`（T4-B1） | tests/ai/neural_network/v3/test_onnx_roundtrip.cpp:1060 | sppf 标准域分解：`custom_nodes=0`、算子集合含 Conv/BN/Sigmoid/Mul/**MaxPool**/Concat（12 个标准节点）、重导入回吸成 1 节点、`ir_hash`/`plan_hash` 不变、完整张量 `max_abs=0` |
 | `detect_head_standard_decomposition_parity_depth1` / `..._depth3`（T4-B2） | tests/ai/neural_network/v3/test_onnx_roundtrip.cpp:1205 / :1239 | detect_head 标准域分解（分支深度 1 / 3 两形态）：三路 custom 统计（导出报告 / 读回 domain 非空 / opset 声明）全 0、算子集合含 Conv（+BN/Sigmoid/Mul 于深度 3）/Reshape/Transpose/Softmax/Concat、导出节点数 33 / 81 逐层对上、重导入回吸成 1 个 detect_head 节点（IR 10→10）、`ir_hash`/`plan_hash` 逐字不变、完整张量 `max_abs=0` |
+| `synthetic_pose_two_output_roundtrip`（T2 修复轮） | tests/ai/neural_network/v3/test_pose_head_export.cpp | 合成 det+kpt（K=2、branch_depth=3、三尺度通道 8/12/16、64 输入）：导出件 **0 自定义域**、73 节点、2 输出 `[1,8,84]`/`[1,6,84]`、算子含 Conv/BN/Sigmoid/Mul/Reshape/Concat/Slice/Add、恰好 2 个 Slice + 1 个 Add；回读得到 pose_head/detect_head 且 7 项 pose 参数逐项相等、`ir_hash`/`plan_hash` 同值、权重逐位、两输出 `max_abs=0` |
+| `metadata_tasks_and_species_slots`（T2 修复轮） | tests/ai/neural_network/v3/test_pose_head_export.cpp | det/kpt 任务声明进 `mylib_tasks_json`：tasks[] 名称/kind/outputs/post_processor 与 IR 一致；kpt `head_spec.params.species_slots=[-1,-1,0,1]` 保留、`derived=true`、`kpt_shape=[1,3]`、`kpt_channels=6`、class 2/3 的 `class_kpt_offset`/`class_kpt_channels` 与槽位一致 |
+| `real_pose_asset_export_and_reimport`（T2 修复轮） | tests/ai/neural_network/v3/test_pose_head_export.cpp | 真实魔改 pose 资产：IR 38 节点/2 输出 → 导出 318 节点、0 自定义域、415 initializer；回读 38 节点、`ir_hash` 逐字相同、权重逐位、pose_head 参数相等；同一 640 输入两输出 `max_abs=0` |
+| `standard_pose_preset_export_roundtrip`（T2 修复轮） | tests/ai/neural_network/v3/test_pose_head_export.cpp | 标准 pose 预设（`YOLOV8N_POSE_JSON`，K=17/51 通道、detect nc=2）经 `lower_json_config` → 导出 321 节点/0 自定义域/2 输出 → 回读 `ir_hash`/`plan_hash` 同值、pose_head 参数 `kpt_shape=[17,3]`/`kpt_channels=51` 逐项相等、两输出 `max_abs=0` |
+| `training_one_epoch_snapshot_export`（T2 修复轮） | tests/ai/neural_network/v3/test_pose_head_export.cpp | 辣椒苗 DSWY 真实数据训练 1 轮：Artifacts 写出 `_best` 快照 + 主产物 + `_final`（均成功，无 V3TR1027）；metadata tasks kpt `species_slots=[0,1,2]`、`kpt_channels=9`；导出件经 v3 前端回读（pose_head 7 参数含 `kpt_shape=[3,3]`、`strides=[8,16,32]`）、重编译并前向成功 |
 | `office_real_asset_single_onnx` | tests/ai/neural_network/v3/test_onnx_export_multitask.cpp:397 | office 37 节点 → 单 ONNX：**自定义域节点数 0**（C2f/Sppf/DetectHead 全部标准分解）、initializer 元素=权重+Resize scales+DFL anchor、标注协议键、输出 dims `[1,84,8400]` |
 | `synthetic_det_kpt_single_onnx` | tests/ai/neural_network/v3/test_onnx_export_multitask.cpp:524 | 合成 nc=4 det+kpt → 单 ONNX：tasks/head spec/位图标注逐字段、输出声明序、自定义域节点数 0、initializer 27 条（含 4 个整型形状常量）、两次导出字节一致 |
 | `bitmap_space_and_max_pool2d_single_onnx`（T12） | tests/ai/neural_network/v3/test_onnx_export_multitask.cpp:725 | 位图空间正向：IR value 显式声明 channel/spatial/gemm ⇒ `plan.bitmap.entries` 逐节点一致、导出 `space` 非 none；同时覆盖 **max_pool2d** 本原语导出（MaxPool + kernel_shape/strides/pads/ceil_mode、checker PASS） |
@@ -227,28 +232,29 @@ T3 曾把结构识别委托给 v1 冻结识别器；**T5 起解除委托**：
 
 `export_ir_to_onnx`（include/AI/neural_network/v3/frontend/onnx/export_ir.h:77）把 IR + 权重包写成标准 ONNX：
 
-**导出支持面（T4-B2 口径，取代 T12 时代的「detect_head 走自定义域」）**：支持面 = conv2d / batch_norm / silu / concat / upsample / max_pool2d / **c2f / sppf / detect_head**，其中三个复合算子**全部展开为标准算子子图**（§11.1）。
+**导出支持面（T2 修复轮口径，取代 T4-B2 的「无 pose_head」口径）**：支持面 = conv2d / batch_norm / silu / concat / upsample / max_pool2d / **c2f / sppf / detect_head / pose_head**，其中四个复合算子**全部展开为标准算子子图**（§11.1）。
 
 **自定义域计数已归零**：本导出器不再有自定义域算子（`custom_op_type` 为空表、`custom_nodes` 恒 0、opset_import 里不含 `com.mylib.v3`）。取证方式三路同断言：①`OnnxExportReport::custom_nodes == 0`；②读回文件的 `node.domain` 非空节点数 == 0；③读回文件的 `opset_import` 不含 `com.mylib.v3`。用例 `detect_head_standard_decomposition_parity_depth1/_depth3`（§8）、`office_real_asset_single_onnx`（真实 640×640 office 资产，281 节点全标准域）与 `synthetic_det_kpt_single_onnx` 都按这三路断言。
 
 | 项 | 内容 |
 |---|---|
 | 头信息 | opset 13（标准域），**不再声明 `com.mylib.v3`**（自定义域计数恒 0，声明块保留但永不写入）、ir_version 7、producer 名/版本 |
-| initializer | Conv 权重/偏置、BN γ/β/μ/σ²、Resize scales、**复合算子全部权重**（c2f/sppf/detect_head 均按内部 CBS 逐槽 + running 统计逐项；形状 + float 数据完整，全 f32）；detect_head 另带 4 条**整型形状常量**（Reshape 目标形状）与 1 条 `arange(reg_max)` 的 DFL anchor 权重 |
+| initializer | Conv 权重/偏置、BN γ/β/μ/σ²、Resize scales、**复合算子全部权重**（c2f/sppf/detect_head/pose_head 均按内部 CBS 逐槽 + running 统计逐项；形状 + float 数据完整，全 f32）；detect_head 另带 4 条**整型形状常量**（Reshape 目标形状）与 1 条 `arange(reg_max)` 的 DFL anchor 权重；pose_head 另带 5 条整型形状常量 + 8 条 Slice 整型常量（xy/vis 各 starts/ends/axes/steps）与 3 条 float 常量（`scale2` 标量 2.0、`anchor` `[2,A]` 网格、`strides` `[1,A]` 分段步长，A=各尺度特征图 H×W 之和） |
 | 计数口径 | `OnnxExportReport::initializers` = 全部 initializer 条目（含整型形状常量）；`elements` = **float 载荷元素数**（权重 + Resize scales + DFL anchor），整型形状常量不进该口径 |
-| I/O dims | 图输入的 NCHW 维（`OnnxExportOptions::input_dims`）；输出形状优先取 **IR `Value.shape`**，缺失时按算子结构推导（含 c2f/sppf/detect_head），graph.output 的 dims 写全 |
+| I/O dims | 图输入的 NCHW 维（`OnnxExportOptions::input_dims`）；输出形状优先取 **IR `Value.shape`**，缺失时按算子结构推导（含 c2f/sppf/detect_head/pose_head；pose_head 输出 `[N,3K,ΣH_s·W_s]`），graph.output 的 dims 写全 |
 | 多输出 | `IR.outputs` 声明序原样写 graph.output（单输出拼接与多输出同一路径） |
-| 不支持 | 支持面外算子（如 nms）⇒ `V3C1030` + 节点清单；bridge / 多图输入 / 不可 canonicalize / 无输出同样 V3C1030 |
+| 不支持 | 支持面外算子（如 nms）⇒ `V3C1030` + 节点清单；bridge / 多图输入 / 不可 canonicalize / 无输出同样 V3C1030；pose_head 参数/权重/特征图尺寸不自洽 ⇒ `V3C1032`（不静默错导，见 §11.1） |
 
 ### 11.1 复合算子导出形态（T4-A / T4-B1 / T4-B2 / T12）
 
-`c2f`（T4-A）、`sppf`（T4-B1）、`detect_head`（T4-B2）**全部展开为标准算子子图**（结构与权重序逐层对齐算子 setup/forward，不按论文猜）；三条分解都按注册表声明的 pattern 走同一套标准算子，导出件再导入时由 matcher 回吸成单个复合节点。
+`c2f`（T4-A）、`sppf`（T4-B1）、`detect_head`（T4-B2）、`pose_head`（T2 修复轮）**全部展开为标准算子子图**（结构与权重序逐层对齐算子 setup/forward，不按论文猜）；四条分解都只使用标准算子，导出件再导入时由 matcher 回吸成单个复合节点。
 
 | 算子 | 导出子图（标准域） | 权重槽序 |
 |---|---|---|
 | c2f | cv1 CBS(Conv 1x1 → BN → SiLU) → Split(axis=1, 2 路) → n×Bottleneck(CBS 3x3 ×2 [+ Add 残差]) → Concat(axis=1, n+2 路) → cv2 CBS | 每 CBS 4 个参数（conv w / b + BN γ / β）+ running 各 1 项；序 = `CompositeOperator::parameters()` 递归序、running 按 BN 出现序（src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:846） |
 | sppf | cv1 CBS(Conv 1x1 → BN → SiLU) → mp1/mp2/mp3 三连串行 `MaxPool(k, stride=1, pads=k/2)` → Concat(axis=1, `[x0, x1, x2, x3]`) → cv2 CBS(Conv 4×mid → out) | 8 个参数（cv1 的 4 + cv2 的 4）+ 2 running（cv1/cv2 各一）；`cv1_act=false` 时 cv1 只发**裸 Conv**（该形态算子内本就不建 silu 子算子、BN 已折进权重，源图重导入仍还原成同一形态），见 src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:936 |
-| detect_head（T4-B2） | 逐尺度 [cls 分支, reg 分支]：深度 1 = 单层 `Conv` 1x1（带 bias）；深度 3 = CBS(3x3, pad 1) → CBS(3x3) → `Conv` 1x1（末层无激活）→ 逐尺度展平 `Reshape`（reg `[0,4*reg_max,-1]`、cls `[0,nc,-1]`）→ 跨尺度 `Concat(axis=2)` → 单份 DFL（`Reshape [0,4,reg_max,-1]` → `Transpose perm=[0,2,1,3]` → `Softmax(axis=1)` → `Conv`(1x1, 权重 `arange(reg_max)`, 无 bias) → `Reshape [0,4,-1]` = dbox）→ cls `Sigmoid` → 出口 `Concat([dbox, cls], axis=1)` | scale-major、每尺度先 cls 再 reg：深度 1 每支 (w,b) 2 个参数；深度 3 每支 CBS 的 (w,b,γ,β) ×2 + 末层 (w,b) = 10 个参数 + 2 running；序 = `CompositeOperator::parameters()` 递归序（src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:1080） |
+| detect_head（T4-B2） | 逐尺度 [cls 分支, reg 分支]：深度 1 = 单层 `Conv` 1x1（带 bias）；深度 3 = CBS(3x3, pad 1) → CBS(3x3) → `Conv` 1x1（末层无激活）→ 逐尺度展平 `Reshape`（reg `[0,4*reg_max,-1]`、cls `[0,nc,-1]`）→ 跨尺度 `Concat(axis=2)` → 单份 DFL（`Reshape [0,4,reg_max,-1]` → `Transpose perm=[0,2,1,3]` → `Softmax(axis=1)` → `Conv`(1x1, 权重 `arange(reg_max)`, 无 bias) → `Reshape [0,4,-1]` = dbox）→ cls `Sigmoid` → 出口 `Concat([dbox, cls], axis=1)` | scale-major、每尺度先 cls 再 reg：深度 1 每支 (w,b) 2 个参数；深度 3 每支 CBS 的 (w,b,γ,β) ×2 + 末层 (w,b) = 10 个参数 + 2 running；序 = `CompositeOperator::parameters()` 递归序（src/AI/neural_network/v3/frontend/onnx/export_ir.cpp） |
+| pose_head（T2 修复轮） | 逐尺度分支：`branch_depth-1` 个 CBS(3x3/s1/p1) → `Conv` 1x1 尾（无激活，输出 3K 通道）→ 逐尺度 `Reshape [0,3K,-1]` → 跨尺度 `Concat(axis=2)` → `Reshape [0,K,3,-1]` → xy `Slice[0:2]`(axis=2) 与 vis `Slice[2:3]`(axis=2) → xy `Mul(2.0)` → `Add(anchor[2,A])` → `Mul(strides[1,A])`；vis `Sigmoid` → `Concat([xy, vis], axis=2)` → `Reshape [0,3K,-1]` = 节点输出 `[N,3K,A]` | scale-major：每尺度按 `cbs_channels[s*branch_depth + b]` 展开；权重序 = 每尺度各 CBS (w,b,γ,β) + running 各 1（BN 出现序），末层 1×1 尾 (w,b)；总参数 3×((bd-1)×4+2)、running 3×(bd-1)；序 = `CompositeOperator::parameters()` 递归序（src/AI/neural_network/v3/frontend/onnx/export_ir.cpp） |
 
 detect_head 的分解有三条必须说清的边界：
 
@@ -258,15 +264,17 @@ detect_head 的分解有三条必须说清的边界：
 
 | 项 | 值 |
 |---|---|
-| 内部 BN 的 epsilon | 固定 **1e-5**（c2f/sppf/detect_head 算子内部 BatchNormalization 的缺省 eps_，不可注入；与 matcher `require_composite_bn_eps` 同口径），写成显式 `epsilon` 属性 |
+| 内部 BN 的 epsilon | 固定 **1e-5**（c2f/sppf/detect_head/pose_head 算子内部 BatchNormalization 的缺省 eps_，不可注入；与 matcher `require_composite_bn_eps` 同口径），写成显式 `epsilon` 属性 |
+| pose_head 的形状/解码常量 | 逐尺度展平 `[0,3K,-1]`、展开 `[0,K,3,-1]`、xy/vis 切片规格、`2.0` 系数、anchor 网格 `[2,A]`、strides `[A]` 全部取自 graph_ir 共享函数 `pose_kpt_flat_shape` / `pose_kpt_mid_shape` / `pose_kpt_xy_slice` / `pose_kpt_vis_slice` / `kPoseKptCenterScale` / `pose_anchor_grid` / `pose_stride_values`（与 matcher 识别判据同源，导出与识别不各写一套） |
+| pose_head 的导出边界 | 只支持 `decode_folded=true`（标准子图表达图内已解码：letterbox 像素 x=(2*x_raw+col)*stride、y=(2*y_raw+row)*stride、vis=sigmoid；`decode_folded=false` 确定性 `V3C1032`）；`strides` 须三尺度严格递增且与图输入维/特征图尺寸自洽（H_s=H_in/stride_s、W_s=W_in/stride_s，识别侧锚点/步长自证要求；图输入维必须静态），不自洽 `V3C1032`；matcher 分支深度仅支持 1/3（导出按 IR `branch_depth` 通用展开，回吸侧仍受 matcher 限制）；参数、权重槽、`cbs_channels` 尾层通道任一不符 `V3C1032` |
 | sppf 的 MaxPool padding | `pads=[k/2]×4`、`strides=[1,1]`、`ceil_mode=0`；ONNX MaxPool 的 pads 越界位置按 -inf 参与比较，与该算子「窗口内越界位置跳过」在 p<k 时逐位等价；same padding + stride 1 ⇒ 输出 H/W 不变 |
 | detect_head 的分支中间通道 | 深度 3 时取 IR `cls_branch_channels` / `reg_branch_channels`（逐尺度）；缺键或非正值按 `DetectHeadOperator::setup` 的同一公式补算（reg = max(16, in/4, reg_max)、cls = max(in, min(nc,100))，src/AI/neural_network/operators/detect_head_operator.cpp:349）；通道与权重元素数不符 ⇒ `V3C1032` |
 | detect_head 的尺度数 | 导出按 IR 的 `in_channels_list` 与数据输入个数发射（结构对任意尺度数成立）；**识别侧只接受 3 尺度**（matcher 的硬判据），故库内可回吸的导出件为三尺度 |
 | 张量名 | 分解出的中间张量一律 `<节点名>.<scope>...`（如 `<node>.cv1.convout` / `<node>.mp1.out` / `<node>.s0.cls.out` / `<node>.dfl.out`）；`<node>` 的**输出张量名不变** ⇒ 消费方无需知道分解 |
 | 报告 | `OnnxExportReport`：nodes / initializers / elements / outputs / **custom_nodes（恒 0）** / ir_hash |
-| 回吸 | matcher 对上述标准子图有对应形态判定 ⇒ 导出件再导入仍是**单个** c2f / sppf / detect_head 节点（ir_hash、plan_hash 与导出前逐字相同），口径同 §11.3 |
+| 回吸 | matcher 对上述标准子图有对应形态判定 ⇒ 导出件再导入仍是**单个** c2f / sppf / detect_head / pose_head 节点（ir_hash、plan_hash 与导出前逐字相同），口径同 §11.3；det+kpt 图导出为**两个图输出**（detect 出口 `Concat(dbox,cls)` 与 kpt 分支），回读走 §6.1 的双输出 pose 识别 |
 
-**导入侧不再有自定义域缺口**（T4-B2 起闭合）：v3 matcher 对**非标准域**节点（源节点 `domain` 非空）仍确定性拒绝（src/AI/neural_network/v3/frontend/onnx/matcher.cpp:2506），但本导出器已不产出任何自定义域节点，因此「导出件 → 库再导入」覆盖**全部支持面**（本原语集合 + c2f / sppf / detect_head）。
+**导入侧不再有自定义域缺口**（T4-B2 起闭合）：v3 matcher 对**非标准域**节点（源节点 `domain` 非空）仍确定性拒绝（src/AI/neural_network/v3/frontend/onnx/matcher.cpp:2506），但本导出器已不产出任何自定义域节点，因此「导出件 → 库再导入」覆盖**全部支持面**（本原语集合 + c2f / sppf / detect_head / pose_head）。
 
 ### 11.2 标注协议（外部可解析，metadata 一律 string）
 
@@ -280,7 +288,7 @@ detect_head 的分解有三条必须说清的边界：
 | `mylib_rule_set_version` | 编译所用注册表版本（可空） |
 | `mylib_export_schema` | `"2"`（T5 时代为 `"1"`：无标注协议/位图声明） |
 | `mylib_annotation_protocol` | 固定 `v3-single-onnx-1` |
-| `mylib_tasks_json` | IR `tasks[]` 全字段（name/kind/outputs/head_spec/post_processor/loss/metrics）的确定性 JSON；head_spec 含 **nc、物种表 `species[]`、slot 映射 `class_species`、KPT_SHAPE `kpt_shape`、`det_channels` / `reg_channels` / `cls_channels` / `kpt_channels` / `class_kpt_offset` / `class_kpt_channels` / `loss_mask_shape` / `embedding_shape`**，并用 `params` 原样带出 T5 task_config 字段（一个不丢） |
+| `mylib_tasks_json` | IR `tasks[]` 全字段（name/kind/outputs/head_spec/post_processor/loss/metrics）的确定性 JSON；head_spec 含 **nc、物种表 `species[]`、slot 映射 `class_species`、KPT_SHAPE `kpt_shape`、`det_channels` / `reg_channels` / `cls_channels` / `kpt_channels` / `class_kpt_offset` / `class_kpt_channels` / `loss_mask_shape` / `embedding_shape`**，并用 `params` 原样带出 T5 task_config 字段（一个不丢；kpt 稀疏槽位 `species_slots` 随 `params` 保留） |
 | `mylib_postprocess_chain_json` | 每任务处理器链声明：`[{task, processors:[{key}]}]`；`Task.post_processor` 按逗号/分号/空白切分（与运行期 `split_processor_spec` 同口径），无处理器写空数组；stage 由注册表解析期补全，IR 只声明 key |
 | `mylib_bitmap_json` | `{"space":{value:space_name,...},"spaces":[...],"version":"...","hash":"..."}`；`space` 为 per-value 映射（`OnnxExportOptions::bitmap_space` 可覆盖，空则取 IR `Value.bitmap_space`），`version`/`hash` 由调用方从编译结果传入（`ExecPlan::bitmap_version`；本库 version 本身即 fnv1a64_hex，故哈希与版本同值），未传入时为空串——**该键此时仅声明空间**；`spaces` 只汇总非 `none` 名（真实前端/内置注册表未声明空间 ⇒ 两个主交付件 `spaces=[]`，非 `none` 由调用方传 `bitmap_space`，正向件见 §9） |
 
@@ -291,6 +299,8 @@ JSON 全部确定性（键序固定、无时间戳/指针）；名字口径 = **
 ### 11.3 round-trip 与外部核验
 
 round-trip 验收（tests/ai/neural_network/v3/test_onnx_roundtrip.cpp:232 起）：IR→compile→执行→export→自家 parser 读回→v3 matcher 导入→canonicalize，比较节点/算子/参数/端口/outputs/ir_hash 全等、权重 memcmp==0、重编译 plan_hash 相同，并断言 `metadata.ir_hash == 导入后 canonical ir_hash`（两形态）。复合算子分解件走同一路径：导出件的标准子图被 matcher 回吸成**单个** c2f/sppf/detect_head 节点，`ir_hash`/`plan_hash` 逐字不变、完整张量 `max_abs=0`（用例 `c2f_standard_decomposition_parity_*`（T4-A）/ `sppf_standard_decomposition_parity`（T4-B1）/ `detect_head_standard_decomposition_parity_depth1|_depth3`（T4-B2））。detect_head 的 round-trip 件是「三尺度 CBS 特征图链 + 单个 detect_head」共 10 个 IR 节点，两形态实测 `ir_hash`（`b5b74778f67b5949` / `300a14f6c7e8e53d`）与 `plan_hash`（`d4aae6f65f7bfbb0` / `0deb11e0f621d42b`）导出前后逐字相同、`max_abs=0`、输出长度 6720。T12 另把当前二进制的本原语导出件重导到 `t12_v3_logs/roundtrip_*.onnx`（T5 的 `t5_v3_logs/export_*.onnx` 是 schema=1 时代文件，metadata 口径已过期；T4-B2 之前的导出件含 `DetectHead` 自定义节点，属旧口径）。
+
+**pose_head 导出 round-trip（T2 修复轮）**：`tests/ai/neural_network/v3/test_pose_head_export.cpp` 五用例——① 合成 det+kpt（K=2、branch_depth=3、三尺度通道 8/12/16）导出 73 节点/0 自定义域/2 输出，回读后 `ir_hash`=`6f44d0139efcf77f` 前后相同、权重逐位、两输出 `max_abs=0`；② 同图挂 det/kpt 任务的 metadata：tasks/head_spec/`species_slots=[-1,-1,0,1]`/派生通道逐项与 IR 一致；③ 真实魔改 pose 资产（640 输入）IR 38 节点 → 318 ONNX 节点、0 自定义域、415 initializer，回读 38 节点且 `ir_hash` 相同、权重逐位、同一 640 输入两输出 `max_abs=0`；④ 辣椒苗 DSWY 真实数据训练 1 轮：`_best` 快照、主产物、`_final` 三个 ONNX 均导出成功（无 V3TR1027），metadata 中 kpt `species_slots=[0,1,2]`、`kpt_channels=9`，导出件再经 v3 前端回读（pose_head `kpt_shape=[3,3]`、`strides=[8,16,32]`、`branch_depth=3`）、重编译并前向成功；⑤ 标准 pose 预设（K=17/51 通道）导出/回读同构、参数 `kpt_shape=[17,3]`、两输出 `max_abs=0`。双输出形态的识别判据与回读证据见 §6.1。
 
 外部可加载性用**独立脚本**验证（非门禁，不注册 ctest）：`python t12_v3_logs/external_parse_check.py --dir t12_v3_logs` —— onnx.load + checker.check、图算子集合、tasks/head spec/位图逐键断言，结论落 `t12_v3_logs/external_parse_check.out`。该脚本与 `.out` 是 T12 时代的证据件（当时断言「含自定义域 + DetectHead 属性」）；T4-B2 起导出件不再有自定义域，脚本里那几条自定义域断言已与现行导出面不符，重跑前需按本轮口径改为断言「自定义域计数 0」——脚本属证据残留、不在构建或测试门禁内。
 

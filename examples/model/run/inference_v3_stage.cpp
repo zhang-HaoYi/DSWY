@@ -481,7 +481,26 @@ void v3_build_generic_pose_spec_once(const v3ns::ExecPlan& plan, std::int64_t nc
     // （槽位 s <-> 输出通道 [3s, 3s+3)，保护类 -> crop 物种、无槽位类 -> 无 kpt 通道），
     // 使裁剪链记录读到本类槽位而不是所有类都读通道 0；构造不成立（条目缺失/数量不符/
     // 派生通道与模型不一致）则回退既有通用 spec（保持无类条目模型的原行为）。
-    if (!class_entries.entries.empty()) {
+    // T4 修复：模型侧有 kp 输出（本函数由 IR pose 事实触发）但类条目没有可信槽位元数据时，
+    // 绘制门禁会恒拒绝关键点；这里一次性 WARN 指出 class_name.txt 需要扩展格式/槽位元数据，
+    // 不改变 fail-closed（仍回退通用 spec，不按不可信槽位盲画）。
+    const bool entries_have_slots = pose_entries_have_slot_metadata(class_entries);
+    if (!entries_have_slots && st.slot_metadata_notice.first()) {
+        std::string why_meta;
+        if (class_entries.entries.empty()) {
+            why_meta = "类条目为空（class_name.txt 缺失或不可读）";
+        } else if (!class_entries.has_keypoint_metadata()) {
+            why_meta = "类条目无 #kpt_shape 元数据（疑似旧纯类名格式）";
+        } else {
+            why_meta = "没有任何非保护类声明 slot（旧纯类名或缺少槽位属性）";
+        }
+        LOG_WARN("[V3] 模型有 kp 输出（IR pose 事实 head={}），但 class_name.txt 缺少槽位"
+                 "元数据（{}）⇒ 关键点不会绘制；请把 class_name.txt 改为扩展格式"
+                 "（#mylib-class-entries v1、#kpt_shape=K,3、每个非保护类写 slot=N、"
+                 "保护类写 protected）；本次运行只提示一次", plan.pose_facts.head_node,
+                 why_meta);
+    }
+    if (!class_entries.entries.empty() && class_entries.has_keypoint_metadata()) {
         auto es = pose_head_spec_from_entries(nc, plan.pose_facts, class_entries);
         std::string why;
         bool usable = es.ok();
@@ -515,8 +534,13 @@ void v3_build_generic_pose_spec_once(const v3ns::ExecPlan& plan, std::int64_t nc
             st.spec_ok = true;
             return;
         }
-        LOG_WARN("[V3] 类条目槽位 spec 不可用（{}），回退通用 spec（每类读全部通道，"
-                 "槽位≠0 的类别点位可能不对；本运行只提示一次）", why);
+        // 缺槽位元数据的情况已由上面的一次性 WARN 说明；其余构造失败（条目数/通道不符等）
+        // 走既有回退 WARN（同一运行只提示一次）。
+        if (entries_have_slots) {
+            LOG_WARN("[V3] 类条目槽位 spec 不可用（{}），回退通用 spec（每类读全部通道，"
+                     "槽位≠0 的类别点位可能不对；请检查 class_name.txt 的扩展格式槽位"
+                     "元数据；本运行只提示一次）", why);
+        }
     }
     const auto sp = v3ns::head_spec_from_pose(nc, plan.pose_facts.kpt_channels,
                                               plan.pose_facts.kpt_shape,
@@ -935,6 +959,7 @@ bool v3_build_outcome(const v3ns::ExecPlan& plan, const v3ns::Ir& ir,
                              const letterbox_meta& meta, std::int64_t canvas_h,
                              std::int64_t canvas_w,
                              const std::vector<std::string>& class_names,
+                             const AI::neural_network::ClassEntries& class_entries,
                              double conf_threshold, int frame_index,
                              int total_frames, v3pp::PerStreamStateStore* store,
                              bool verbose, V3FrameOutcome& out) {
@@ -968,6 +993,8 @@ bool v3_build_outcome(const v3ns::ExecPlan& plan, const v3ns::Ir& ir,
     }
     const V3MergedRaw& merged = merged_r.value();
     out.meta = meta;
+    out.class_count = static_cast<std::size_t>(merged.nc > 0 ? merged.nc : 0);
+    out.has_keypoint_output = (kpt != nullptr);
     // [T13-B] 无 --task 的通用 kpt head spec：IR 无 kpt 任务、但 plan 有 pose 事实时，用
     // 事实 + 运行时 det 输出的权威 nc（merged.nc，此时才可知）构造通用 spec（不是草种表）。
     // [T13-C] LOW-4：原「无键 file-static 缓存」改为本次运行的状态对象（V3PoseRunState）：
@@ -978,7 +1005,7 @@ bool v3_build_outcome(const v3ns::ExecPlan& plan, const v3ns::Ir& ir,
         if (!pose->spec_ready.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(pose->m);
             if (!pose->spec_ready.load(std::memory_order_relaxed)) {
-                v3_build_generic_pose_spec_once(plan, merged.nc, *pose);
+                v3_build_generic_pose_spec_once(plan, merged.nc, class_entries, *pose);
                 pose->spec_ready.store(true, std::memory_order_release);
             }
         }
@@ -1013,8 +1040,8 @@ bool v3_build_outcome(const v3ns::ExecPlan& plan, const v3ns::Ir& ir,
             return false;
         }
         for (const auto& r : records) {
-            out.boxes.push_back(r.bbox);
-            out.labels.push_back(v3_box_label(class_names, r.class_id, r.class_conf));
+            outcome_push_pose_record(out, r,
+                                     v3_box_label(class_names, r.class_id, r.class_conf));
         }
     } else {
         v3pp::PostprocessConfig cfg = v3pp::default_postprocess_config();
@@ -1031,8 +1058,9 @@ bool v3_build_outcome(const v3ns::ExecPlan& plan, const v3ns::Ir& ir,
         t_det_decode.stop();
 #endif
         for (const auto& d : dets) {
-            out.boxes.push_back(d.bbox);
-            out.labels.push_back(v3_box_label(class_names, d.class_id, d.class_conf));
+            outcome_push_box(out, d.bbox,
+                             v3_box_label(class_names, d.class_id, d.class_conf),
+                             d.class_id, V3KeypointData{});
         }
     }
     out.ok = true;
@@ -1040,7 +1068,12 @@ bool v3_build_outcome(const v3ns::ExecPlan& plan, const v3ns::Ir& ir,
 }
 
 // ── 绘制：最近一次完成的检测框画在当前采集帧上（画面永远不冻结）──
-void v3_draw_overlay(cv::Mat& frame, const V3FrameOutcome& last) {
+// T4：框色/标签底色按 class 条目数派生的调色板取色（不再固定绿）；关键点只在
+// 模型实际产出 kp + 条目非保护 + 条目槽位 >=0 且与模型输出槽位一致时绘制，点位用
+// 该类同一颜色；无骨架数据（class_name.txt 无 skeleton）不伪造连线。
+void v3_draw_overlay(cv::Mat& frame, const V3FrameOutcome& last,
+                     const AI::neural_network::ClassEntries& class_entries,
+                     const DisplayPalette& palette) {
     if (!last.ok || last.boxes.empty()) return;
     // 产出帧与当前帧分辨率可能不同（相机重连/双目切换）：按原图尺寸等比映射
     const double sx = (last.meta.orig_w > 0)
@@ -1053,16 +1086,32 @@ void v3_draw_overlay(cv::Mat& frame, const V3FrameOutcome& last) {
         const int y1 = static_cast<int>(b[1] * sy);
         const int x2 = static_cast<int>(b[2] * sx);
         const int y2 = static_cast<int>(b[3] * sy);
-        cv::rectangle(frame, cv::Point(x1, y1), cv::Point(x2, y2),
-                      cv::Scalar(0, 255, 0), 2);
+        const std::int64_t class_id =
+            (i < last.class_ids.size()) ? last.class_ids[i] : std::int64_t{-1};
+        const ClassColor color = display_color_for(palette, class_id);
+        const cv::Scalar bgr(color.b, color.g, color.r);
+        cv::rectangle(frame, cv::Point(x1, y1), cv::Point(x2, y2), bgr, 2);
+
+        // 关键点：位置已是原图像素（与 boxes 同系），按当前帧缩放映射
+        if (last.has_keypoint_output && i < last.keypoints.size()) {
+            const V3KeypointData& kp = last.keypoints[i];
+            if (kp.valid && keypoint_visible(kp.vis) &&
+                keypoint_draw_allowed(class_entries, class_id, last.has_keypoint_output,
+                                      kp.slot)) {
+                const int kx = static_cast<int>(std::lround(kp.x * sx));
+                const int ky = static_cast<int>(std::lround(kp.y * sy));
+                cv::circle(frame, cv::Point(kx, ky), 5, bgr, cv::FILLED);
+                cv::circle(frame, cv::Point(kx, ky), 6, cv::Scalar(0, 0, 0), 1);
+            }
+        }
+
         if (i >= last.labels.size()) continue;
         const std::string& label = last.labels[i];
         int baseline = 0;
         const cv::Size ts = cv::getTextSize(label, cv::FONT_HERSHEY_SIMPLEX, 0.5, 1,
                                             &baseline);
         cv::rectangle(frame, cv::Point(x1, y1 - ts.height - baseline - 4),
-                      cv::Point(x1 + ts.width, y1), cv::Scalar(0, 255, 0),
-                      cv::FILLED);
+                      cv::Point(x1 + ts.width, y1), bgr, cv::FILLED);
         cv::putText(frame, label, cv::Point(x1, y1 - baseline - 2),
                     cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 0), 1);
     }

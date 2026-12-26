@@ -9,7 +9,7 @@
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
-最新变更见 [CHANGELOG.md](CHANGELOG.md)（唯一详载源）；当前活跃方向、里程碑与挂账见 [CONTEXT.md](CONTEXT.md)。近期已完成：v3 训练器专项三（性能线 + 模型侧输出/验证线、混合精度与 DX12 工具链）、数据集标注工具与 DSWY 视频逐帧解码、runtime/device 显存与静态清单增强、灵枢 task 接口与 TUI、Robot Control 专项 bug 调优与 UI 反哺 RHI 化；各专项详见 CHANGELOG 对应条目。
+最新变更见 [CHANGELOG.md](CHANGELOG.md)（唯一详载源）；当前活跃方向、里程碑与挂账见 [CONTEXT.md](CONTEXT.md)。近期已完成：v3 训练器专项三（性能线 + 模型侧输出/验证线、混合精度与 DX12 工具链）、数据集标注工具与 DSWY 视频逐帧解码、runtime/device 显存与静态清单增强、灵枢 task 接口与 TUI、Robot Control 专项 bug 调优与 UI 反哺 RHI 化；2026-12-26 完成 AI/neural_network 专项：yolov8-pose 变体预设与 v3 pose 完整训练（含 pose 产物 ONNX 导出）、model 侧多色/关键点绘制与训练预览、输出目录统一登记（T1–T5 全部质量轮通过），详载 CHANGELOG 2026-12-26 条目；各专项详见 CHANGELOG 对应条目。
 
 **开发规范（命名 / 文件编排 / 注释 / 测试 / examples 交付 / 开发手册）见 [STANDARDS.md](STANDARDS.md)——新增与变更代码必须遵守，历史存量按其 §0 渐进整改。**
 

@@ -33,7 +33,8 @@ void main() { frag_color = v_col; }
 
 inline const char* k_ui_view_vs_hlsl = R"(
 cbuffer UIViewConstants : register(b0) {
-    row_major float4x4 u_mvp;
+    // 列主序（与 C++ 侧列主序 mvp 及 GLSL 约定一致），不可写 row_major
+    float4x4 u_mvp;
     float u_point;
     float3 u_pad;
 };

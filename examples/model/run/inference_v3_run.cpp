@@ -720,8 +720,8 @@ bool run_v3_demo(const V3DemoOptions& opt) {
         // 否则同一条 WARN 会被误读成「IR 连 pose 都看不出来」。
         if (plan.pose_facts.present) {
             LOG_INFO("[V3] 形态推导命中 IR pose 事实（kpt_channels={}、kpt_shape={}、head={}）："
-                     "spec 来源=通用（由 IR pose 事实构造，nc 取自运行时 det 输出），"
-                     "按多任务七步管线执行",
+                     "head spec 在运行时首次后处理定型（class 条目槽位元数据可信时按槽位"
+                     "构造，否则回退通用 spec；nc 取自运行时 det 输出），按多任务七步管线执行",
                      plan.pose_facts.kpt_channels, v3_ints_text(plan.pose_facts.kpt_shape),
                      plan.pose_facts.head_node);
         } else {
@@ -1011,17 +1011,36 @@ bool run_v3_demo(const V3DemoOptions& opt) {
                  opt.npy_input, nshape[0], nshape[1], nshape[2], nshape[3], h);
     }
 
-    // ── 类别名（绘制标签；缺失/越界回退 cls<id>）──
-    std::vector<std::string> class_names;
-    if (auto cls = mgr.load_class_names(model); cls.ok()) {
-        class_names = std::move(cls.value());
+    // ── 类别条目（绘制标签 + 关键点槽位/保护标记；缺失回退 cls<id>）──
+    // T3 起读 load_class_entries：旧纯类名文件仍解析为纯条目（无保护/无槽位/kpt_shape 空）；
+    // 这里只用模型结构事实决定是否画 kp（V3FrameOutcome.has_keypoint_output + pose 事实），
+    // class_name.txt 的 kpt_shape 仅作条目侧元数据，不作为模型有 kp 的充分条件。
+    ClassEntries class_entries;
+    if (auto cls = mgr.load_class_entries(model); cls.ok()) {
+        class_entries = std::move(cls.value());
+        int protected_n = 0;
+        int slotted_n = 0;
+        for (const auto& e : class_entries.entries) {
+            if (e.protected_flag) ++protected_n;
+            if (e.keypoint_slot >= 0) ++slotted_n;
+        }
+        LOG_INFO("[V3] 类别条目: {} 个（kpt_shape K={}，保护类={}，有槽位类={}）",
+                 class_entries.entries.size(), class_entries.keypoint_count(),
+                 protected_n, slotted_n);
+    } else {
+        LOG_WARN("[V3] 类别条目加载失败: {}（标签回退 cls<id>，颜色按运行时类别数派生）",
+                 cls.message());
     }
-    LOG_INFO("[V3] 类别名: {} 个", class_names.size());
+    std::vector<std::string> class_names = class_entries.names();
 
     // ── 运行：CPU 臂在途 1 帧（latency）/ GPU 臂 3 帧、显示不阻塞 ───────────────
     v3pp::PerStreamStateStore store;   // 多任务时序计数（有状态第 6 步）
     V3PipelineCounters ctr;
     V3FrameOutcome last;               // 最近一次完成的检测框（绘制用）
+    // T4：显示调色板按 class 条目数一次派生（条目为空/缺失时用运行时类别数兜底）；
+    // 在首帧成功交付时定型，之后绘制循环只索引不重新派生（颜色序不随帧变化）。
+    DisplayPalette palette;
+    bool palette_ready = false;
     // [T13-C] 本次运行的 pose 状态：通用 spec 一次性构造（线程安全 + nc 一致性键）、
     // det 子集兜底提示门、中止标志。生命周期 = 本次运行（菜单连跑两次互不污染）。
     V3PoseRunState pose_state;
@@ -1113,7 +1132,7 @@ bool run_v3_demo(const V3DemoOptions& opt) {
                               outputs, meta,
                               static_cast<std::int64_t>(in_shape[2]),
                               static_cast<std::int64_t>(in_shape[3]), class_names,
-                              opt.conf_threshold, frame_index, store_seq_len,
+                              class_entries, opt.conf_threshold, frame_index, store_seq_len,
                               run_multitask ? &store : nullptr, verbose, out)) {
             if (out.fatal) {
                 // [T13-C] 运行期不可恢复错误：ERROR 已在 build_outcome 里打过唯一一行
@@ -1132,6 +1151,10 @@ bool run_v3_demo(const V3DemoOptions& opt) {
 #if MYLIB_V3_E2E_PROFILE
         t_post_total.stop();
 #endif
+        if (!palette_ready) {
+            palette = make_display_palette(class_entries.entries.size(), out.class_count);
+            palette_ready = true;
+        }
         // [日志降噪] 检出计数（结尾 det-only/多任务汇总行的数据源；move 前记）
         det_total += out.boxes.size();
         if (!out.boxes.empty()) ++det_frames_with;
@@ -1261,7 +1284,7 @@ bool run_v3_demo(const V3DemoOptions& opt) {
                 //    局限（如实说明）：异步 ⇒ 框来自更早若干帧，最大滞后 ≈ 1 帧推理耗时。
                 //    若显示层要「同帧叠加」，需 worker 把该帧原图一并回传（每帧多拷贝一张
                 //    BGR），本 demo 不做，故此处只保证「画面实时、框可滞后一帧」。
-                v3_draw_overlay(frame, last);
+                v3_draw_overlay(frame, last, class_entries, palette);
                 show_frame(frame);
                 ++ctr.display_loops;
                 if (ctr.display_loops % 60 == 0) {
@@ -1375,7 +1398,7 @@ bool run_v3_demo(const V3DemoOptions& opt) {
 
                 if (live_display) {
                     // 每轮都刷新：当前采集帧 + 最近一次完成的框（画面永不因等待推理而冻结）
-                    v3_draw_overlay(frame, last);
+                    v3_draw_overlay(frame, last, class_entries, palette);
                     show_frame(frame);
                     ++ctr.display_loops;
                     if (ctr.display_loops % 60 == 0) {
@@ -1486,7 +1509,7 @@ bool run_v3_demo(const V3DemoOptions& opt) {
                              fo->frame_index, verbose);
             }
             if (live_display) {
-                v3_draw_overlay(frame, last);
+                v3_draw_overlay(frame, last, class_entries, palette);
                 show_frame(frame);
                 ++ctr.display_loops;
                 if (ctr.display_loops % 60 == 0) {

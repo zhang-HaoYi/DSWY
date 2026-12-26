@@ -284,3 +284,60 @@ function(mylib_register_modules)
         endif()
     endforeach()
 endfunction()
+
+# ==============================================================================
+# 输出目录统一登记（T5，C6）
+# ==============================================================================
+
+# mylib_set_output_directory: 输出目录统一登记点唯一入口
+# 参数:
+#   TARGET - 目标名称（必需）
+#   KIND   - executable / test / library（必需）
+#   NAME   - 交付物名称；KIND=executable 时缺省取目标名，落 bin/<cfg>/<NAME>
+#   MODULE - 模块名；KIND=test 时落 tests/<cfg>/<MODULE>（必填）；
+#            KIND=library 时落 src/<MODULE>/<cfg>（必填）
+# 说明:
+#   目录含生成器表达式 $<CONFIG>，多配置生成器按配置分目录，单配置生成器取
+#   CMAKE_BUILD_TYPE，因此无需再设置 RUNTIME_OUTPUT_DIRECTORY_DEBUG/_RELEASE。
+#   同时登记 PDB_OUTPUT_DIRECTORY 与 COMPILE_PDB_OUTPUT_DIRECTORY，使 MSVC 的
+#   PDB 与产物同目录。目录根变量登记在 cmake/Variables.cmake 的输出目录节。
+function(mylib_set_output_directory target)
+    set(options "")
+    set(oneValueArgs KIND NAME MODULE)
+    set(multiValueArgs "")
+    cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+    if(NOT TARGET ${target})
+        message(FATAL_ERROR "mylib_set_output_directory: 目标不存在: ${target}")
+    endif()
+    if(NOT ARG_KIND)
+        message(FATAL_ERROR "mylib_set_output_directory: 必须指定 KIND (executable/test/library): ${target}")
+    endif()
+
+    if(ARG_KIND STREQUAL "executable")
+        if(NOT ARG_NAME)
+            set(ARG_NAME "${target}")
+        endif()
+        set(_out_dir "${MYLIB_OUTPUT_BIN_ROOT}/$<CONFIG>/${ARG_NAME}")
+    elseif(ARG_KIND STREQUAL "test")
+        if(NOT ARG_MODULE)
+            message(FATAL_ERROR "mylib_set_output_directory: KIND=test 必须指定 MODULE: ${target}")
+        endif()
+        set(_out_dir "${MYLIB_OUTPUT_TEST_ROOT}/$<CONFIG>/${ARG_MODULE}")
+    elseif(ARG_KIND STREQUAL "library")
+        if(NOT ARG_MODULE)
+            message(FATAL_ERROR "mylib_set_output_directory: KIND=library 必须指定 MODULE: ${target}")
+        endif()
+        set(_out_dir "${MYLIB_OUTPUT_SRC_ROOT}/${ARG_MODULE}/$<CONFIG>")
+    else()
+        message(FATAL_ERROR "mylib_set_output_directory: 未知 KIND=${ARG_KIND}: ${target}")
+    endif()
+
+    set_target_properties(${target} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${_out_dir}"
+        LIBRARY_OUTPUT_DIRECTORY "${_out_dir}"
+        ARCHIVE_OUTPUT_DIRECTORY "${_out_dir}"
+        PDB_OUTPUT_DIRECTORY "${_out_dir}"
+        COMPILE_PDB_OUTPUT_DIRECTORY "${_out_dir}"
+    )
+endfunction()

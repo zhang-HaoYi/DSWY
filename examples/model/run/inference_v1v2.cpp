@@ -6,6 +6,7 @@
 
 #include "app_config.h"
 #include "run/run_common.h"
+#include "run/visual_style.h"
 
 #include <string>
 #include <vector>
@@ -1018,15 +1019,17 @@ void run_inference(RunAppConfig& app_cfg) {
     compute::precision_scope mp_scope(mp_on);
     LOG_INFO("推理混合精度: {}", mp_on ? "开启 (fp16 存储)" : "关闭 (fp32)");
 
-    // 5. 加载类别名（非空显示标签；空表/越界显示 cls<id>）
-    std::vector<std::string> class_names;
-    auto cls_res = mgr.load_class_names(app_cfg.model_name);
+    // 5. 加载类别条目（T3：类名 + 保护标记/槽位/kpt_shape；旧纯类名文件仍解析为纯条目）
+    // 标签只在 class_id 落在条目范围时用类名，越界回退 cls<id>（与旧显示语义一致）。
+    ClassEntries class_entries;
+    auto cls_res = mgr.load_class_entries(app_cfg.model_name);
     if (cls_res.ok()) {
-        class_names = std::move(cls_res.value());
-        LOG_INFO("类别名加载成功: {} 类", class_names.size());
+        class_entries = std::move(cls_res.value());
+        LOG_INFO("类别条目加载成功: {} 类", class_entries.entries.size());
     } else {
-        LOG_WARN("类别名加载失败: {}（将回退显示 cls<id>）", cls_res.message());
+        LOG_WARN("类别条目加载失败: {}（将回退显示 cls<id>）", cls_res.message());
     }
+    const std::vector<std::string> class_names = class_entries.names();
 
     // 6. 后处理配置（手动填充，不依赖运行时 router，见 fill_postprocess_from_config 注释）
     PostProcessConfig pcfg;
@@ -1041,6 +1044,11 @@ void run_inference(RunAppConfig& app_cfg) {
                   "无法配置检测解码器", pcfg.num_classes, pcfg.feat_h_list.size());
         return;
     }
+    // 6.1 显示调色板：按类条目数一次派生（条目为空/缺失时用 detect_head 类别数兜底）；
+    // 框色与标签底色共用同一颜色，类 id 越界由 class_color_at 兜底（不再固定绿）。
+    const DisplayPalette palette = make_display_palette(
+        class_entries.entries.size(),
+        pcfg.num_classes > 0 ? static_cast<std::size_t>(pcfg.num_classes) : std::size_t{0});
     engine->set_postprocess_config(pcfg);
 
     // 6.5 异步推理引擎：单 worker 串行 predict + 有界输入队列（深度 2，
@@ -1245,8 +1253,10 @@ void run_inference(RunAppConfig& app_cfg) {
                 int x1, y1, x2, y2;
                 map_box_back(meta, det.l, det.t, det.r, det.b, x1, y1, x2, y2);
 
-                cv::rectangle(frame, cv::Point(x1, y1), cv::Point(x2, y2),
-                              cv::Scalar(0, 255, 0), 2);
+                // T4：框色按类别取色（类条目数派生的调色板；不再固定绿）
+                const ClassColor color = display_color_for(palette, det.class_id);
+                const cv::Scalar bgr(color.b, color.g, color.r);
+                cv::rectangle(frame, cv::Point(x1, y1), cv::Point(x2, y2), bgr, 2);
 
                 // 标签：类别名或 cls<id> + 置信度
                 std::string label;
@@ -1274,8 +1284,7 @@ void run_inference(RunAppConfig& app_cfg) {
                 cv::Size ts = cv::getTextSize(label, cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
                 cv::rectangle(frame,
                     cv::Point(x1, y1 - ts.height - baseline - 4),
-                    cv::Point(x1 + ts.width, y1),
-                    cv::Scalar(0, 255, 0), cv::FILLED);
+                    cv::Point(x1 + ts.width, y1), bgr, cv::FILLED);
                 cv::putText(frame, label, cv::Point(x1, y1 - baseline - 2),
                             cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 0), 1);
             }

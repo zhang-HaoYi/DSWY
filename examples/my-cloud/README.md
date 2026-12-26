@@ -76,10 +76,10 @@ cmake --preset x64-debug
 cmake --build --preset x64-debug --target my-cloud my-cloud-server
 
 # 启动服务器
-./build/examples/my-cloud/Debug/my-cloud-server.exe --port 8080 --storage ./mycloud_data
+./build/bin/Debug/my-cloud/my-cloud-server.exe --port 8080 --storage ./mycloud_data
 
 # 启动客户端
-./build/examples/my-cloud/Debug/my-cloud.exe http://localhost:8080
+./build/bin/Debug/my-cloud/my-cloud.exe http://localhost:8080
 ```
 
 ## 服务器命令行参数
@@ -171,7 +171,7 @@ examples/my-cloud/
 ```bash
 # 构建并运行集成测试
 cmake --build --preset x64-debug --target test_integration
-./build/examples/my-cloud/Debug/test_integration.exe
+./build/tests/Debug/mycloud/test_integration.exe
 ```
 
 测试覆盖：

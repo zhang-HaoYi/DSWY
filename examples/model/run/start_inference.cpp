@@ -6,6 +6,7 @@
 #include "app_config.h"
 #include "run/inference_v1v2.h"
 #include "run/inference_v3.h"
+#include "pose_model_detect.h"
 
 #include <string>
 #include <vector>
@@ -164,6 +165,18 @@ void start_inference(RunAppConfig& app_cfg) {
         const V3DemoOptions opt = v3_options_from_config(app_cfg);
         (void)run_v3_demo(opt);
         return;
+    }
+    // T4/C2：v1/v2 不支持 pose——按模型结构/元数据事实拒绝，不进入 v1/v2 推理路径。
+    // 判据不读 class_name.txt（其 kpt_shape 来自数据集元数据，不是模型有 kp 的充分条件）。
+    {
+        ModelManager pose_mgr;
+        const PoseFact fact = detect_model_pose(pose_mgr, app_cfg.model_name);
+        if (fact.is_pose) {
+            LOG_ERROR("[菜单] {}：模型 {} 为 pose 模型（依据: {}）。请在「配置参数 -> "
+                      "推理引擎」改选 V3 后重试",
+                      kPoseV1RejectText, app_cfg.model_name, fact.basis);
+            return;
+        }
     }
     app_cfg.infer_rev = demo_engine_to_infer_rev(app_cfg.engine);
     run_inference(app_cfg);

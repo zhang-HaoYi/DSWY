@@ -204,7 +204,10 @@ void Artifacts::write_validation_image(Trainer& trainer, const EpochStats& stats
     // 与本图同批的真实预测与 GT（v1 run_inference_vis_ 同门同源：图与指标一份数据）
     record_metrics(targets, detections);
 
-    auto canvas = nn_data::draw_inference_preview(inputs, targets, detections, img, 1024);
+    // T4B：显式传训练类别数，使 GT/预测框颜色与训练预览同一调色板（>10 类时也稳定同色）；
+    // 验证样本未携带数据集下标，GT 关键点暂不画（见手册 batch_visualizer 节）。
+    auto canvas = nn_data::draw_inference_preview(inputs, targets, detections, img,
+                                                  trainer.num_classes(), {}, 1024);
     if (canvas.empty()) {
         print(MES::_war, "[v3][artifacts] epoch {} 验证拼图为空（未启用 OpenCV？），跳过写出",
               epoch_n);

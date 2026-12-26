@@ -36,7 +36,7 @@ cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=<vcpkg_root>/scripts/buildsystems/vcp
 cmake --build build --target docker-helper --config Release
 ```
 
-构建完成后，可执行文件位于 `build/bin/Release/docker-helper.exe`，资源文件 `res/docker-web.html` 会通过 `POST_BUILD` 自动复制到输出目录。
+构建完成后，可执行文件位于 `build/bin/Release/docker-helper/docker-helper.exe`（Debug 为 `build/bin/Debug/docker-helper/docker-helper.exe`），资源文件 `res/docker-web.html` 会通过 `POST_BUILD` 自动复制到 exe 同级的 `res/`；平台部署的 D3D12/DXC 运行时与 app-local 运行时 DLL 同样随 exe 目录落位。
 
 ### Linux（GCC/Clang）
 
@@ -45,7 +45,7 @@ cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target docker-helper
 ```
 
-构建完成后，可执行文件位于 `build/bin/docker-helper`，资源文件 `res/docker-web.html` 会通过 `POST_BUILD` 自动复制到 `build/bin/res/`。
+构建完成后，可执行文件位于 `build/bin/Release/docker-helper/docker-helper`（单配置生成器按 `CMAKE_BUILD_TYPE` 取 Release 或 Debug；Debug 为 `build/bin/Debug/docker-helper/docker-helper`），资源文件 `res/docker-web.html` 会通过 `POST_BUILD` 自动复制到 `build/bin/Release/docker-helper/res/`。
 
 #### Linux 依赖要求
 

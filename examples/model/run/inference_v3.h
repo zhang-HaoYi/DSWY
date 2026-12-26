@@ -78,6 +78,7 @@ struct V3PoseRunState {
     std::string spec_error;
     v3ns::HeadSpec spec;
     v3pp::OnceNotice det_subset_notice;   // C-2：兜底 WARN 只打一次
+    v3pp::OnceNotice slot_metadata_notice; // T4 修复：缺槽位元数据 WARN 只打一次
 };
 
 // ── [日志降噪] det-only 逐帧不变口径（首帧记一次，退出汇总行引用）──────────────

@@ -76,7 +76,7 @@ namespace ui {
         };
 
         explicit glyph_atlas(const config& cfg = config{});
-        ~glyph_atlas() = default;
+        ~glyph_atlas();
 
         // 禁止拷贝
         glyph_atlas(const glyph_atlas&) = delete;
@@ -114,6 +114,9 @@ namespace ui {
         // 上传脏数据到 GPU
         // 返回 true 表示有数据被上传
         bool flush_to_gpu();
+
+        // 统一上传所有存活图集的脏数据（每帧调用一次，批量化避免逐字形同步上传）
+        static void flush_all_dirty();
 
         // 获取 CPU 端像素缓冲区（只读）
         const uint8_t* get_pixels() const { return m_pixels.data(); }
