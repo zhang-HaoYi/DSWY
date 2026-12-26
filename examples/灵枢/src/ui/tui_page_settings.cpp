@@ -58,11 +58,43 @@ constexpr int kKeyPageDown = 0x0108;
 constexpr int kTabKey = 9;
 constexpr int kEscapeKey = 27;
 
-/// 展示分区（左右方向键循环切换）
-enum class SettingsSection { params, llama, global_settings };
+/// 内容分区（由设置界面导航选中项决定）
+enum class SettingsSection { params, llama, global_settings, info };
 
-/// 参数分区内焦点区（模型名输入 / 参数列表）
-enum class SettingsZone { model, list };
+/// 设置页内焦点区（设置界面导航 / 模型名输入 / 参数列表）
+enum class SettingsZone { settings_nav, model, list };
+
+/// 导航选中下标 -> 内容分区（General=0 参数，Runtime=7 llama，Hardware=8 全局，其余只读）
+SettingsSection settings_section_from_nav(int nav_index) {
+    if (nav_index == 0) return SettingsSection::params;
+    if (nav_index == 7) return SettingsSection::llama;
+    if (nav_index == 8) return SettingsSection::global_settings;
+    return SettingsSection::info;
+}
+
+/// 按行号取设置导航可选中下标（分组标题行返回 -1）
+int settings_nav_index_at_row(int row) {
+    const std::vector<SettingsNavItem>& items = settings_nav_items();
+    if (row < 0 || row >= static_cast<int>(items.size())) {
+        return -1;
+    }
+    int index = 0;
+    for (int i = 0; i <= row; ++i) {
+        if (!items[static_cast<std::size_t>(i)].header_) {
+            if (i == row) return index;
+            ++index;
+        }
+    }
+    return -1;
+}
+
+/// 按 bounds（含边框）换算设置页内部布局
+TuiSettingsLayout settings_layout_from_bounds(const TuiRect& bounds) {
+    const TuiRect inner{bounds.x + 1, bounds.y + 1,
+                        (std::max)(0, bounds.width - 2),
+                        (std::max)(0, bounds.height - 2)};
+    return tui_settings_layout(inner);
+}
 
 /// 页状态：进程级单例，new 出来永不析构（后台线程持引用安全，见文件头说明）
 struct SettingsPageState {
@@ -73,7 +105,8 @@ struct SettingsPageState {
     std::vector<bool> group_collapsed_ = settings_default_collapsed();
     std::vector<std::string> read_warnings_;
     ui::terminal::list_view list_;
-    SettingsZone zone_ = SettingsZone::model;
+    SettingsZone zone_ = SettingsZone::settings_nav;  ///< 默认焦点在设置界面导航
+    int nav_index_ = 0;                               ///< 设置导航选中下标（0=General）
     bool editing_ = false;
     std::optional<TuiTextInput> model_input_;
     std::optional<TuiTextInput> value_input_;
@@ -558,7 +591,42 @@ void draw_lines_section(ui::terminal::canvas& cvs, const TuiRect& inner, bool fo
     }
 }
 
-/// 设置页整帧绘制
+/// 设置界面导航面板绘制（设置1-3 左侧 Settings 侧栏）
+void draw_settings_nav_panel(ui::terminal::canvas& cvs, const TuiRect& nav,
+                             const SettingsPageState& s, bool focused) {
+    if (nav.width < 5 || nav.height < 4) {
+        return;
+    }
+    ui::terminal::primitives::draw_titled_border(
+        cvs, nav, "设置界面导航", ui::terminal::border_style::single, oc::border, oc::bg,
+        focused ? oc::accent : oc::title, oc::bg);
+    const TuiRect inner{nav.x + 1, nav.y + 1, nav.width - 2, nav.height - 2};
+    const std::vector<SettingsNavItem>& items = settings_nav_items();
+    int selectable = 0;
+    for (int i = 0; i < inner.height && i < static_cast<int>(items.size()); ++i) {
+        const SettingsNavItem& item = items[static_cast<std::size_t>(i)];
+        const int index = item.header_ ? -1 : selectable++;
+        const bool selected = index >= 0 && index == s.nav_index_;
+        const ui::terminal::terminal_color fg =
+            selected ? (focused ? oc::bg : oc::accent)
+                     : (item.header_ ? oc::title : (focused ? oc::fg : oc::dim));
+        const ui::terminal::terminal_color bg =
+            selected ? (focused ? oc::accent : oc::input_bg) : oc::bg;
+        cvs.draw_rect(inner.x, inner.y + i, inner.width, 1, U' ', fg, bg,
+                      ui::terminal::fill_mode::filled);
+        const std::string label = item.header_ ? item.label_ : ("  " + item.label_);
+        cvs.draw_text_bounded(inner.x, inner.y + i, inner.width, label, fg, bg);
+        if (!item.header_ && !item.shortcut_.empty()) {
+            const int sw = ui::terminal::text_utils::string_width(item.shortcut_);
+            const int x = inner.x + inner.width - sw - 1;
+            if (x >= inner.x + static_cast<int>(ui::terminal::text_utils::string_width(label)) + 1) {
+                cvs.draw_text_bounded(x, inner.y + i, sw, item.shortcut_, fg, bg);
+            }
+        }
+    }
+}
+
+/// 设置页整帧绘制：导航栏 | 设置界面导航 | 具体设置内容
 void draw_settings_page(ui::terminal::canvas& cvs, const TuiContext& ctx,
                         const TuiRect& inner, bool focused) {
     SettingsPageState& s = state();
@@ -568,10 +636,25 @@ void draw_settings_page(ui::terminal::canvas& cvs, const TuiContext& ctx,
     if (!focused && s.editing_) {
         s.editing_ = false;  // 焦点离开页时收起编辑态，避免残留半截输入
     }
+    const TuiSettingsLayout layout = tui_settings_layout(inner);
+    if (layout.nav_.width < 5 || layout.content_.width < 8) {
+        return;
+    }
+    draw_settings_nav_panel(cvs, layout.nav_, s, focused && s.zone_ == SettingsZone::settings_nav);
+    for (int y = layout.content_.y; y < layout.content_.y + layout.content_.height; ++y) {
+        cvs.draw_text(layout.nav_.x + layout.nav_.width, y, "│", oc::border, oc::bg);
+    }
+    const TuiRect content_inner{layout.content_.x + 1, layout.content_.y + 1,
+                                layout.content_.width - 2, layout.content_.height - 2};
+    ui::terminal::primitives::draw_titled_border(
+        cvs, layout.content_, settings_nav_title(s.nav_index_),
+        ui::terminal::border_style::single, oc::border, oc::bg,
+        focused && s.zone_ != SettingsZone::settings_nav ? oc::accent : oc::title, oc::bg);
 
-    switch (s.section_) {
+    const SettingsSection section = settings_section_from_nav(s.nav_index_);
+    switch (section) {
         case SettingsSection::params:
-            draw_params_section(cvs, ctx, inner, focused);
+            draw_params_section(cvs, ctx, content_inner, focused);
             break;
         case SettingsSection::llama: {
             if (!s.llama_tried_) {
@@ -582,8 +665,8 @@ void draw_settings_page(ui::terminal::canvas& cvs, const TuiContext& ctx,
             s.section_scroll_ =
                 std::clamp(s.section_scroll_, 0,
                            std::max(0, static_cast<int>(lines.size()) - 1));
-            draw_lines_section(cvs, inner, focused,
-                               "llama 版本信息（--search llama）  左右:切区 V:强制刷新",
+            draw_lines_section(cvs, content_inner, focused,
+                               "Runtime Selections / Engines & Frameworks  V:强制刷新",
                                lines, s.section_scroll_,
                                s.llama_fetching_.load() ? "取数中，请稍候..." : s.llama_status_);
             break;
@@ -597,9 +680,20 @@ void draw_settings_page(ui::terminal::canvas& cvs, const TuiContext& ctx,
             s.section_scroll_ =
                 std::clamp(s.section_scroll_, 0,
                            std::max(0, static_cast<int>(lines.size()) - 1));
-            draw_lines_section(cvs, inner, focused,
-                               "全局项（config.json 只读）  左右:切区 R:重读",
+            draw_lines_section(cvs, content_inner, focused,
+                               "CPU / Memory / GPUs / Resource Monitor / Guardrails  R:重读",
                                lines, s.section_scroll_, "只读展示，改动走 --set 全局键");
+            break;
+        }
+        case SettingsSection::info:
+        default: {
+            const std::vector<std::string> lines = settings_info_section_lines(s.nav_index_);
+            s.section_scroll_ =
+                std::clamp(s.section_scroll_, 0,
+                           std::max(0, static_cast<int>(lines.size()) - 1));
+            draw_lines_section(cvs, content_inner, focused,
+                               settings_nav_title(s.nav_index_) + "（只读展示）",
+                               lines, s.section_scroll_, "← 返回设置界面导航");
             break;
         }
     }
@@ -628,27 +722,22 @@ bool handle_lines_scroll_key(int key, SettingsPageState& s, int line_count,
     return false;
 }
 
-/// 非参数分区按键（切区 / 滚动 / V 刷新 / R 重读）
+/// 非参数分区按键（回设置导航 / 滚动 / V 刷新 / R 重读）
 bool settings_lines_section_key(int key, const TuiContext& ctx, SettingsPageState& s,
                                 int visible_height) {
     if (key == kKeyLeft) {
-        s.section_ = (s.section_ == SettingsSection::llama) ? SettingsSection::params
-                                                            : SettingsSection::llama;
-        s.section_scroll_ = 0;
+        s.zone_ = SettingsZone::settings_nav;
         return true;
     }
     if (key == kKeyRight) {
-        s.section_ = (s.section_ == SettingsSection::llama)
-                         ? SettingsSection::global_settings
-                         : SettingsSection::params;
-        s.section_scroll_ = 0;
         return true;
     }
-    if (s.section_ == SettingsSection::llama && (key == 'v' || key == 'V')) {
+    const SettingsSection section = settings_section_from_nav(s.nav_index_);
+    if (section == SettingsSection::llama && (key == 'v' || key == 'V')) {
         start_llama_fetch(ctx, true);  // 强制刷新（绕过后端缓存，联网）
         return true;
     }
-    if (s.section_ == SettingsSection::global_settings && (key == 'r' || key == 'R')) {
+    if (section == SettingsSection::global_settings && (key == 'r' || key == 'R')) {
         s.global_cfg_ = load_config(path_from_utf8(ctx.exe_dir_));
         s.section_scroll_ = 0;
         return true;
@@ -657,21 +746,20 @@ bool settings_lines_section_key(int key, const TuiContext& ctx, SettingsPageStat
         return false;  // Esc 回导航
     }
     if (key == kTabKey) {
-        // Tab 在三个展示分区间循环，避免必须先回导航再左右切区
-        s.section_ = (s.section_ == SettingsSection::params)
-                         ? SettingsSection::llama
-                         : ((s.section_ == SettingsSection::llama)
-                                ? SettingsSection::global_settings
-                                : SettingsSection::params);
-        s.section_scroll_ = 0;
+        s.zone_ = (s.zone_ == SettingsZone::list) ? SettingsZone::model : SettingsZone::list;
         return true;
     }
     if (key >= '1' && key <= '5') {
         return false;  // 数字键切页交全局
     }
-    const int line_count = (s.section_ == SettingsSection::llama)
-                               ? static_cast<int>(llama_section_lines(s).size())
-                               : static_cast<int>(global_section_lines(s).size());
+    int line_count = 0;
+    if (section == SettingsSection::llama) {
+        line_count = static_cast<int>(llama_section_lines(s).size());
+    } else if (section == SettingsSection::global_settings) {
+        line_count = static_cast<int>(global_section_lines(s).size());
+    } else {
+        line_count = static_cast<int>(settings_info_section_lines(s.nav_index_).size());
+    }
     return handle_lines_scroll_key(key, s, line_count, visible_height);
 }
 
@@ -718,21 +806,45 @@ bool settings_page_mouse(const ui::terminal::terminal_mouse_event& mouse,
                          const TuiContext& ctx, const TuiRect& bounds, bool focused) {
     if (!focused || bounds.is_empty()) return false;
     SettingsPageState& s = state();
-    const TuiRect inner{bounds.x + 1, bounds.y + 1,
-                        (std::max)(0, bounds.width - 2),
-                        (std::max)(0, bounds.height - 2)};
+    const TuiSettingsLayout layout = settings_layout_from_bounds(bounds);
     const bool press = (mouse.type == ui::terminal::terminal_mouse_event::kind::press ||
                         mouse.type == ui::terminal::terminal_mouse_event::kind::double_click);
     const bool move = (mouse.type == ui::terminal::terminal_mouse_event::kind::move);
     const bool wheel = (mouse.type == ui::terminal::terminal_mouse_event::kind::wheel);
     const bool left = (mouse.button == 1);
 
-    if (s.section_ != SettingsSection::params) {
+    // 设置界面导航列：单击选中导航项并切换具体内容
+    const TuiRect nav_inner{layout.nav_.x + 1, layout.nav_.y + 1,
+                            (std::max)(0, layout.nav_.width - 2),
+                            (std::max)(0, layout.nav_.height - 2)};
+    if (nav_inner.contains(mouse.x, mouse.y)) {
+        if (press && left) {
+            const int index = settings_nav_index_at_row(mouse.y - nav_inner.y);
+            if (index >= 0) {
+                s.nav_index_ = index;
+                s.zone_ = SettingsZone::settings_nav;
+                s.section_scroll_ = 0;
+                s.editing_ = false;
+            }
+        }
+        return true;
+    }
+
+    const TuiRect content_inner{layout.content_.x + 1, layout.content_.y + 1,
+                                (std::max)(0, layout.content_.width - 2),
+                                (std::max)(0, layout.content_.height - 2)};
+    const SettingsSection section = settings_section_from_nav(s.nav_index_);
+    if (section != SettingsSection::params) {
         if (wheel) {
-            const int line_count = (s.section_ == SettingsSection::llama)
-                                       ? static_cast<int>(llama_section_lines(s).size())
-                                       : static_cast<int>(global_section_lines(s).size());
-            const int visible = settings_lines_visible_height(bounds.height);
+            int line_count = 0;
+            if (section == SettingsSection::llama) {
+                line_count = static_cast<int>(llama_section_lines(s).size());
+            } else if (section == SettingsSection::global_settings) {
+                line_count = static_cast<int>(global_section_lines(s).size());
+            } else {
+                line_count = static_cast<int>(settings_info_section_lines(s.nav_index_).size());
+            }
+            const int visible = settings_lines_visible_height(layout.content_.height);
             const int max_scroll = settings_max_scroll(line_count, visible);
             s.section_scroll_ = std::clamp(
                 s.section_scroll_ + (mouse.wheel_delta >= 0 ? -3 : 3),
@@ -743,7 +855,7 @@ bool settings_page_mouse(const ui::terminal::terminal_mouse_event& mouse,
 
     if (!s.rows_loaded_) reload_rows(s, ctx);
     const bool model_focused = s.zone_ == SettingsZone::model && !s.editing_;
-    const SettingsParamsRects rects = settings_params_rects(inner, model_focused);
+    const SettingsParamsRects rects = settings_params_rects(content_inner, model_focused);
     const bool dbl = (mouse.type == ui::terminal::terminal_mouse_event::kind::double_click);
 
     if (!rects.model_.is_empty() && rects.model_.contains(mouse.x, mouse.y)) {
@@ -816,12 +928,46 @@ bool settings_page_key(int key, const TuiContext& ctx, const TuiRect& bounds, bo
         return false;
     }
 
-    // bounds 为内容面板（含边框）：行块高 = 内区（扣 2 行边框）- 标题行 - 状态行
-    // = bounds.height - 4；仅非参数分区的行块滚动用它钳制，参数分区不受影响
-    const int visible_height = settings_lines_visible_height(bounds.height);
+    const TuiSettingsLayout layout = settings_layout_from_bounds(bounds);
+    const int visible_height = settings_lines_visible_height(layout.content_.height);
+    const SettingsSection section = settings_section_from_nav(s.nav_index_);
+
+    // 设置界面导航区：上下键切导航项，Enter / Tab / Right 进入具体内容
+    if (s.zone_ == SettingsZone::settings_nav) {
+        if (key == kEscapeKey || key == kKeyLeft) {
+            return false;  // 交回全局导航栏
+        }
+        const int count = settings_nav_selectable_count();
+        if (key == kKeyUp || key == kKeyPageUp) {
+            s.nav_index_ = std::max(0, s.nav_index_ - 1);
+            s.section_scroll_ = 0;
+            return true;
+        }
+        if (key == kKeyDown || key == kKeyPageDown) {
+            s.nav_index_ = (std::min)(count - 1, s.nav_index_ + 1);
+            s.section_scroll_ = 0;
+            return true;
+        }
+        if (key == kKeyHome) {
+            s.nav_index_ = 0;
+            s.section_scroll_ = 0;
+            return true;
+        }
+        if (key == kKeyEnd) {
+            s.nav_index_ = count - 1;
+            s.section_scroll_ = 0;
+            return true;
+        }
+        if (key == kTabKey || key == kKeyRight || is_enter_key(key)) {
+            s.zone_ = (section == SettingsSection::params) ? SettingsZone::model
+                                                           : SettingsZone::list;
+            return true;
+        }
+        return true;  // 导航区吞掉其余键，避免误触发全局切页
+    }
 
     // 非参数分区
-    if (s.section_ != SettingsSection::params) {
+    if (section != SettingsSection::params) {
         return settings_lines_section_key(key, ctx, s, visible_height);
     }
 
@@ -892,13 +1038,10 @@ bool settings_page_key(int key, const TuiContext& ctx, const TuiRect& bounds, bo
 
     // 参数分区：列表区
     if (key == kKeyLeft) {
-        s.section_ = SettingsSection::llama;
-        s.section_scroll_ = 0;
+        s.zone_ = SettingsZone::settings_nav;  // 回到设置界面导航列
         return true;
     }
     if (key == kKeyRight) {
-        s.section_ = SettingsSection::global_settings;
-        s.section_scroll_ = 0;
         return true;
     }
     if (key == kTabKey) {
@@ -927,11 +1070,12 @@ bool settings_page_key(int key, const TuiContext& ctx, const TuiRect& bounds, bo
             return true;
         }
         s.editing_ = true;
-        // 按当前 bounds 预置值输入框区域（与绘制侧同一换算，避免首帧错位）
-        const int inner_width = bounds.width - 2;
-        const int prefix = inner_width > 8 ? 5 : 0;
-        const TuiRect value_area{bounds.x + 1 + prefix, bounds.y + bounds.height - 3,
-                                 std::max(0, inner_width - prefix), 1};
+        // 按当前内容面板预置值输入框区域（与绘制侧同一换算，避免首帧错位）
+        const TuiRect content_inner{layout.content_.x + 1, layout.content_.y + 1,
+                                    (std::max)(0, layout.content_.width - 2),
+                                    (std::max)(0, layout.content_.height - 2)};
+        const SettingsParamsRects rects = settings_params_rects(content_inner, false);
+        const TuiRect value_area = rects.value_;
         s.value_input_.emplace(value_area,
                                make_input_config("输入新值后 Enter 保存", row.value_));
         s.value_area_ = value_area;
@@ -1127,6 +1271,85 @@ std::vector<LlamaReleaseRow> settings_parse_llama_releases(const std::string& da
         return std::vector<LlamaReleaseRow>();
     }
     return rows;
+}
+
+const std::vector<SettingsNavItem>& settings_nav_items() {
+    static const std::vector<SettingsNavItem> items = {
+        {"General", "", false},
+        {"Appearance", "", false},
+        {"Developer", "", false},
+        {"Chat", "", false},
+        {"Model Defaults", "", false},
+        {"Integrations", "", false},
+        {"LM Link", "", false},
+        {"System", "", true},
+        {"Runtime", "", false},
+        {"Hardware", "", false},
+    };
+    return items;
+}
+
+int settings_nav_selectable_count() {
+    int count = 0;
+    for (const SettingsNavItem& item : settings_nav_items()) {
+        if (!item.header_) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::string settings_nav_title(int nav_index) {
+    const std::vector<SettingsNavItem>& items = settings_nav_items();
+    int index = 0;
+    for (const SettingsNavItem& item : items) {
+        if (item.header_) {
+            continue;
+        }
+        if (index == nav_index) {
+            return item.label_;
+        }
+        ++index;
+    }
+    return items.empty() ? std::string("Settings") : items.front().label_;
+}
+
+TuiSettingsLayout tui_settings_layout(const TuiRect& inner) {
+    TuiSettingsLayout layout;
+    if (inner.width < 8 || inner.height < 4) {
+        return layout;
+    }
+    const ui::terminal::SplitBounds split =
+        ui::terminal::split_bounds(inner, 0.24f, ui::terminal::split_axis::left_right);
+    layout.nav_ = split.first_;
+    layout.content_ = split.second_;
+    return layout;
+}
+
+std::vector<std::string> settings_info_section_lines(int nav_index) {
+    const std::string title = settings_nav_title(nav_index);
+    std::vector<std::string> lines;
+    lines.push_back(title);
+    lines.push_back("  对应 LM Studio Settings 侧栏分区（只读展示，灵枢后端未开放配置项）");
+    if (title == "Appearance") {
+        lines.push_back("  语言: 简体中文（终端 TUI）");
+        lines.push_back("  主题: opencode 终端配色（VT 256 色）");
+    } else if (title == "Developer") {
+        lines.push_back("  开发者模式: 关闭");
+        lines.push_back("  运行参数编辑见 General 分区（按模型写 params.json）");
+    } else if (title == "Chat") {
+        lines.push_back("  系统提示: 由后端 /lingshu/v1/chat/completions 默认提供");
+        lines.push_back("  采样（只读，未接入）: Top K 40 / 重复惩罚 1.1 / 存在惩罚 关闭");
+    } else if (title == "Model Defaults") {
+        lines.push_back("  默认拉起超参: 见 General 分区的 Context and Offload / Advanced 组");
+        lines.push_back("  推理设置: 见模型库单模型详情的 Inference 页");
+    } else if (title == "Integrations") {
+        lines.push_back("  外部集成: 外部记忆钩子由 resource/external_memory_client 提供");
+    } else if (title == "LM Link") {
+        lines.push_back("  LM Link: 未启用（灵枢以本地后端 127.0.0.1 运行）");
+    }
+    lines.push_back("（按 ← 返回设置界面导航）");
+    return lines;
 }
 
 const std::vector<SettingsParamGroupDef>& settings_param_groups() {

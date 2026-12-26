@@ -1,8 +1,8 @@
 # model_manager
 
-> **模块文件**：`include/AI/neural_network/models/model_manager.h`（header-only，无对应 cpp）
-> **职责**：模型文件管理器，负责模型目录布局、ONNX/JSON+bin 两种格式的保存与加载、模型列表、存在性检查、删除与验证图片目录管理。
-> **相关手册**：[../training/model_exporter.md](../training/model_exporter.md)、[../versioning/checkpoint_io.md](../versioning/checkpoint_io.md)、[../training/dag_trainer.md](../training/dag_trainer.md)
+> **模块文件**：`include/AI/neural_network/models/model_manager.h`（历史方法内联）＋ `src/AI/neural_network/models/model_manager.cpp`（T3 新增的 load_class_names 委托与 load_class_entries 实现）
+> **职责**：模型文件管理器，负责模型目录布局、ONNX/JSON+bin 两种格式的保存与加载、模型列表、存在性检查、删除、验证图片目录管理与类别条目读取（class_name.txt）。
+> **相关手册**：[../training/model_exporter.md](../training/model_exporter.md)、[../versioning/checkpoint_io.md](../versioning/checkpoint_io.md)、[../training/dag_trainer.md](../training/dag_trainer.md)、[class_entries.md](./class_entries.md)、[class_palette.md](./class_palette.md)
 
 ## 目录
 
@@ -25,7 +25,7 @@ res/models/
 └── <model_name>/
     ├── <model_name>.onnx / _best.onnx / _final.onnx
     ├── <model_name>.json + <model_name>.bin（伴生权重）
-    ├── class_name.txt          （可选，每行一个类别名）
+    ├── class_name.txt          （可选；旧纯类名逐行，或扩展条目格式 #mylib-class-entries v1）
     └── validation/epoch_<N>/   （验证图片）
 ```
 
@@ -45,7 +45,7 @@ res/models/
 | `file/path.hpp` | file::get_executable_path 定位 exe 目录 |
 | `<filesystem>`、`<fstream>` 等标准库 | 路径与文件操作 |
 
-全部方法 inline 定义在头文件里，无链接负担。
+历史存量方法仍内联在头文件；T3 新增的类别条目读取实现（load_class_names 委托 load_class_entries 与 load_class_entries 本体）位于 `src/AI/neural_network/models/model_manager.cpp`，链接目标为静态库 `mylib_ai_neural_network`。只包含头文件且调用这些读取接口的消费者必须依赖该目标。
 
 ## 3. 类型定义
 
@@ -85,7 +85,7 @@ const std::filesystem::path& base_dir() const;
 | get_validation_dir | `<model_dir>/validation/epoch_<epoch>` |
 | base_dir | 基础目录引用 |
 
-### 4.2 解析与类别名
+### 4.2 解析与类别条目
 
 ```cpp
 mylib::result<std::filesystem::path> resolve_model_file(
@@ -94,12 +94,20 @@ mylib::result<std::filesystem::path> resolve_model_file(
 
 mylib::result<std::vector<std::string>> load_class_names(
     const std::string& model_name) const;
+
+mylib::result<ClassEntries> load_class_entries(
+    const std::string& model_name) const;
 ```
 
 | 方法 | 行为 |
 |------|------|
 | resolve_model_file | 按 `_best` > 无后缀 > `_final` 找第一个存在的候选；全缺返回 not_found："No model file found for '<name>' in: <dir>" |
-| load_class_names | 读 `class_name.txt`（每行一个，去行尾 \r，保留其他空白）；文件不存在 success 空表；打不开 io_error："Failed to open class_name.txt: <path>" |
+| load_class_names | 读 `class_name.txt` 返回纯类名向量（行序即 class id 升序）；兼容旧纯类名格式（每行一个，去行尾 \r，保留其他空白与空行）与扩展条目格式（头行/元数据/属性剥离，只返回类名）；文件不存在 success 空表；打不开 io_error："Failed to open class_name.txt: <path>"；扩展格式非法 parse_error |
+| load_class_entries | 读完整 `ClassEntries`（类名 + 保护标记 + 关键点槽位 + kpt_shape）；旧格式解析为每行一条、无保护/无槽位/无 kpt_shape 的条目；文件不存在 success 空 ClassEntries；打不开 io_error；扩展格式非法 parse_error："Invalid class_name.txt: <path>: <line N: ...>"（槽位语义错误形如 "<line N>: entry I: <原因>"） |
+
+两个读取接口的实现都在 `src/AI/neural_network/models/model_manager.cpp`，头文件只留声明。
+
+格式定义与解析/序列化/调色板细节见 [class_entries.md](./class_entries.md)、[class_palette.md](./class_palette.md)。
 
 ### 4.3 保存与加载
 
@@ -145,7 +153,8 @@ mylib::result<void> create_validation_dir(const std::string& model_name, int epo
 | 出口 | error_code | message |
 |------|-----------|---------|
 | resolve_model_file | not_found | "No model file found for '<name>' in: <dir>" |
-| load_class_names | io_error | "Failed to open class_name.txt: <path>" |
+| load_class_names / load_class_entries | io_error | "Failed to open class_name.txt: <path>" |
+| load_class_names / load_class_entries | parse_error | "Invalid class_name.txt: <path>: line N: <原因>" |
 | save_onnx | io_error | "Failed to create directory: <ec>" / "Failed to open file for writing: <path>" / "Failed to write ONNX data" |
 | save_json | io_error | "Failed to create directory: <ec>" / "Failed to open JSON file for writing: <path>" / "Failed to write JSON data" / "Failed to open binary file for writing: <path>" / "Failed to write binary data" |
 | load_json | not_found / io_error | "JSON model file not found: <path>" / "Failed to open JSON file: <path>" |
@@ -169,7 +178,35 @@ JSON 与伴生 .bin 分两次写：JSON 写成功后 bin 打开或写入失败�
 
 ### 5.5 class_name.txt 约定
 
-每行一个类别名，行序即 class id 升序。仅去行尾 `\r`，类别名内空格保留。文件缺失返回空表（调用方回退显示 `cls<id>` 数字），与 [detect_dataset.md §5.3](../data/detect_dataset.md) 的类别名回退策略一致。
+class_name.txt 有两种格式，由首行自动区分（权威定义见 [class_entries.md](./class_entries.md)）：
+
+| 格式 | 首行 | 适用 | 语义 |
+|------|------|------|------|
+| 旧纯类名格式 | 首行不是精确的 `#mylib-class-entries v1`（每行一个类名，含以 # 开头的类名） | 旧 det 产物 / 未改动消费者（examples/yolov8_demo 等） | 每行一个类名，行序即 class id 升序；仅去行尾 \r，类别名内空格、行尾空白与空行原样保留；UTF-8 BOM 先剥离 |
+| 扩展条目格式 | 首行精确为 `#mylib-class-entries v1` | T3 起带关键点元数据的数据集（DSWY） | 头行 + 可选 `#kpt_shape=K,3` + 条目行；描述保护类/关键点槽位/kpt_shape |
+
+扩展格式要点：
+
+- `#kpt_shape=K,3`：关键点槽位数 K；[0,K) 中无条目占用的槽位即未占用槽位（辣椒苗 slot0 为 padding），不额外标记。
+- 条目行 `类名` 或 `类名<TAB>属性`：`protected` 表示保护类（无关键点槽位）；`slot=N` 表示该类占用槽位 N（0..K-1，每槽至多一类，与 DSWY keypoint_slot_by_category 同值）；两者互斥。
+- 类名可含空格；反斜杠、TAB、CR、LF 与行首 # 用反斜杠转义。
+- 非法扩展格式（未知元数据/属性、kpt_shape 非 [K,3]、slot 越界/重复/无 kpt_shape、protected 带 slot、空类名等）一律 parse_error，不静默跳过。
+
+辣椒苗数据集写出样例（5 类、kpt_shape=[3,3]、细长叶 slot1、针状叶 slot2、辣椒苗为保护类）：
+
+```
+#mylib-class-entries v1
+#kpt_shape=3,3
+辣椒苗	protected
+细长叶杂草	slot=1
+针状叶杂草	slot=2
+长圆叶
+三角页
+```
+
+- 颜色不写入 class_name.txt，由 [class_palette.md](./class_palette.md) 的 make_class_palette(条目数) 按条目数确定性派生（C5 用户裁定）。
+- 训练写出：examples/model/train/start_training.cpp（v1）与 train_v3.cpp（v3）共用库侧 class_entries_from_dataset + save_class_entries_file；DswyDataset 从 meta() 取类别名/保护/槽位/kpt_shape，其余数据集只写旧纯类名格式。
+- 文件缺失返回空表（调用方回退显示 `cls<id>` 数字），与 [detect_dataset.md §5.3](../data/detect_dataset.md) 的类别名回退策略一致；load_class_names 对旧文件与扩展文件都只返回纯类名，旧调用方行为不变。
 
 ## 6. 完整示例
 
@@ -228,8 +265,8 @@ A：exists 只看模型目录是否存在，不检查目录里有没有模型文
 **Q：_best 和 _final 文件同时存在会加载哪个？**
 A：resolve_model_file 与 list_models 都按 `_best` > 无后缀 > `_final` 取第一个。load_onnx/load_json/load_binary 固定走无后缀 `<name><ext>`，不经候选解析，训练产出的 _best 文件要先改名或用 resolve_model_file 拿到路径后自行读取。
 
-**Q：class_name.txt 缺失会报错吗？**
-A：不会，返回空表让调用方回退数字显示。只有文件存在但打不开才报 io_error。
+**Q：class_name.txt 缺失或格式非法会报错吗？**
+A：缺失不报错，load_class_names/load_class_entries 返回空表/空 ClassEntries 让调用方回退数字显示；文件存在但打不开报 io_error；扩展格式非法报 parse_error（旧纯类名文件不会触发 parse_error）。
 
 **Q：remove 删的是什么范围？**
 A：整个模型目录（包含权重、类别名、validation 图片）。目录不存在报 not_found。这是不可逆操作，调用前确认模型名。

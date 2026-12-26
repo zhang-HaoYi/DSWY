@@ -41,7 +41,8 @@ struct ClassKptBinding {
     std::string name;              // 类别名（真源：草种表/数据集 schema）
     bool crop = false;             // true = 一级作物（保护区作物，只出框不出点）
     bool has_keypoints = false;    // = crop ? false : (kpt_channels > 0)
-    // 本类占用的关键点 slot；作物 = -1（Python CLASS_KEYPOINT_SLOT[0] is None）
+    // 本类占用的全局关键点 slot（= kpt_channel/3，稀疏槽位口径）；作物 = -1
+    // （Python CLASS_KEYPOINT_SLOT[0] is None）
     std::int64_t slot = -1;
     // 本类主关键点（激光有效破坏点）在 kpt 段内的起始通道；作物 = -1
     std::int64_t kpt_channel = -1;

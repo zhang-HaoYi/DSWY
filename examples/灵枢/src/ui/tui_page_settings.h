@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include "UI/Terminal/types.h"
 #include "commands/runtime_params.h"
 
 namespace lingshu {
@@ -52,6 +53,34 @@ struct SettingsParamRow {
  * （budget_config_keys），合计 11 键，与 is_model_param_key 的键面一致。
  */
 const std::vector<std::string>& settings_param_key_order();
+
+/// 设置界面导航项（靠齐设置1-3 左侧 Settings 侧栏：General…LM Link / System: Runtime, Hardware）
+struct SettingsNavItem {
+    std::string label_;      ///< 展示名
+    std::string shortcut_;   ///< 快捷键提示（可空）
+    bool header_ = false;    ///< 分组标题（不可选中，如 System）
+};
+
+/// 设置界面导航表（顺序即设置1-3 侧栏顺序；header_ 项不参与选中下标）
+const std::vector<SettingsNavItem>& settings_nav_items();
+
+/// 可选中导航项数（不含分组标题）
+int settings_nav_selectable_count();
+
+/// 导航选中下标对应的内容面板标题（General / Runtime / Hardware / …）
+std::string settings_nav_title(int nav_index);
+
+/// 设置页内部三栏中的后两栏布局：设置界面导航 | 具体设置内容（外层导航栏由五页框架提供）
+struct TuiSettingsLayout {
+    ui::terminal::rect nav_{};      ///< 设置界面导航面板（含边框）
+    ui::terminal::rect content_{};  ///< 具体设置内容面板（含边框）
+};
+
+/// 纯函数：按设置页内区计算「设置界面导航 | 具体设置内容」二分（含 1 列分隔条）
+TuiSettingsLayout tui_settings_layout(const ui::terminal::rect& inner);
+
+/// 只读导航项的内容展示行（靠齐设置1-3 对应页面，无后端写入）
+std::vector<std::string> settings_info_section_lines(int nav_index);
 
 /// 参数分组定义（LM Studio 层级；键面与 settings_param_key_order 一致，不改写入口径）
 struct SettingsParamGroupDef {

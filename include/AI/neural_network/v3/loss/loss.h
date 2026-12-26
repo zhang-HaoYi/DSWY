@@ -13,7 +13,8 @@
 //
 // 预测/目标张量布局（T7 合成链路口径，写进 train.md §3）：
 //   det 预测：[A, nc + 4*reg_max]（前 nc 个通道 = cls logits；后 4*reg_max = 每边 DFL logits）
-//   kpt 预测：[A, kpt_channels]（按类别通道起点 class_kpt_offset[c] gather，每点 (x, y, vis_logit)）
+//   kpt 预测：[A, kpt_channels]（按类别通道起点 class_kpt_offset[c] gather，每点 (x, y, vis)；
+//              稀疏槽位下每类只读自己的 3 通道起点；vis 是 logit（默认）或概率（kpt_vis_is_probability=true））
 //   det 目标：obj[A] / cls[A*nc] one-hot / dist[A*4] (l,t,r,b) / dfl[A*4*reg_max] soft label
 //   kpt 目标：has[A] / xy[A*2*max_k] / vis[A*max_k] ∈ {0,1}
 //
@@ -78,12 +79,24 @@ struct LossSpec {
     int max_k = 0;                                    // 最大关键点数（= loss_mask 宽度/3）
     std::vector<std::int64_t> class_kpt_offset;       // 每类 kpt 通道起点；-1 = 无（作物）
     std::vector<std::int64_t> class_kpt_channels;     // 每类 kpt 通道数；作物 = 0
+    // kpt 预测的 vis 通道是否已经过 sigmoid（decode_folded=true 的 pose_head 输出即概率）。
+    // 默认 false = 既有口径：预测第 3 通道是 vis logit，损失内 sigmoid 一次，梯度 (p-v)。
+    // true = pose_head 概率口径：不得二次 sigmoid；损失值用 p 的 BCE（值域夹紧防 log(0)），
+    // 梯度按 logit 空间给出 p-v（不再除以 p(1-p) 或乘 v(1-v)）。该梯度必须与 pose_head 的
+    // kpt_vis_grad_logit_space 直通模式成对使用（apply_task_head_specs 注入），复合梯度恒
+    // p-v（fp32/fp16 皆然，p=0/1 无 NaN、无溢出）。
+    // 该标志进 plan params（loss_spec_to_params 仅在 true 时写入，保持无 kpt/无概率计划
+    // hash 稳定；compile_train 依据 pose_head.decode_folded 图事实派生，Trainer 与
+    // TrainRunner/直接消费 plan 的路径共用同一口径）。
+    bool kpt_vis_is_probability = false;
     LossWeights weights;
 
     bool has_det() const noexcept { return !det_output.empty(); }
     bool has_kpt() const noexcept { return !kpt_output.empty(); }
     int det_channels() const noexcept { return nc + 4 * reg_max; }
-    int kpt_channels() const noexcept;  // Σ 各类通道数（物种去重后 = HeadLayout::kpt_channels）
+    // raw 关键点通道跨度 = max(offset + channels)（物种去重语义 = HeadLayout::kpt_channels；
+    // 多个类共享同一物种时通道重叠，不能对 class_kpt_channels 求和）
+    int kpt_channels() const noexcept;
     // {nc, 3*max_k}：与 T5 HeadLayout::loss_mask_shape 同形（联调用例断言一致）
     std::vector<std::int64_t> kpt_mask_shape() const noexcept;
     // [nc * 3*max_k]：类 c 的第 j 个关键点三元组是否参与 loss（作物类全 0）
@@ -101,7 +114,10 @@ struct LossResult {
     double total = 0.0;
     std::map<std::string, double> parts;     // 未加权分项（det.cls/det.box/det.dfl/kpt.pose/kpt.vis）
     std::map<std::string, double> weighted;  // 加权后分项
-    // 输出 value 名 → 与预测张量等长的梯度（分路回写）
+    // 输出 value 名 → 与预测张量等长的梯度（分路回写）。
+    // 注意（T2）：kpt 任务且 kpt_vis_is_probability=true 时，vis 通道的梯度是 logit 空间
+    // 梯度 p-v（不是 dL/dp），必须与 pose_head 的 kpt_vis_grad_logit_space 直通模式配对
+    // 使用；x/y 通道仍是对输出像素值的梯度。
     std::map<std::string, std::vector<float>> d_outputs;
     int positives = 0;  // 正样本数（det 项按它归一，下界 1）
 };

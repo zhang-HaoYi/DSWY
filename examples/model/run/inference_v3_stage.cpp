@@ -7,6 +7,7 @@
 
 #include "app_config.h"
 #include "run/run_common.h"
+#include "run/pose_spec_from_entries.h"
 
 #include <string>
 #include <vector>
@@ -466,6 +467,7 @@ v3ns::HeadSpec v3_det_only_spec(std::int64_t nc) {
 //   * 其余构造失败（IR pose 事实与运行时输出对不上，属可恢复）⇒ 一行 LOG_WARN，交给
 //     det 子集兜底（只解框、kpt 段结构性丢弃），绝不每帧重复、也不中止运行。
 void v3_build_generic_pose_spec_once(const v3ns::ExecPlan& plan, std::int64_t nc,
+                                            const AI::neural_network::ClassEntries& class_entries,
                                             V3PoseRunState& st) {
     st.spec_nc = nc;
     if (nc <= 0) {
@@ -474,6 +476,47 @@ void v3_build_generic_pose_spec_once(const v3ns::ExecPlan& plan, std::int64_t nc
         LOG_ERROR("[V3] 通用 pose spec 不可构造（运行期不可恢复 ⇒ 中止本次运行）: {}",
                   st.spec_error);
         return;
+    }
+    // T4：class_name.txt 已声明每类关键点槽位时，按显式 slot 物种构造 head spec
+    // （槽位 s <-> 输出通道 [3s, 3s+3)，保护类 -> crop 物种、无槽位类 -> 无 kpt 通道），
+    // 使裁剪链记录读到本类槽位而不是所有类都读通道 0；构造不成立（条目缺失/数量不符/
+    // 派生通道与模型不一致）则回退既有通用 spec（保持无类条目模型的原行为）。
+    if (!class_entries.entries.empty()) {
+        auto es = pose_head_spec_from_entries(nc, plan.pose_facts, class_entries);
+        std::string why;
+        bool usable = es.ok();
+        if (!usable) {
+            why = es.message();
+        } else {
+            const auto lay = v3ns::derive_head_layout(es.value());
+            if (!lay.ok()) {
+                usable = false;
+                why = lay.message();
+            } else if (lay.value().kpt_channels != plan.pose_facts.kpt_channels) {
+                usable = false;
+                why = "类条目槽位派生 kpt_channels=" +
+                      std::to_string(lay.value().kpt_channels) +
+                      " 与 IR pose 事实 kpt_channels=" +
+                      std::to_string(plan.pose_facts.kpt_channels) + " 不一致";
+            }
+        }
+        if (usable) {
+            const std::string kshape_text =
+                plan.pose_facts.kpt_shape.size() == 2
+                    ? "[" + std::to_string(plan.pose_facts.kpt_shape[0]) + ", " +
+                          std::to_string(plan.pose_facts.kpt_shape[1]) + "]"
+                    : std::string("(空)");
+            LOG_INFO("[V3] 通用 pose spec: spec 来源=类条目槽位（class_name.txt 的 "
+                     "protected/slot 与 IR pose 事实，nc={}）、head={}、kpt_channels={}、"
+                     "kpt_shape={} ⇒ 按多任务七步管线执行（保护类不产出 kp）",
+                     nc, plan.pose_facts.head_node, plan.pose_facts.kpt_channels,
+                     kshape_text);
+            st.spec = es.value();
+            st.spec_ok = true;
+            return;
+        }
+        LOG_WARN("[V3] 类条目槽位 spec 不可用（{}），回退通用 spec（每类读全部通道，"
+                 "槽位≠0 的类别点位可能不对；本运行只提示一次）", why);
     }
     const auto sp = v3ns::head_spec_from_pose(nc, plan.pose_facts.kpt_channels,
                                               plan.pose_facts.kpt_shape,

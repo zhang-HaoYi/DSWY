@@ -452,31 +452,38 @@ T5（2026-12-19）GPU 批前向/批反向接线不改变本节口径：批化节
 5. **交付策略不含乱序重排窗口**：ordered 只保证按提交序交付，不做超时跳帧；latest 丢弃已完成旧帧，不取消正在执行的帧。
 6. **内联节点由 API 驱动线程推进**：单帧在途时帧的推进依赖调用方进入 `run_frame` / `try_take` / `wait_take`（只 `submit` 然后再也不取结果的调用方不会推进帧——这对它也没有可观测后果）。**注（T6 起）**：demo 相机实时路径把这三个调用整体搬到 worker（`V3CpuPipe`），主线程不再调 `Session` ⇒ 该约束由 worker 保证（见 [demo.md](./demo.md) §3.1）。
 
-## 12. pose_head 的 CPU 执行与 GPU 回退（T5/T7）
+## 12. pose_head 的 CPU/GPU 执行与训练反向（T5/T7/T2）
 
-> 阶段 1 边界：只做 CPU 前向；GPU 侧保持「**无 GPU 入口 ⇒ 回退 + 计数**」的既有语义（pose_head 的 GPU 入口属阶段 2）。契约与参数见 [frontend_onnx.md](./frontend_onnx.md) §6.3、[multitask.md](./multitask.md) §6.1。
+> 阶段边界更新（T2）：pose_head 已有 CPU 前向、训练态 CPU 反向与 GPU 常驻前/反向（supports_gpu=true、gpu_backends={dx12}）；单输入 `forward` 与单输出 `backward` 仍确定性失败（多尺度复合头）。GPU 失败仍按既有通道回退 CPU 并计数；回退前 `sync_cpu_backward_cache_from_gpu` 从 `cached_raw_gpu_` 下载重建 CPU 反向所需的 `cached_raw_`。契约与参数见 [frontend_onnx.md](./frontend_onnx.md) §6.3、[multitask.md](./multitask.md) §6.1、[pose_head_operator.md](../operators/pose_head_operator.md)。
 
-### 12.1 CPU 前向
+### 12.1 CPU 前向与反向
 
 | 项 | 口径 | 位置 |
 |---|---|---|
-| 算子形态 | `PoseHeadOperator : CompositeOperator`；`setup` 读同样 7 个 IR params **真建**逐尺度子算子链（`cbs_channels` 按 scale-major 解包，长度/边界不符 ⇒ 确定性 failure；忽略未知键） | include/AI/neural_network/operators/pose_head_operator.h:41 / src/AI/neural_network/operators/pose_head_operator.cpp:124 |
-| 三尺度输入 | `forward_multi` 要求恰好 3 个输入，**按通道数匹配尺度**（不假定入参顺序），逐层前向 → 跨尺度 concat（尺度升序）→ 图内解码 → 输出 `[N,3K,A]` | src/AI/neural_network/operators/pose_head_operator.cpp:290 |
-| 契约常量 | `kPoseScales=3`、`kKptDims=3` 为契约常量（与 T3 `shape_fn` 同口径），**无**模型名/类别数/8400/640 特判 | src/AI/neural_network/operators/pose_head_operator.cpp:47 |
-| 单入口/反向 | `forward`（单输入）与 `backward` / `backward_multi` 一律确定性 failure——阶段 1 推理专用，不伪装可训练路径 | src/AI/neural_network/operators/pose_head_operator.cpp:469 |
+| 算子形态 | `PoseHeadOperator : CompositeOperator, gpu::GpuOperator`；`setup` 读 IR params **真建**逐尺度子算子链（`cbs_channels` 按 scale-major 解包，长度/边界不符 ⇒ 确定性 failure；忽略未知键） | include/AI/neural_network/operators/pose_head_operator.h:41 / src/AI/neural_network/operators/pose_head_operator.cpp:131 |
+| 三尺度输入 | `forward_multi` 要求恰好 3 个输入，**按通道数匹配尺度**（不假定入参顺序），逐层前向 → 跨尺度 concat（尺度升序）→ 图内解码 → 输出 `[N,3K,A]` | src/AI/neural_network/operators/pose_head_operator.cpp:297 |
+| 契约常量 | `kPoseScales=3`、`kKptDims=3` 为契约常量（与 T3 `shape_fn` 同口径），**无**模型名/类别数/8400/640 特判 | src/AI/neural_network/operators/pose_head_operator.cpp:54 |
+| 单入口/单输出反向 | `forward`（单输入）与 `backward`（单输出）一律确定性 failure；多尺度训练反向走 `backward_multi`（反解码 + 逐尺度逆序子链） | src/AI/neural_network/operators/pose_head_operator.cpp:287 / :494 |
+| 训练态 vis 反向口径 | 缺省乘 `v(1-v)`；setup 参数 `kpt_vis_grad_logit_space=true`（训练 plan 由 `apply_task_head_specs` 注入，与 loss.kpt_vis_is_probability 成对）时 vis 通道直通上游梯度（上游已是 logit 空间 `p-v`） | include/AI/neural_network/operators/pose_head_operator.h:102 / src/AI/neural_network/operators/pose_head_operator.cpp:568 |
 | 编译创建路径 | v3 侧 `instantiate` 构造分支 + `setup_table` 的 `pose_head` 项（照 `activation` 先例；**v1 键工厂零改动**） | src/AI/neural_network/v3/compile/compile.cpp:598 / src/AI/neural_network/v3/compile/compile.cpp:628 |
 | 工厂不对称（登记） | 注册表可查 `pose_head` ≠ v1 工厂可创建：`OperatorRegistry::create("pose_head")` 确定性失败，用例必须覆盖 v3 创建路径 | tests/ai/neural_network/v3/test_pose_e2e.cpp:636 |
 | 调度 | 成本 `3104768`（`node_cost` 的 `pose_head` 分支，公式见 [multitask.md](./multitask.md) §6.1）⇒ `blocks = ceil(cost/kGrain)` 且受 `thread_budget` 上限 ⇒ `blocks=4`，但**无 `block_kernel_kind`** ⇒ 不走块内核；在途 1 时整节点由驱动线程内联执行（§3.1），在途 >1 时按完成令牌派发（不重复计算） | src/AI/neural_network/v3/compile/exec_plan.cpp:167 |
 
-### 12.2 GPU 回退与计数（位级判据）
+### 12.2 GPU 常驻前向/反向
 
 | 项 | 口径 | 位置 |
 |---|---|---|
-| 无 GPU 入口 | `supports_gpu()` 恒 false、注册表 `backends={"cpu"}` / `gpu_backends` 空 ⇒ 路由 `plan=cpu exec=cpu gpu_entry=0 reason=plan_backend=cpu` | include/AI/neural_network/operators/pose_head_operator.h:64 / src/AI/neural_network/v3/compile/gpu_device_plan.cpp:111 |
-| 节点级 reason | 无 GPU 入口记 `no_gpu_entry`（或 `plan_backend=…`），**不降级计划本身** | src/AI/neural_network/v3/compile/gpu_device_plan.cpp:134 |
-| 计数通道 | `gpu_executor` 对 `reason == "no_gpu_entry"` 或 `plan_backend=` 前缀的计划级 CPU 节点计入 `no_gpu_entry_nodes`；`mirror_failure_nodes` 单独计（不混入 `gpu_fail_fallback_nodes`，失败帧经 `last_frame_mirror_failure_nodes()` 取证） | src/AI/neural_network/v3/run/gpu_executor.cpp:754 |
-| 回退语义 ≠ 错误 | 全图 GPU 帧（RTX 5060 / FL12_2 实测）`no_gpu_entry_nodes=1`、`mirror_failure=0`（**不是** `V3R1015`）；pose 行 `backend=cpu / plan_backend=cpu` | build/t14_pose_evidence/t5_SUMMARY.txt（T5 取证） |
-| 回退 vs 全 CPU 位级 | 「同入参单节点计划」（只含 pose_head + 真资产权重包 + 真实捕获入参）在 GPU 会话回退输出与全 CPU **`memcmp=0`** ⇒ 回退通道本体位级等价 | tests 侧 G2 探针（T5 质量轮复核） |
-| 整帧 ≠ 位级（既有语义） | 全图 GPU 帧的**上游**节点有容差 ⇒ 整帧 kpt 不可能 `memcmp=0`（实测 max_abs=4.58e-4）——这是既有 GPU 容差语义，**不是** pose_head 回退失真 | parity.md §12（GPU 档容差门） |
+| GPU 能力 | `supports_gpu()` 恒 true、`gpu_backends={"dx12"}`；lower.cpp 的 `gpu_capable_key` 含 pose_head（snapshot_visible=false，不进 RuleSetVersion） | include/AI/neural_network/operators/pose_head_operator.h:70 / src/AI/neural_network/v3/compile/lower.cpp:57 |
+| GPU 前向 | `forward_multi_device`：逐尺度子链 `forward_device` + pose_decode 着色器（fp32/fp16 packed；跨尺度拼接与解码折叠一核完成）；输出存回随 dtype | src/AI/neural_network/operators/pose_head_operator.cpp:633 |
+| GPU 反向 | `backward_gpu_multi_tensor`：pose_decode_bwd 反解码（x/y ×2*stride；vis 乘 v(1-v) 或按 `vis_logit_grad` 直通）→ 逐尺度逆序 `backward_gpu_tensor`；push_constants 14 槽（末槽=vis_logit_grad） | src/AI/neural_network/operators/pose_head_operator.cpp:834 / include/AI/neural_network/gpu/shaders/pose_decode_shader.h |
+| 惰性 CPU 镜像白名单 | train_session 与 gpu_executor 的「GPU 成功路径不进 CPU 镜像」白名单加 pose_head（成功路径只用 in.gpu；CPU 回退时由 sync 重建缓存） | src/AI/neural_network/v3/run/gpu_executor.cpp:185 / src/AI/neural_network/v3/run/train_session.cpp:92 |
+| CPU 回退缓存 | GPU 前向成功会清空 cached_raw_；GPU 反向失败回退 CPU 时 `sync_cpu_backward_cache_from_gpu` 从 `cached_raw_gpu_` 下载重建 `cached_raw_`（含形状缓存）并递归同步子算子缓存，否则 CPU backward_multi 报「前向原始输出缓存缺失」 | src/AI/neural_network/operators/pose_head_operator.cpp:1009 |
 
-> 阶段 1 不给 `pose_head` 写 `forward_multi` 的 GPU 着色器/入口（方案 §3 明确不做）；阶段 2 提速若要给它加 GPU 入口，必须同时补「GPU vs CPU 位级/容差」用例与回退计数断言。
+### 12.3 回退计数与对拍（T2 质量门）
+
+| 项 | 口径 | 位置 |
+|---|---|---|
+| 失败回退 | GPU 反向失败 ⇒ 会话记 `bwd_gpu_failed_nodes` 与节点 `bwd_reason=gpu_backward_failure: …`，回退 CPU 反向并记 `bwd_cpu_nodes`；sync 失败另记 `bwd_sync_failed_nodes`（不回退当成功） | src/AI/neural_network/v3/run/train_session.cpp:3034-3108 |
+| 故障注入断言 | 测试把计划里的 pose_head 算子替换为「GPU 反向必失败」子类（不改库代码），断言 `bwd_gpu_failed_nodes>=1`、`bwd_cpu_nodes>=1`、pose_head `bwd_backend=cpu` 且 reason 含 `gpu_backward_failure`，回退后的 CPU 参数梯度非零且与纯 CPU 会话一致 | tests/ai/neural_network/v3/test_v3_pose_train.cpp（gpu_backward_failure_cpu_fallback） |
+| CPU↔GPU 数值对拍 | pose_decode 前/反向 fp32/fp16、两种 vis 反向口径逐尺度下载比对（容差门：fp32 fwd 2e-3/bwd 5e-3 rel，fp16 fwd 5e-2/bwd 1e-1 rel） | tests/ai/neural_network/v3/test_v3_pose_train.cpp（pose_decode_gpu_cpu_parity_fp32_fp16） |
+| 通用对拍清单口径 | `t10_parity_keys.h` 的排除集只表示「不适用通用单输入算子对拍夹具」，不是 CPU-only（T2 起 pose_head 有 GPU 入口，由上面的专用对拍覆盖） | tests/ai/neural_network/v3/t10_parity_keys.h |

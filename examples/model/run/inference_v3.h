@@ -33,6 +33,9 @@
 #include "AI/neural_network/v3/run/raw_merge.h"
 #include "AI/neural_network/runtime/dag_builder.h"
 #include "CV/camera/camera_base.h"
+// T4：黑盒层绘制数据（V3FrameOutcome 含关键点字段）与绘制样式逻辑
+#include "run/outcome_data.h"
+#include "run/visual_style.h"
 
 // V3DemoOptions / RunAppConfig（配置结构在 app_config.h，本头签名直接引用）
 #include "app_config.h"
@@ -116,19 +119,7 @@ struct V3PipelineCounters {
     std::vector<double> frame_ms;       // 每帧耗时样本
 };
 
-// ── 一帧的绘制数据（框已由 letterbox meta 反算回该帧原图像素）──
-struct V3FrameOutcome {
-    bool ok = false;
-    std::string error;
-    // [T13-C] true = 该错误运行期不可恢复（C-1：已打过一行 ERROR）⇒ 交付线程据此中止
-    // 本次运行（非零退出），而不是每帧继续刷同一条 WARN。
-    bool fatal = false;
-    letterbox_meta meta{};                        // 产出帧的 letterbox 反算参数
-    std::vector<std::array<double, 4>> boxes;     // 原图像素 x1,y1,x2,y2
-    std::vector<std::string> labels;              // 与 boxes 对齐（类名 + 置信度）
-    std::uint64_t seq = 0;
-    double frame_ms = 0.0;
-};
+// V3FrameOutcome（含 T4 关键点字段）定义在 run/outcome_data.h
 
 // ===== 跨单元函数声明 =====
 
@@ -174,11 +165,14 @@ bool v3_build_outcome(const v3ns::ExecPlan& plan, const v3ns::Ir& ir,
                              const letterbox_meta& meta, std::int64_t canvas_h,
                              std::int64_t canvas_w,
                              const std::vector<std::string>& class_names,
+                             const AI::neural_network::ClassEntries& class_entries,
                              double conf_threshold, int frame_index,
                              int total_frames, v3pp::PerStreamStateStore* store,
                              bool verbose, V3FrameOutcome& out);
 
-void v3_draw_overlay(cv::Mat& frame, const V3FrameOutcome& last);
+void v3_draw_overlay(cv::Mat& frame, const V3FrameOutcome& last,
+                     const AI::neural_network::ClassEntries& class_entries,
+                     const DisplayPalette& palette);
 
 bool run_v3_demo(const V3DemoOptions& opt);
 

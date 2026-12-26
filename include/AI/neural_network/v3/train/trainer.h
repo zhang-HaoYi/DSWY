@@ -121,6 +121,10 @@ namespace AI::neural_network::compute {
 class precision_scope;
 }  // namespace AI::neural_network::compute
 
+namespace AI::neural_network::data {
+class DswyDataset;
+}
+
 namespace AI::neural_network::v3::train {
 
 // 错误码常量（码 | 触发的权威表见开发手册 docs/开发手册/ai/neural_network/v3/train.md
@@ -247,6 +251,11 @@ struct EpochStats {
     // 它让我们不依赖「loss 数值看着正常」来断言无 NaN，而是有独立可打印的硬证据。
     std::uint64_t nan_grad_count = 0;      // 本 epoch 累计的非有限梯度元素数
     std::size_t nan_batches = 0;           // 本 epoch 有多少个批次的梯度含非有限元素
+    // kpt 指标（仅 pose 训练有效；det-only 训练恒 0）：本轮未加权 kpt.pose / kpt.vis
+    // 的样本均值，以及本轮累计参与关键点损失的正 anchor 数（v3/loss 的 positives）。
+    float kpt_pose_loss = 0.0f;
+    float kpt_vis_loss = 0.0f;
+    std::uint64_t kpt_positive_anchors = 0;
 };
 
 // 单样本验证预览的原始数据（T2 落盘：validation 拼图与检测指标的共同数据源）。
@@ -369,6 +378,19 @@ public:
     const std::vector<std::string>& class_names() const noexcept { return class_names_; }
     // det 输出 value 名（与计划的损失节点同源）
     const std::string& det_value() const noexcept { return det_value_; }
+    // 是否为带关键点任务的 pose 训练（det+kpt 双任务）
+    bool has_kpt() const noexcept { return has_kpt_; }
+    // kpt 输出 value 名（无 kpt 任务时为空）
+    const std::string& kpt_value() const noexcept { return kpt_value_; }
+    // kpt 布局只读视图（通道数 / 正 anchor 总数 / 类别通道布局）
+    int kpt_channels() const noexcept { return kpt_channels_; }
+    std::size_t kpt_anchors() const noexcept { return kpt_anchors_; }
+    const std::vector<std::int64_t>& kpt_class_kpt_offset() const noexcept {
+        return kpt_spec_.class_kpt_offset;
+    }
+    const std::vector<std::int64_t>& kpt_class_kpt_channels() const noexcept {
+        return kpt_spec_.class_kpt_channels;
+    }
     // 训练/验证批次索引计划（批次序与每批样本下标；取证用）
     const std::vector<std::vector<std::size_t>>& train_batches() const noexcept {
         return train_batches_;
@@ -405,6 +427,21 @@ private:
                                       std::vector<std::vector<std::size_t>>& out) const;
     // 逐样本前向并返回 det 输出（尺寸校验在调用处）
     mylib::result<Tensor> forward_det(const Tensor& input);
+    // 逐样本前向：按计划输出表取 det 与（pose 时）kpt 输出
+    mylib::result<void> forward_outputs(const Tensor& input, Tensor& det,
+                                        Tensor& kpt);
+    // 由样本 + 数据集关键点元数据构造 kpt 目标（anchor 布局，letterbox 像素 + vis 0/1）。
+    // ds 为空用训练集元数据；独立验证集传自身 DswyDataset（元数据按 vds 取，不串用训练集）。
+    mylib::result<loss::KptTarget> build_kpt_target(
+        const Tensor& target, std::size_t index,
+        const ::AI::neural_network::data::DswyDataset* ds = nullptr) const;
+    // kpt 损失一步：pose 预测 [1,kc,A] → 类条件 kpt 损失 + 对输出 value 的梯度
+    // （anchor-major → value 布局 [kc,A]）；parts 返回未加权 kpt.pose / kpt.vis。
+    mylib::result<float> kpt_loss_step(const Tensor& pose_pred, const Tensor& target,
+                                       std::size_t index, std::vector<float>& dpred,
+                                       float& pose_part, float& vis_part,
+                                       std::uint64_t& positives,
+                                       const ::AI::neural_network::data::DswyDataset* ds = nullptr) const;
     // T4 批次预览：当前批次图像网格 + GT 框（v1 dag_trainer 同款窗口「训练样本」）。
     // 输入全部来自 CPU 侧批数据，实现内无 download/同步等 GPU readback 调用。
     void show_batch_preview(const std::vector<Tensor>& inputs,
@@ -440,6 +477,19 @@ private:
     std::vector<std::string> class_names_;
     std::string det_value_;
     std::size_t det_output_index_ = 0;
+    // ── pose 训练（det+kpt 双任务）状态 ──
+    bool has_kpt_ = false;
+    std::string kpt_value_;
+    std::size_t kpt_output_index_ = 0;
+    loss::LossSpec kpt_spec_;              // 计划 loss_kpt 节点规格（vis 概率口径）
+    int kpt_channels_ = 0;
+    int kpt_points_ = 0;
+    int kpt_max_k_ = 0;
+    std::vector<int> kpt_strides_;
+    std::vector<int> kpt_scale_ws_;
+    std::vector<int> kpt_scale_hs_;
+    std::size_t kpt_anchors_ = 0;
+    const ::AI::neural_network::data::DswyDataset* dswy_ = nullptr;
     std::string optimizer_key_ = "sgd";
 
     std::vector<std::vector<std::size_t>> train_batches_;

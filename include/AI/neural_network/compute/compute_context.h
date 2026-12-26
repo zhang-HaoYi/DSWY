@@ -310,7 +310,7 @@ private:
     //   4) 生命周期：shutdown 出口先撤销再销毁设备（顺序见 shutdown 首行），故关闭后
     //      get_active_device() 不会返回悬垂指针；撤销同样只回收自己发布的那一次。
     //   5) GL 后端不发布：GL 的 UI 资源路径把「无活跃设备」当作安全降级信号
-    //      （src/ui_rhi/glyph_atlas.cpp 无设备即报错返回、src/ui_rhi/rhi_ui_font_impl.cpp
+    //      （src/UI/rhi/glyph_atlas.cpp 无设备即报错返回、src/UI/rhi/rhi_ui_font_impl.cpp
     //      按活跃设备后端分支处理 legacy GL 纹理），而这类界面控件的 GL 上下文与
     //      compute 上下文并不保证同线程 current。发布 GL 设备会把这条既有的安全降级
     //      翻成「拿到设备后去创建纹理」，属改变既有 UI 宿主行为，故不做；时间轴的唯一

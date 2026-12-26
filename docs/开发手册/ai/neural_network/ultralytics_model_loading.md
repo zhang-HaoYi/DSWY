@@ -36,10 +36,10 @@
 res/models/<model_name>/
   <model_name>.onnx            # 或 <model_name>_best.onnx（resolve: _best > 无后缀 > _final）
   <model_name>_config.json     # NetworkConfig；缺失时可回退 ONNX 内嵌 mylib_config
-  class_name.txt               # 每行一类，顺序 = class id
+  class_name.txt               # 每行一类，顺序 = class id（官方转载为纯类名；T3 起本库训练产物可为扩展条目格式）
 ```
 
-`ModelManager::load_class_names` 只认 **`class_name.txt`**。官方 `classes.txt` 须改名。
+`ModelManager::load_class_names` 只认 **`class_name.txt`**。官方 `classes.txt` 须改名。T3 起本库训练写出的 class_name.txt 可能是扩展条目格式（`#mylib-class-entries v1` 头行 + `#kpt_shape` 元数据 + `protected`/`slot` 属性，见 [models/class_entries.md](./models/class_entries.md)）；类别数不要直接数文件行数，用 `load_class_names` 返回的类名数或 `load_class_entries` 的条目数。
 
 ---
 

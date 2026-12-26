@@ -186,7 +186,7 @@ bool op_gpu_path_never_needs_cpu_input(const std::string& op_key) {
     static const std::set<std::string> kAudited = {
         "conv2d",       "batch_norm", "silu",     "dense",      "concat",
         "upsample",     "max_pool2d", "c2f",      "sppf",       "detect_head",
-        "_channel_slice", "_elementwise_add",     "conv_bn_silu",
+        "pose_head",    "_channel_slice", "_elementwise_add",   "conv_bn_silu",
     };
     return kAudited.count(op_key) != 0;
 }

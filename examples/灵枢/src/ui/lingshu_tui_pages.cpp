@@ -60,6 +60,7 @@ constexpr int kKeyHome = 0x0105;
 constexpr int kKeyEnd = 0x0106;
 constexpr int kKeyPageUp = 0x0107;
 constexpr int kKeyPageDown = 0x0108;
+constexpr int kEnterKey = '\r';
 
 /// 外壳状态：导航列表、当前页、焦点区间、上一帧布局与上下文缓存（页按键接缝用）
 struct TuiShellState {
@@ -866,6 +867,152 @@ void tui_overlay_draw(ui::terminal::canvas& cvs, int width, int height) {
     }
 }
 
+// ==================== 模型库双击操作弹窗 ====================
+
+TuiModelActionPopup& tui_model_action_popup() {
+    static TuiModelActionPopup state;
+    return state;
+}
+
+void tui_model_action_open(const std::string& model) {
+    TuiModelActionPopup& p = tui_model_action_popup();
+    p.open_ = true;
+    p.model_ = model;
+    p.selected_ = 0;
+    p.confirmed_ = TuiModelActionChoice::none;
+}
+
+void tui_model_action_close() {
+    TuiModelActionPopup& p = tui_model_action_popup();
+    p.open_ = false;
+    p.confirmed_ = TuiModelActionChoice::none;
+}
+
+TuiModelActionChoice tui_model_action_take_confirm() {
+    TuiModelActionPopup& p = tui_model_action_popup();
+    const TuiModelActionChoice choice = p.confirmed_;
+    p.confirmed_ = TuiModelActionChoice::none;
+    return choice;
+}
+
+TuiModelActionChoice model_action_from_index(int index) {
+    switch (index) {
+        case 0: return TuiModelActionChoice::load;
+        case 1: return TuiModelActionChoice::apply_to_chat;
+        case 2: return TuiModelActionChoice::back;
+        default: return TuiModelActionChoice::back;
+    }
+}
+
+/// 弹窗面板几何（绘制与鼠标命中共用）
+TuiRect model_action_panel(int width, int height) {
+    const int panel_w = (std::min)(width - 4, 64);
+    const int panel_h = 9;
+    return TuiRect{(width - panel_w) / 2, (height - panel_h) / 2, panel_w, panel_h};
+}
+
+TuiKeyResult tui_model_action_handle_key(int key) {
+    TuiModelActionPopup& p = tui_model_action_popup();
+    if (!p.open_) {
+        return TuiKeyResult::ignored;
+    }
+    if (key >= '1' && key <= '3') {
+        p.selected_ = key - '1';
+        p.confirmed_ = model_action_from_index(p.selected_);
+        p.open_ = false;
+        return TuiKeyResult::consumed;
+    }
+    if (key == kEscapeKey) {
+        p.confirmed_ = TuiModelActionChoice::back;
+        p.open_ = false;
+        return TuiKeyResult::consumed;
+    }
+    if (key == kKeyUp) {
+        p.selected_ = (p.selected_ + 2) % 3;
+        return TuiKeyResult::consumed;
+    }
+    if (key == kKeyDown) {
+        p.selected_ = (p.selected_ + 1) % 3;
+        return TuiKeyResult::consumed;
+    }
+    if (key == kEnterKey || key == '\n') {
+        p.confirmed_ = model_action_from_index(p.selected_);
+        p.open_ = false;
+        return TuiKeyResult::consumed;
+    }
+    return TuiKeyResult::consumed;
+}
+
+bool tui_model_action_handle_mouse(const ui::terminal::terminal_mouse_event& mouse,
+                                   int width, int height) {
+    TuiModelActionPopup& p = tui_model_action_popup();
+    if (!p.open_) {
+        return false;
+    }
+    if (mouse.type != ui::terminal::terminal_mouse_event::kind::press &&
+        mouse.type != ui::terminal::terminal_mouse_event::kind::double_click) {
+        return true;
+    }
+    if (mouse.button != 1) {
+        return true;
+    }
+    const TuiRect panel = model_action_panel(width, height);
+    if (!panel.contains(mouse.x, mouse.y)) {
+        p.confirmed_ = TuiModelActionChoice::back;
+        p.open_ = false;
+        return true;
+    }
+    // 面板内：y = panel.y+3 起三行选项
+    const int row = mouse.y - (panel.y + 3);
+    if (row >= 0 && row < 3) {
+        p.selected_ = row;
+        p.confirmed_ = model_action_from_index(row);
+        p.open_ = false;
+    }
+    return true;
+}
+
+void tui_model_action_draw(ui::terminal::canvas& cvs, int width, int height) {
+    TuiModelActionPopup& p = tui_model_action_popup();
+    if (!p.open_ || width < 20 || height < 10) {
+        return;
+    }
+    const TuiRect panel = model_action_panel(width, height);
+    cvs.draw_rect(0, 0, width, height, U' ', oc::fg, oc::bg,
+                  ui::terminal::fill_mode::filled);
+    cvs.draw_rect(panel, U' ', oc::fg, oc::input_bg,
+                  ui::terminal::fill_mode::filled);
+    ui::terminal::primitives::draw_titled_border(
+        cvs, panel, "模型操作 · " + p.model_, ui::terminal::border_style::single,
+        oc::border, oc::input_bg, oc::accent, oc::input_bg);
+    static const std::array<std::string, 3> options = {
+        "1  加载",
+        "2  应用于对话（加载并跳转至对话窗口）",
+        "3  返回（返回模型库）",
+    };
+    for (int i = 0; i < 3; ++i) {
+        const bool selected = i == p.selected_;
+        const ui::terminal::terminal_color fg = selected ? oc::bg : oc::fg;
+        const ui::terminal::terminal_color bg = selected ? oc::accent : oc::input_bg;
+        cvs.draw_rect(panel.x + 1, panel.y + 3 + i, panel.width - 2, 1, U' ', fg, bg,
+                      ui::terminal::fill_mode::filled);
+        cvs.draw_text_bounded(panel.x + 2, panel.y + 3 + i, panel.width - 4,
+                              options[static_cast<std::size_t>(i)], fg, bg);
+    }
+    cvs.draw_text_bounded(panel.x + 2, panel.y + panel.height - 2, panel.width - 4,
+                          "↑↓ 选择  Enter/1/2/3 确认  Esc 返回", oc::dim, oc::input_bg);
+}
+
+void tui_switch_page(TuiPageId page) {
+    TuiShellState& s = shell();
+    const int index = tui_nav_index_from_page(page);
+    s.page_ = tui_page_from_nav_index(index);
+    s.nav_.set_highlight(index);
+    s.focus_ = registry().pages_[static_cast<std::size_t>(index)].focusable_
+                   ? TuiFocusArea::page
+                   : TuiFocusArea::nav;
+}
+
 TuiPageId tui_current_page() {
     return shell().page_;
 }
@@ -886,6 +1033,7 @@ void tui_shell_reset() {
     s.content_bounds_ = TuiRect{};
     s.ctx_ = TuiContext{};
     s.double_click_.reset();
+    tui_model_action_close();
     // 下载覆盖层一并复位：关闭即停轮询，快照与滚动清空
     TuiOverlayState& overlay_state = tui_overlay_state();
     overlay_state.open_ = false;

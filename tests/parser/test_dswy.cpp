@@ -279,6 +279,18 @@ DEBUG_TEST(dswy_validation, v5_valid_keypoint_length) {
     expect_no_error(validate_rule(data, rule_id::v5));
 }
 
+DEBUG_TEST(dswy_validation, v5_declared_category_missing_keypoints) {
+    dataset data = load_minimal();
+    data.annotations[1].keypoints.clear();
+    expect_has_error(validate_rule(data, rule_id::v5));
+}
+
+DEBUG_TEST(dswy_validation, v5_undeclared_category_positive_keypoints) {
+    dataset data = load_minimal();
+    data.annotations[0].keypoints = {10, 10, 2};
+    expect_has_error(validate_rule(data, rule_id::v5));
+}
+
 DEBUG_TEST(dswy_validation, v6_two_positive_points) {
     dataset data = load_minimal();
     data.annotations[1].keypoints = {560.5, 640.2, 2, 100, 100, 2};
@@ -289,6 +301,12 @@ DEBUG_TEST(dswy_validation, v6_two_positive_points) {
 DEBUG_TEST(dswy_validation, v6_valid_one_point) {
     dataset data = load_minimal();
     expect_no_error(validate_rule(data, rule_id::v6));
+}
+
+DEBUG_TEST(dswy_validation, v6_declared_category_missing_keypoints) {
+    dataset data = load_minimal();
+    data.annotations[1].keypoints.clear();
+    expect_has_error(validate_rule(data, rule_id::v6));
 }
 
 DEBUG_TEST(dswy_validation, v7_protect_with_positive_point) {

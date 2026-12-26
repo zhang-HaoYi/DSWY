@@ -83,7 +83,7 @@ static mylib::result<void> validate(const NetworkConfig& config);
 
 1. `config.name` 为空：`invalid_argument`，消息 `网络名称不能为空`。
 2. `config.operators` 为空：`invalid_argument`，消息 `网络至少需要一个算子`。
-3. 取 `OperatorRegistry::get_registry().names()`；非空时逐算子查 `type`，未注册返回 `invalid_argument`，消息 `算子类型未注册: "<type>" (算子名称: "<name>")。已注册的算子类型: <逗号列表>`（名称为空时省略括号段）。注册表为空时跳过此检查。
+3. 取 `OperatorRegistry::get_registry().names()`；非空时逐算子查 `type`，未注册返回 `invalid_argument`，消息 `算子类型未注册: "<type>" (算子名称: "<name>")。已注册的算子类型: <逗号列表>`（名称为空时省略括号段）。注册表为空时跳过此检查。例外：v3 专属复合算子 `pose_head` 由 v3 算子契约注册表声明与创建（v1 `OperatorRegistry::create("pose_head")` 仍确定性失败），validate 在配置层放行该类型，使 [yolov8_pose_presets.md](./yolov8_pose_presets.md) 的两条 pose 预设可通过校验；该放行不改变 v1 的创建能力。
 4. 收集全部算子 `name`（不含 `type`）作为合法节点集，保留节点为 `input`、`output`。
 5. 逐连接校验：
    - `from == to`：`invalid_argument`，消息 `连接不能自连: <from> -> <to>`。

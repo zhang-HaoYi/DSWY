@@ -14,6 +14,8 @@
  */
 #pragma once
 
+#include <map>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +24,7 @@
 #include "commands/model_inventory.h"
 #include "commands/runtime_params.h"
 #include "roles/frontend_protocol.h"
+#include "ui/lingshu_tui.h"
 
 namespace lingshu {
 
@@ -31,6 +34,22 @@ struct TuiLibraryLayout {
     ui::terminal::rect list_{};      ///< 左列模型列表（标题行已扣，仅列表区）
     ui::terminal::rect detail_{};    ///< 右列 Model Information 详情区
 };
+
+/// 单模型详情标签页（对齐三张单模型设置图片：Info / Load / Inference）
+enum class TuiModelDetailTab { info, load, inference };
+
+/// 详情标签页标题表（Info / Load / Inference）
+const std::vector<std::string>& library_detail_tabs();
+
+/// 单模型详情 Load 页字段（对齐 单独模型设置-llama超参.png：Context and Offload / Advanced）
+std::vector<std::pair<std::string, std::string>> library_load_tab_fields(
+    const std::map<std::string, std::string>& params);
+
+/// 单模型详情 Inference 页字段（对齐 单独模型设置-默认拉起超参.png：系统提示 / Reasoning / 采样）
+std::vector<std::pair<std::string, std::string>> library_inference_tab_fields();
+
+/// 加载指定模型（走既有 v1 会话端点；供模型库双击弹窗选项1/2复用）
+void library_load_model(const TuiContext& ctx, const std::string& model);
 
 /// 纯函数：按内区计算模型库页子矩形（绘制与鼠标命中共用）
 TuiLibraryLayout tui_library_layout(const ui::terminal::rect& inner);
@@ -45,8 +64,10 @@ std::vector<InstalledModel> library_scan_rows(const std::string& models_dir_utf8
 /**
  * @brief 详情键值（Model Information 展示行，纯函数）
  *
- * 字段：模型 / 形态 / 目录 / 权重 gguf / ctx 训练上限 / 模型总层数 /
- * 固定内参来源（含降级说明）/ params.json 落盘状态 / 运行状态。
+ * 字段对齐单模型设置-模型信息.png（Model / File / Format / Quantization /
+ * Arch / Capabilities / Domain / Size on disk），并保留灵枢原有字段
+ * （模型 / 形态 / 目录 / 权重 gguf / ctx 训练上限 / 模型总层数 /
+ * 固定内参来源 / params.json 落盘状态 / 运行状态）。
  *
  * @param model 扫描条目
  * @param fixed gguf 固定内参（未解析到时给缺省，行内按占位与说明展示）

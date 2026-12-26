@@ -1382,7 +1382,7 @@ target_compile_options(test_epoch_event_cost PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/
 add_test(NAME test_epoch_event_cost COMMAND test_epoch_event_cost)
 
 # ------------------------------------------------------------------------------
-# ModelManager 测试（header-only 模型管理：ONNX/JSON 保存加载 + 列表/存在/删除/验证目录）
+# ModelManager 测试（模型管理：ONNX/JSON 保存加载 + 列表/存在/删除/验证目录）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
     NAME test_model_manager
@@ -1390,6 +1390,21 @@ mylib_add_executable(
     DEPENDS debug_test
 )
 add_test(NAME test_model_manager COMMAND test_model_manager)
+
+# ------------------------------------------------------------------------------
+# T3：class_name.txt 类别条目格式（旧纯类名兼容 + 扩展槽位/保护/kpt_shape）、
+# 调色板确定性、训练写出共用构造（配方照 test_dswy_dataset）。
+# 真实辣椒苗资产缺失时非资产用例照跑，全部通过则 main 返回 77 由 CTest 记为 SKIP
+#（SKIP_RETURN_CODE 77，与 test_v3_pose_train 同口径，STANDARDS §4.8）。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_class_entries
+    SOURCES test_class_entries.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_class_entries PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME test_class_entries COMMAND test_class_entries)
+set_tests_properties(test_class_entries PROPERTIES SKIP_RETURN_CODE 77)
 
 # ------------------------------------------------------------------------------
 # ModelManager + ModelJsonParser 集成测试（协同工作验证）
@@ -3700,3 +3715,81 @@ if(TARGET mylib_rhi_vulkan)
 endif()
 add_test(NAME test_v3_train_fp16 COMMAND test_v3_train_fp16)
 set_tests_properties(test_v3_train_fp16 PROPERTIES TIMEOUT 600)
+
+# ==============================================================================
+# T1：YOLOv8 pose 预设配置测试（yolov8_pose_presets.h）—— 末尾纯追加
+# 两条 pose 预设过 ConfigParser::parse_json/validate；标准条对齐上游 yolov8-pose.yaml
+# 层表，魔改条对齐 python 真源（kpt_shape=[3,3]/flip_idx=[0,1,2]/pose_head 通道）；
+# MODEL_PRESETS 注册两条。无外部资产，不设 SKIP_RETURN_CODE。
+# ==============================================================================
+if(nlohmann_json_FOUND)
+    mylib_add_executable(
+        NAME test_pose_config
+        SOURCES test_pose_config.cpp
+        DEPENDS ai_neural_network debug_test
+    )
+    target_link_libraries(test_pose_config PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    )
+    if(WIN32)
+        target_link_libraries(test_pose_config PRIVATE
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        )
+    endif()
+    target_link_libraries(test_pose_config PRIVATE nlohmann_json::nlohmann_json)
+    target_include_directories(test_pose_config PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/examples/model
+    )
+    target_compile_definitions(test_pose_config PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    add_test(NAME test_pose_config COMMAND test_pose_config)
+endif()
+
+# ==============================================================================
+# T2：pose 训练链（D8 探针 / kpt 任务入口 / kpt 损失梯度 / 辣椒苗真实数据 e2e /
+# TrainRunner pose plan / pose_decode CPU↔GPU 对拍 / GPU 反向失败回退）
+# 末尾纯追加，配方照 test_v3_train_gpu 块；SOURCE_DIR 供真实数据路径。依赖 parser 以
+# 在 e2e 加载数据后跑 dswy_validator 全量校验。资产缺失时非资产用例照跑，全部通过则
+# 返回 77 由 CTest 记为 SKIP（SKIP_RETURN_CODE 77）。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_v3_pose_train
+    SOURCES v3/test_v3_pose_train.cpp
+    DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network parser debug_test
+)
+target_link_libraries(test_v3_pose_train PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_v3_pose_train PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_v3_pose_train PRIVATE mylib_rhi_vulkan)
+endif()
+target_compile_definitions(test_v3_pose_train PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME test_v3_pose_train COMMAND test_v3_pose_train)
+set_tests_properties(test_v3_pose_train PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+
+# ==============================================================================
+# T2：pose_head 复合算子 CPU 训练态反向数值梯度对拍（独立于 v3 图）
+# ==============================================================================
+mylib_add_executable(
+    NAME test_pose_head_train
+    SOURCES operators/test_pose_head_train.cpp
+    DEPENDS ai_neural_network debug_test
+)
+target_link_libraries(test_pose_head_train PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_pose_head_train PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_pose_head_train PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_pose_head_train COMMAND test_pose_head_train)
+set_tests_properties(test_pose_head_train PROPERTIES TIMEOUT 300)

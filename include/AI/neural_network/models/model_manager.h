@@ -1,4 +1,4 @@
-// model_manager.h - 模型管理类（header-only）
+// model_manager.h - 模型管理类
 //
 // 功能：
 // - 管理已训练模型和正在训练的模型文件
@@ -7,7 +7,8 @@
 // - 提供保存/加载/列表/存在性检查/删除/验证目录管理
 //
 // 设计约束：
-// - Header-only 实现（所有方法 inline 定义在头文件中）
+// - 历史方法保留头文件内联（存量）；T3 新增的 load_class_names 委托与
+//   load_class_entries 实现位于 src/AI/neural_network/models/model_manager.cpp
 // - 使用 std::filesystem 进行路径操作
 // - 使用 mylib::result 进行错误处理
 
@@ -26,6 +27,7 @@
 
 #include "mylib/result.hpp"
 #include "file/path.hpp"
+#include "AI/neural_network/models/class_entries.h"
 
 namespace AI::neural_network {
 
@@ -93,32 +95,21 @@ public:
             "No model file found for '" + model_name + "' in: " + dir.string());
     }
 
-    // 加载类别名（从模型目录下 class_name.txt，每行一个，按 class id 升序）。
+    // 加载类别名（从模型目录下 class_name.txt，按 class id 升序）。
+    // 兼容两种文件格式：旧纯类名格式（每行一个类名）与扩展条目格式
+    //（头行 #mylib-class-entries v1，见 models/class_entries.h）；两种格式都只返回
+    // 类名，扩展格式的元数据/保护标记/关键点槽位由 load_class_entries 读取。
     // 文件不存在时返回空表（调用方回退显示 cls<id> 数值形式）；
-    // 文件存在但打不开时返回 io_error。
+    // 文件存在但打不开时返回 io_error；扩展格式非法时返回 parse_error。
     mylib::result<std::vector<std::string>> load_class_names(
-            const std::string& model_name) const {
-        auto path = get_model_dir(model_name) / "class_name.txt";
-        if (!std::filesystem::exists(path)) {
-            return mylib::result<std::vector<std::string>>::success({});
-        }
+            const std::string& model_name) const;
 
-        std::ifstream file(path);
-        if (!file.is_open()) {
-            return mylib::result<std::vector<std::string>>::failure(
-                mylib::error_code::io_error,
-                "Failed to open class_name.txt: " + path.string());
-        }
-
-        std::vector<std::string> names;
-        std::string line;
-        while (std::getline(file, line)) {
-            // 去除行尾 \r（Windows 换行）；保留其他空白（类别名可能含空格）
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            names.push_back(line);
-        }
-        return mylib::result<std::vector<std::string>>::success(std::move(names));
-    }
+    // 加载完整类别条目（类名 + 保护标记 + 关键点槽位 + kpt_shape 元数据）。
+    // 旧纯类名格式解析为每行一条、无保护/无槽位/无 kpt_shape 的条目。
+    // 文件不存在 success 空 ClassEntries；打不开 io_error；扩展格式非法 parse_error
+    //（消息形如 "Invalid class_name.txt: <path>: <detail>"）。
+    mylib::result<ClassEntries> load_class_entries(
+            const std::string& model_name) const;
 
     // 获取验证图片目录
     std::filesystem::path get_validation_dir(const std::string& model_name, int epoch) const {

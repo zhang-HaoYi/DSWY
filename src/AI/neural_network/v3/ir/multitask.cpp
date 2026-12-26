@@ -157,7 +157,8 @@ mylib::result<HeadLayout> derive_head_layout(const HeadSpec& spec) {
     out.species_kpt_channels.assign(spec.species.size(), 0);
     out.loss_mask_shape = {spec.num_classes, 0};
 
-    // 物种自洽：一级作物 keypoints 必须为 0（结构上无关键点通道）
+    // 物种自洽：一级作物 keypoints 必须为 0（结构上无关键点通道）；显式槽位物种
+    // 每类恰好 1 个关键点（稀疏槽位口径，一个全局 slot 只承载 1 点）。
     for (std::size_t s = 0; s < spec.species.size(); ++s) {
         const SpeciesKpt& sp = spec.species[s];
         if (sp.crop && sp.keypoints != 0) {
@@ -172,6 +173,19 @@ mylib::result<HeadLayout> derive_head_layout(const HeadSpec& spec) {
                 mylib::error_code::invalid_argument,
                 "V3T1003 物种 \"" + sp.name + "\" 关键点数非法");
         }
+        if (sp.slot < -1) {
+            return mylib::result<HeadLayout>::failure(
+                mylib::error_code::invalid_argument,
+                "V3T1003 物种 \"" + sp.name + "\" 显式 slot 非法");
+        }
+        if (sp.slot >= 0 && sp.keypoints != 1) {
+            return mylib::result<HeadLayout>::failure(
+                mylib::error_code::invalid_argument,
+                "V3T1003 物种 \"" + sp.name + "\" 声明了显式 slot 但关键点数 " +
+                    std::to_string(sp.keypoints) +
+                    " != 1（稀疏槽位口径每个 slot 恰好 1 个关键点；多关键点物种必须走"
+                    "历史顺序物种）");
+        }
         out.species_kpt_channels[s] = sp.crop ? 0 : 3 * sp.keypoints;
     }
 
@@ -185,9 +199,51 @@ mylib::result<HeadLayout> derive_head_layout(const HeadSpec& spec) {
     }
     out.class_kpt_offset.assign(static_cast<std::size_t>(spec.num_classes), -1);
     out.class_kpt_channels.assign(static_cast<std::size_t>(spec.num_classes), 0);
+    // 被类别引用的历史顺序物种（显式 slot 物种无论是否被引用都计入通道跨度：
+    // 稀疏槽位未占用 slot 是保留 padding）。
+    std::vector<bool> referenced(spec.species.size(), false);
+    for (std::int64_t c = 0; c < spec.num_classes; ++c) {
+        const std::int64_t sidx = spec.class_species[static_cast<std::size_t>(c)];
+        if (sidx >= 0 && static_cast<std::size_t>(sidx) < spec.species.size()) {
+            referenced[static_cast<std::size_t>(sidx)] = true;
+        }
+    }
     std::vector<std::int64_t> species_offset(spec.species.size(), -1);
+    std::map<std::int64_t, std::int64_t> slot_owner;
     std::int64_t next = 0;
     std::int64_t max_kpt = 0;
+    // ① 显式 slot 物种：offset = 3*slot（未占用 slot 保留 padding），计入通道跨度。
+    for (std::size_t s = 0; s < spec.species.size(); ++s) {
+        const SpeciesKpt& sp = spec.species[s];
+        if (sp.crop || sp.keypoints == 0 || sp.slot < 0) continue;
+        auto it = slot_owner.find(sp.slot);
+        if (it != slot_owner.end()) {
+            return mylib::result<HeadLayout>::failure(
+                mylib::error_code::invalid_argument,
+                "V3T1003 slot " + std::to_string(sp.slot) + " 同时被物种 \"" +
+                    spec.species[static_cast<std::size_t>(it->second)].name +
+                    "\" 与 \"" + sp.name + "\" 占用（一个 slot 只能属一个类别）");
+        }
+        slot_owner.emplace(sp.slot, static_cast<std::int64_t>(s));
+        const std::int64_t off = 3 * sp.slot;
+        species_offset[s] = off;
+        next = std::max(next, off + 3 * sp.keypoints);
+        max_kpt = std::max(max_kpt, sp.keypoints);
+    }
+    // ② 历史顺序物种（slot<0）：沿用「按类别引用顺序累加 offset」的既有口径，只计被
+    // 类别引用的非作物物种（保证既有 head spec 的通道布局与测试不变）。
+    for (std::int64_t c = 0; c < spec.num_classes; ++c) {
+        const std::int64_t sidx = spec.class_species[static_cast<std::size_t>(c)];
+        if (sidx < 0 || static_cast<std::size_t>(sidx) >= spec.species.size()) continue;
+        if (!referenced[static_cast<std::size_t>(sidx)]) continue;
+        const SpeciesKpt& sp = spec.species[static_cast<std::size_t>(sidx)];
+        if (sp.crop || sp.keypoints == 0 || sp.slot >= 0) continue;
+        if (species_offset[static_cast<std::size_t>(sidx)] < 0) {
+            species_offset[static_cast<std::size_t>(sidx)] = next;
+            next += 3 * sp.keypoints;
+            max_kpt = std::max(max_kpt, sp.keypoints);
+        }
+    }
     for (std::int64_t c = 0; c < spec.num_classes; ++c) {
         const std::int64_t sidx = spec.class_species[static_cast<std::size_t>(c)];
         if (sidx < 0) continue;  // 该类无关键点（作物/背景）
@@ -199,15 +255,7 @@ mylib::result<HeadLayout> derive_head_layout(const HeadSpec& spec) {
                     std::to_string(spec.species.size()) + "）");
         }
         const SpeciesKpt& sp = spec.species[static_cast<std::size_t>(sidx)];
-        if (sp.crop || sp.keypoints == 0) {
-            // 作物类/无关键点物种：结构上 0 通道（不是运行时过滤）
-            continue;
-        }
-        if (species_offset[static_cast<std::size_t>(sidx)] < 0) {
-            species_offset[static_cast<std::size_t>(sidx)] = next;
-            next += 3 * sp.keypoints;
-            max_kpt = std::max(max_kpt, sp.keypoints);
-        }
+        if (sp.crop || sp.keypoints == 0) continue;  // 结构上 0 通道（不是运行时过滤）
         out.class_kpt_offset[static_cast<std::size_t>(c)] =
             species_offset[static_cast<std::size_t>(sidx)];
         out.class_kpt_channels[static_cast<std::size_t>(c)] = 3 * sp.keypoints;
@@ -233,14 +281,22 @@ mylib::result<Params> head_spec_to_params(const HeadSpec& spec) {
     std::vector<std::string> names;
     std::vector<std::int64_t> kpts;
     std::vector<std::int64_t> crop;
+    std::vector<std::int64_t> slots;
     for (const auto& sp : spec.species) {
         names.push_back(sp.name);
         kpts.push_back(sp.keypoints);
         crop.push_back(sp.crop ? 1 : 0);
+        slots.push_back(sp.slot);
     }
     set_str(p, "species_names", join_strings(names));
     set_list(p, "species_keypoints", kpts);
     set_list(p, "species_crop", crop);
+    // 稀疏槽位下标（可选键；历史 spec 不写 = 全部 -1 顺序分配）。
+    bool any_slot = false;
+    for (auto s : slots) {
+        if (s >= 0) any_slot = true;
+    }
+    if (any_slot) set_list(p, "species_slots", slots);
     set_str(p, "task_outputs", join_strings(spec.outputs));
     return mylib::result<Params>::success(std::move(p));
 }
@@ -275,15 +331,17 @@ mylib::result<HeadSpec> head_spec_from_params(const Params& params) {
     s.class_species = class_species;
     auto names = get_str(params, "species_names", "", false);
     if (!names.ok()) return mylib::result<HeadSpec>::failure(names.error(), names.message());
-    std::vector<std::int64_t> kpts, crop;
+    std::vector<std::int64_t> kpts, crop, slots;
     get_int_list(params, "species_keypoints", kpts);
     get_int_list(params, "species_crop", crop);
+    get_int_list(params, "species_slots", slots);
     const auto name_list = split_strings(names.value());
     for (std::size_t i = 0; i < name_list.size(); ++i) {
         SpeciesKpt sp;
         sp.name = name_list[i];
         sp.keypoints = i < kpts.size() ? kpts[i] : 0;
         sp.crop = i < crop.size() ? (crop[i] != 0) : false;
+        sp.slot = i < slots.size() ? slots[i] : -1;
         s.species.push_back(std::move(sp));
     }
     auto outs = get_str(params, "task_outputs", "", false);
@@ -434,6 +492,26 @@ mylib::result<void> apply_task_head_specs(Ir& ir) {
                             "（3K=" + std::to_string(declared) +
                             "）不一致：配置不得改写图结构事实");
                 }
+                // vis 输出已折叠 sigmoid（decode_folded=true）⇒ 训练损失在 logit 空间
+                // 求导（p-v），pose_head 反向对 vis 通道直通梯度（不再乘 v(1-v)）。两者
+                // 成对写入：compile_train 依据同一 decode_folded 事实给损失节点写
+                // kpt_vis_is_probability=1。只在训练任务 head spec 注入时落盘。
+                bool folded = false;
+                if (auto fit = branch->params.find("decode_folded");
+                    fit != branch->params.end()) {
+                    if (const auto* bv = std::get_if<bool>(&fit->second)) {
+                        folded = *bv;
+                    } else if (const auto* iv = std::get_if<std::int64_t>(&fit->second)) {
+                        folded = (*iv != 0);
+                    }
+                }
+                if (!folded) {
+                    return mylib::result<void>::failure(
+                        mylib::error_code::invalid_argument,
+                        "V3T1005 task \"" + task.name + "\" 的 pose_head 分支 decode_folded"
+                        " 必须为 true（vis 概率口径与训练损失成对）");
+                }
+                set_int(branch->params, "kpt_vis_grad_logit_space", 1);
             }
             // 布局事实（两种分支共用）：kpt_channels 是**契约键**（pose_head 的
             // params_schema 也登记了它），其余四项是任务级通道布局，postprocess/loss

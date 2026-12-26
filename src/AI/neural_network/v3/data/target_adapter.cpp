@@ -32,7 +32,8 @@ mylib::result<SlotLayout> slot_layout_from_head_spec(const HeadSpec& spec) {
     out.class_kpt_channels.assign(static_cast<std::size_t>(spec.num_classes), 0);
     out.class_kpt_offset.assign(static_cast<std::size_t>(spec.num_classes), -1);
 
-    // 物种自洽（与 T5 同口径）：作物不得有关键点，关键点数不得为负
+    // 物种自洽（与 T5 同口径）：作物不得有关键点，关键点数不得为负；显式槽位物种
+    // 每个 slot 恰好 1 个关键点（稀疏槽位口径，与 derive_head_layout 一致）。
     for (const SpeciesKpt& sp : spec.species) {
         if (sp.crop && sp.keypoints != 0) {
             return mylib::result<SlotLayout>::failure(
@@ -45,11 +46,38 @@ mylib::result<SlotLayout> slot_layout_from_head_spec(const HeadSpec& spec) {
                 mylib::error_code::invalid_argument,
                 "V3T1003 物种 \"" + sp.name + "\" 关键点数非法");
         }
+        if (sp.slot < -1) {
+            return mylib::result<SlotLayout>::failure(
+                mylib::error_code::invalid_argument,
+                "V3T1003 物种 \"" + sp.name + "\" 显式 slot 非法");
+        }
+        if (sp.slot >= 0 && sp.keypoints != 1) {
+            return mylib::result<SlotLayout>::failure(
+                mylib::error_code::invalid_argument,
+                "V3T1003 物种 \"" + sp.name + "\" 声明了显式 slot 但关键点数 != 1");
+        }
     }
 
     std::vector<std::int64_t> species_base(spec.species.size(), -1);
     std::int64_t next = 0;
     std::int64_t max_k = 0;
+    // ① 显式 slot 物种：base = slot（未占用 slot 保留 padding），计入总槽位跨度。
+    for (std::size_t s = 0; s < spec.species.size(); ++s) {
+        const SpeciesKpt& sp = spec.species[s];
+        if (sp.crop || sp.keypoints == 0 || sp.slot < 0) continue;
+        for (std::size_t t = 0; t < s; ++t) {
+            if (spec.species[t].slot == sp.slot && !spec.species[t].crop &&
+                spec.species[t].keypoints > 0) {
+                return mylib::result<SlotLayout>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3T1003 slot " + std::to_string(sp.slot) + " 被多个物种占用");
+            }
+        }
+        species_base[s] = sp.slot;
+        next = std::max(next, sp.slot + sp.keypoints);
+        max_k = std::max(max_k, sp.keypoints);
+    }
+    // ② 历史顺序物种（slot<0）：按类别引用顺序累加 base（既有口径）。
     for (std::int64_t c = 0; c < spec.num_classes; ++c) {
         const std::size_t ci = static_cast<std::size_t>(c);
         const std::int64_t sidx = spec.class_species[ci];
@@ -62,14 +90,22 @@ mylib::result<SlotLayout> slot_layout_from_head_spec(const HeadSpec& spec) {
                     std::to_string(spec.species.size()) + "）");
         }
         const SpeciesKpt& sp = spec.species[static_cast<std::size_t>(sidx)];
-        if (sp.crop || sp.keypoints == 0) continue;  // 结构上 0 通道
-
+        if (sp.crop || sp.keypoints == 0 || sp.slot >= 0) continue;
         const std::size_t si = static_cast<std::size_t>(sidx);
         if (species_base[si] < 0) {
             species_base[si] = next;
             next += sp.keypoints;
             max_k = std::max(max_k, sp.keypoints);
         }
+    }
+    for (std::int64_t c = 0; c < spec.num_classes; ++c) {
+        const std::size_t ci = static_cast<std::size_t>(c);
+        const std::int64_t sidx = spec.class_species[ci];
+        if (sidx < 0 || static_cast<std::size_t>(sidx) >= spec.species.size()) continue;
+        const SpeciesKpt& sp = spec.species[static_cast<std::size_t>(sidx)];
+        if (sp.crop || sp.keypoints == 0) continue;
+        const std::size_t si = static_cast<std::size_t>(sidx);
+        if (species_base[si] < 0) continue;
         out.class_slot_base[ci] = species_base[si];
         out.class_slot_count[ci] = sp.keypoints;
         out.class_kpt_channels[ci] = 3 * sp.keypoints;

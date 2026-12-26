@@ -188,19 +188,24 @@ void validate_v5(const dataset& data, validation_report& report) {
     const auto& cats = category_index(data);
     for (const auto& ann : data.annotations) {
         const auto& kps = ann.keypoints;
-        if (kps.empty()) {
-            continue;
-        }
-        if (kps.size() % 3 != 0) {
+        if (!kps.empty() && kps.size() % 3 != 0) {
             add_issue(report, rule_id::v5, "keypoints 长度不是 3 的倍数");
             continue;
         }
         auto it = cats.find(ann.category_id);
-        if (it != cats.end() && !it->second->keypoints.empty()) {
+        const bool declared =
+            it != cats.end() && !it->second->keypoints.empty();
+        if (declared) {
+            // 类别声明了 keypoints：长度必须精确 == 3*槽位数（空数组/缺省也报，
+            // 不能靠空数组跳过判绿）。
             const std::size_t expected = 3 * it->second->keypoints.size();
             if (kps.size() != expected) {
                 add_issue(report, rule_id::v5, "keypoints 长度与类别槽位数不符");
             }
+        } else if (!kps.empty() && count_positive(kps) > 0) {
+            // 类别未声明 keypoints：keypoints 缺省或全零占位（文件2 式占位容忍）。
+            add_issue(report, rule_id::v5,
+                      "类别未声明 keypoints 但存在 v>0 的所属关键点（keypoints 必须缺省或全零）");
         }
     }
 }
@@ -208,9 +213,6 @@ void validate_v5(const dataset& data, validation_report& report) {
 void validate_v6(const dataset& data, validation_report& report) {
     const auto& cats = category_index(data);
     for (const auto& ann : data.annotations) {
-        if (ann.keypoints.empty()) {
-            continue;
-        }
         if (effective_protect(ann, data)) {
             continue;
         }
@@ -218,6 +220,9 @@ void validate_v6(const dataset& data, validation_report& report) {
         if (it == cats.end() || it->second->keypoints.empty()) {
             continue;
         }
+        // V6 文本：effective_protect=false 且类别声明了 keypoints 的 annotation，
+        // v>0 恰为 1。缺省/空 keypoints 的 v>0 数为 0 ⇒ 同样报 V6（不得用空数组
+        // 跳过判绿）。
         const std::size_t positive = count_positive(ann.keypoints);
         if (positive > 1) {
             add_issue(report, rule_id::v6, "所属关键点 v>0 数量超过 1");

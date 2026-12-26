@@ -251,9 +251,9 @@ set(MYLIB_MODULES_ADVANCED
     rhi_vulkan
     engine
     UI
-    ui_core
-    ui_sdl2
-    ui_rhi
+    UI/core
+    UI/sdl2
+    UI/rhi
 )
 
 # 第五层：模块加载器

@@ -537,7 +537,9 @@ int main(int argc, char** argv) {
     std::vector<std::string> flat_keys;
     for (const auto& k : registry_keys) flat_keys.push_back(k);
     // T9 修复轮：键数核对口径 = 注册表键集 − 非 GPU 对拍排除集（kNonGpuParityKeys，
-    // 语义 = CPU-only、阶段 1 无 GPU 入口，现为 pose_head）== kGpuParityKeys（13 键）。
+    // 语义 = 不适用本通用单输入算子对拍夹具的三输入复合头，现为 pose_head；T2 起
+    // pose_head 已有 GPU 入口，其 CPU↔GPU 对拍在 test_v3_pose_train 的 pose_decode 用例）
+    // == kGpuParityKeys（13 键）。
     const std::set<std::string> reg_set(flat_keys.begin(), flat_keys.end());
     const std::set<std::string> excl_set = t10_parity::non_gpu_parity_key_set();
     const std::set<std::string> reg_subset = t10_parity::gpu_parity_subset(reg_set);

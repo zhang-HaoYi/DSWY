@@ -311,6 +311,42 @@ TuiKeyResult tui_overlay_handle_key(int key);
 /// 覆盖层绘制（居中面板叠在整屏之上；打开才画，顺带钳制滚动并刷新行数）
 void tui_overlay_draw(ui::terminal::canvas& cvs, int width, int height);
 
+/// 模型库双击弹窗的确认动作（none = 尚未确认）
+enum class TuiModelActionChoice { none, load, apply_to_chat, back };
+
+/// 模型库双击模型后的三选一弹窗状态
+struct TuiModelActionPopup {
+    bool open_ = false;
+    std::string model_;
+    int selected_ = 0;                                  ///< 0=加载 1=应用于对话 2=返回
+    TuiModelActionChoice confirmed_ = TuiModelActionChoice::none;
+};
+
+/// 弹窗状态入口（函数内静态单例，供主循环与测试读写）
+TuiModelActionPopup& tui_model_action_popup();
+
+/// 打开模型操作弹窗（选项1：加载 / 选项2：应用于对话 / 选项3：返回）
+void tui_model_action_open(const std::string& model);
+
+/// 关闭弹窗（不清 model_）
+void tui_model_action_close();
+
+/// 弹窗按键入口（打开时消费全部按键；Ctrl+C 恒由主循环先判退出）
+TuiKeyResult tui_model_action_handle_key(int key);
+
+/// 弹窗鼠标入口（点击选项确认，点击面板外返回；返回是否消费）
+bool tui_model_action_handle_mouse(const ui::terminal::terminal_mouse_event& mouse,
+                                   int width, int height);
+
+/// 取走并清空一次确认动作（供主循环执行加载/切页）
+TuiModelActionChoice tui_model_action_take_confirm();
+
+/// 弹窗绘制（居中面板叠在整屏之上；仅打开时画）
+void tui_model_action_draw(ui::terminal::canvas& cvs, int width, int height);
+
+/// 切页并同步导航高亮与焦点（供模型库「应用于对话」跳转）
+void tui_switch_page(TuiPageId page);
+
 /// 查询：当前页（测试与状态展示用）
 TuiPageId tui_current_page();
 

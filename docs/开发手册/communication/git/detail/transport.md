@@ -72,8 +72,8 @@ GitResult<void> normalize(const std::string& operation, const ExecResult& value)
 
 | 函数 | 规则（与实现一致） |
 |---|---|
-| `make_clone_argv` | 校验 url/destination 非空且无控制字符、branch 无控制字符（空/控制字符 → invalid_argument）；产出 `clone [--bare] [--branch <名>] -- <url> <dest>`——位置参数前插 `--`，防以 `-` 开头的地址/目录被当成选项 |
-| `make_pull_argv` | 校验 repo_dir 非空且无控制字符；产出 `-C <dir> pull [--ff-only]` |
+| `make_clone_argv` | 校验 url/destination 非空且无控制字符、branch 无控制字符（空/控制字符 → invalid_argument）；产出 `clone [--progress] [--bare] [--branch <名>] -- <url> <dest>`——有 `on_progress` 回调时强制 `--progress`（git 默认只在 stderr 为 TTY 时输出进度，ProcessPipe 是非 TTY 管道），位置参数前插 `--` 防以 `-` 开头的地址/目录被当成选项 |
+| `make_pull_argv` | 校验 repo_dir 非空且无控制字符；产出 `-C <dir> pull [--progress] [--ff-only]`；有 `on_progress` 时同样强制 `--progress` |
 | `make_version_argv` | 产出 `--version` |
 | `normalize(operation, value)` | timed_out → `timeout`；exit_code != 0 → `nonzero_exit`（摘要取 stderr，空取 stdout，再空「无输出」，截断 1 KiB）；否则 success |
 

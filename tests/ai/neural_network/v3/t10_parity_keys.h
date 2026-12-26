@@ -34,9 +34,13 @@ inline constexpr const char* kGpuParityKeys[] = {
 inline constexpr std::size_t kGpuParityKeyCount =
     sizeof(kGpuParityKeys) / sizeof(kGpuParityKeys[0]);
 
-// 非 GPU 对拍算子排除集（T9 修复轮）：注册表中存在、但不参与 GPU 对拍的算子键。
-// 语义 = CPU-only、阶段 1 无 GPU 入口（pose_head 由 T3 登记进注册表后 operator_keys()
-// 为 14 键，其 GPU 入口属阶段 2 提速范围）。键集三方交叉核对的口径为：
+// 非本对拍清单排除集（T9 修复轮；T2 修复轮更新语义）：注册表中存在、但不参与本
+// 通用单输入算子对拍清单（kGpuParityKeys，probe/ops/fp16 共用）的算子键。
+// 语义 = 不适用本清单的构造夹具（pose_head 是三输入复合头，无法套用单输入/单输出的
+// 通用算子对拍夹具），不是「CPU-only」——T2 起 pose_head 已有 GPU 前向与反向入口，
+// 其 CPU↔GPU 数值容差对拍与回退计数在 tests/ai/neural_network/v3/test_v3_pose_train.cpp
+// 的 pose_decode_gpu_cpu_parity_fp32_fp16 / gpu_backward_failure_cpu_fallback 覆盖。
+// 键集三方交叉核对的口径为：
 //   注册表键集 − 本排除集 == kGpuParityKeys（GPU 对拍子集）。
 inline constexpr const char* kNonGpuParityKeys[] = {"pose_head"};
 

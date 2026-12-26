@@ -6,7 +6,8 @@
 //   侧的接线，训练语义全部落在库侧 v3::train::Trainer（配置 -> IR -> train 计划 ->
 //   TrainSession + LossBridge），本文件只做「配置映射 + 产物落盘」。
 // - 产物（T2 落盘对齐 v1，去掉 _config.json）：<name>.onnx + <name>_best.onnx +
-//   <name>_final.onnx 快照、class_name.txt（与 v1 同格式：逐行类名）、
+//   <name>_final.onnx 快照、class_name.txt（与 v1 同口径：T3 起经库侧
+//   class_entries 写扩展条目格式，无关键点元数据时为旧纯类名逐行格式）、
 //   validation/epoch_N/val_epoch_N.png 每轮验证拼图、visualization/ 曲线
 //   （loss/lr/pr/f1 的 csv+png）与混淆矩阵与 summary.png；全部由库侧
 //   v3::train::Artifacts 落盘（本文件只做配置映射与目录定位），测试
@@ -36,6 +37,8 @@
 
 #include "AI/neural_network/config/yolov8_presets.h"
 #include "AI/neural_network/core/config.h"
+#include "AI/neural_network/models/class_entries.h"
+#include "AI/neural_network/models/class_entries_dataset.h"
 #include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/registry/dataset_registry.h"
 #include "AI/neural_network/v3/compile/lower.h"
@@ -172,20 +175,21 @@ v3train::TrainOptions map_train_options(const TrainAppConfig& app_cfg,
     return cfg;
 }
 
-// 类别名清单（与 v1 训练体同格式：每行一个，按 class id 升序）
-void write_class_names(const std::string& dir, const std::vector<std::string>& names) {
-    if (names.empty()) {
+// 类别条目清单（与 v1 训练体同口径：T3 起共用库侧 class_entries 构造与序列化；
+// 有关键点元数据的 DSWY 数据集写扩展格式，其余保持旧纯类名逐行格式）
+void write_class_names(const std::string& dir, const data::Dataset& dataset) {
+    const ClassEntries entries = class_entries_from_dataset(dataset);
+    if (entries.entries.empty()) {
         LOG_WARN("[v3] 数据集未提供类别名元数据，跳过写出 class_name.txt");
         return;
     }
     const std::string path = dir + "/class_name.txt";
-    std::ofstream ofs(path, std::ios::trunc | std::ios::binary);
-    if (!ofs.is_open()) {
-        LOG_WARN("[v3] 类别名写出失败（无法打开）: {}", path);
+    auto write_r = save_class_entries_file(path, entries);
+    if (!write_r.ok()) {
+        LOG_WARN("[v3] 类别名写出失败: {}", write_r.message());
         return;
     }
-    for (const auto& n : names) ofs << n << "\n";
-    LOG_INFO("[v3] 类别名已写出: {} ({} 类)", path, names.size());
+    LOG_INFO("[v3] 类别名已写出: {} ({} 类)", path, entries.entries.size());
 }
 
 }  // namespace
@@ -244,7 +248,7 @@ void run_training_v3(TrainAppConfig& app_cfg) {
     }
     LOG_INFO("[v3] 产物目录: {}", out_dir);
 
-    write_class_names(out_dir, dataset.value()->class_names());
+    write_class_names(out_dir, *dataset.value());
 
     // 训练配置与训练器装配
     const v3train::TrainOptions train_cfg = map_train_options(app_cfg, out_dir, device);

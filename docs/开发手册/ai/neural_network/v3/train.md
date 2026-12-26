@@ -19,6 +19,7 @@
 - [8. 错误码](#8-错误码)
 - [9. 测试与取证](#9-测试与取证)
 - [10. 范围与边界](#10-范围与边界)
+- [14. T2：pose（det+kpt）训练链接入](#14-t2posedetkpt训练链接入2026-12-26)
 
 ## 1. 模块定位
 
@@ -87,7 +88,7 @@ C11 的判据是**断言**：`dump_json(ir)` 全文不得出现 `"mode"` / `"fus
 | `det.dfl` | 每正样本每边 `reg_max` 个 bin 的 softmax 交叉熵（软标签） | `p_b − q_b` |
 | `det.box` | DFL 期望值 `e = Σ p_b·b` 与目标距离的平滑 L1（beta=1） | 经 softmax 雅可比 `p_b(b−e)` |
 | `kpt.pose` | 类条件 gather 后逐点 (x,y) 平滑 L1，按 `vis∈{0,1}` 加权 | `vis·∂smooth_l1` |
-| `kpt.vis` | `vis_logit` 与 0/1 的 BCE（存在性项） | `σ(v) − vis` |
+| `kpt.vis` | 存在性 BCE，两种 vis 口径：`kpt_vis_is_probability=false` 时预测是 `vis_logit`（梯度 `σ(z)−vis`）；true 时预测是 pose_head 概率 p（损失值用夹紧 p 防 log(0)，梯度按 logit 空间 `p−vis`，与 pose_head 的 `kpt_vis_grad_logit_space` 直通模式成对） | 对应上述两种口径 |
 
 det 三项按 `max(1, positives)` 归一并同时归一其梯度（与 v8「按正样本数归一」同口径）；
 kpt 两项按关键点实例数归一。
@@ -101,7 +102,7 @@ kpt 两项按关键点实例数归一。
 | 张量 | 布局 |
 |---|---|
 | det 预测 | `[A, nc + 4*reg_max]`（前 nc 通道 = cls logits；余下每边 `reg_max` 个 DFL logits） |
-| kpt 预测 | `[A, kpt_channels]`，按 `class_kpt_offset[c]` gather，每点 `(x, y, vis_logit)` |
+| kpt 预测 | `[A, kpt_channels]`，按 `class_kpt_offset[c]` gather（稀疏槽位：每个类只用自己的 3 通道起点），每点 `(x, y, vis)`；vis 是 logit（默认）或已 sigmoid 概率（`kpt_vis_is_probability=true`，pose_head `decode_folded=true`） |
 | det 目标 | `obj[A]` / `cls[A*nc]` one-hot / `dist[A*4]` (l,t,r,b) / `dfl[A*4*reg_max]` 软标签 |
 | kpt 目标 | `cls[A]` / `has[A]` / `xy[A*2*max_k]` / `vis[A*max_k] ∈ {0,1}` |
 
@@ -811,7 +812,7 @@ conv2d 下采样链 + `detect_head`（`in_channels_list {8,8,8}`、`strides {4,8
 | 结构来源 | 装配期在 `compile_train` 之前留存的同一份 IR（`export_ir_`）：已含 det 任务 head spec 与图输入形状 `{1,3,img,img}`；`lower_json_config` 已 canonicalize，导出端再 canonicalize 一次（幂等） |
 | 权重来源 | 训练计划的算子表（只取前向节点，损失节点没有算子实例也不进产物图）：`parameters()` 按算子原序，复合算子内部的 BN running 统计按递归出现序另存（与 `frontend.h` 的 `NodeWeights` 契约同源） |
 | 调用方填项 | `OnnxExportOptions::input_dims`（按训练画布，含 batch 维）/ `rule_set_version` / `bitmap_version` / `bitmap_hash`：都取编译结果，本类不编造 |
-| 产物 | 单个 `.onnx`（标准域，自定义域节点恒 0）；**不含 `_config.json`**（v3 弃用），`class_name.txt` 由调用方按 `dataset.class_names()` 落盘 |
+| 产物 | 单个 `.onnx`（标准域，自定义域节点恒 0）；**不含 `_config.json`**（v3 弃用），`class_name.txt` 由调用方按 `class_entries_from_dataset(dataset)` + `save_class_entries_file` 落盘（T3：DSWY 写扩展条目格式，其余纯类名；见 [../models/class_entries.md](../models/class_entries.md)） |
 | 错误码 | `V3TR1027`（见 §13.7），底层 `V3C*` 消息带在括号里 |
 
 取证：`tests/ai/neural_network/v3/test_trainer_onnx_export.cpp`（2 用例，注册 CTest
@@ -833,7 +834,7 @@ class_name.txt」，全部产物写盘落在库侧 `v3::train::Artifacts`
 
 | 产物 | 生成时机 | 数据来源 |
 |------|----------|----------|
-| `class_name.txt` | 训练前（demo 写出） | `dataset.class_names()` 逐行 |
+| `class_name.txt` | 训练前（demo 写出） | 库侧 `class_entries_from_dataset` + `save_class_entries_file`：DSWY 取 `DswyDataset::meta()`（类别名/保护/槽位/kpt_shape）写扩展条目格式；其余数据集按 `dataset.class_names()` 写旧纯类名逐行 |
 | `<name>.onnx` | `Artifacts::finalize` | `Trainer::save_onnx`（同 §13.9） |
 | `<name>_best.onnx` | 每轮 `on_epoch`，metric 创新低时覆盖 | best 判定与 v1 dag_trainer.cpp:2719-2721 同口径：本轮取得 val_loss 只看 val_loss，未触发 val / val 集为空回退训练 avg_loss；首轮恒导出 |
 | `<name>_final.onnx` | `finalize`（收尾一次） | 同 `save_onnx`，与训练中的 _best 快照区分（v1 dag_trainer.cpp:2927-2936 同语义） |
@@ -2773,3 +2774,40 @@ RTX 5060 Laptop 8GB（驱动 32.0.16.2140）；每次读数前后检查 cmake/MS
 
 **审计与遗留**：`src/AI/neural_network/v3` 内 `host_data()` 引用仅 3 处（本次全部接管），无其他消费者依赖下载后 `host_data_` 自动有值；`Tensor` 可 move（未改 core/tensor.h）。本次未触碰 RHI/着色器/算子数值/v1/数据集/优化器/D3/D4；未 git 写操作、未 finalize/commit。遗留：E1 复跑已做（见上，新 exe 中位 94.696 ms/图，窗口非严格清洁）；Vulkan/debug 直写路径仅代码审计无运行时用例；§13.26 其余未完成项（slice_dim0 视图化、入口④借用等）不变。
 
+
+## 14. T2：pose（det+kpt）训练链接入（2026-12-26）
+
+**D8 探针结论**：pose 预设经 lower_json_config 后 pose_head 仍是单个复合算子节点（三输入，op_key=pose_head；detect_head 另成节点），训练计划 38 前向节点 + 2 损失节点（loss_det / loss_kpt）。因此按「含复合算子」分支补 CPU backward + GPU 前/反向；IR 未拆分标准算子序列。
+
+**任务声明（trainer.cpp）**：
+
+| 项 | 口径 |
+|---|---|
+| 识别 | resolved 配置含 pose_head 时声明 det + kpt 两个任务（ir.tasks），二者都声明 loss，过 train_plan 入口 |
+| kpt head spec | kind=kpt、branch_node=pose_head 节点名、num_classes=nc、reg_max 同 det、strides/branch_depth 取 pose_head params；稀疏槽位表示：species 为每个全局 slot 一个单点物种（keypoints=1、slot=s、crop=false，共 K 个），class_species[c]=keypoint_slot 当且仅当「该类别非 protected 且元数据给出 [0,K) 槽位」，否则 -1；派生 class_kpt_offset=[-1,3,6,-1,-1]、class_kpt_channels=[0,3,3,0,0]、kpt_channels=3K=9、max_k=1 |
+| 元数据来源 | DswyDataset::meta()：info.kpt_shape、categories[].protected、info.keypoint_slot_by_category；数据集不是 DswyDataset / kpt_shape 与图声明不一致 ⇒ V3TR1020 确定性失败 |
+| 输出 | pose_head output_00 必须在 ir.outputs；计划输出下标以 plan.outputs 为权威 |
+
+注意（T2 修复轮）：旧表示「一个 K=3 物种 + 多类共享」会让 class 1/2 都占 offset=0/channels=9、解码只读 slot0 且绕过每类独占 slot 校验；现改为按 DSWY 槽位语义的稀疏分配：class 1（细长叶）offset=3/channels=3（slot1）、class 2（针状叶）offset=6/channels=3（slot2），其余类 channels=0（class 0 辣椒苗保护、class 3/4 无槽位），未占用 slot0 保留为 padding，kpt_channels 仍 9。schema（KptSchemaConfig）同步允许稀疏 offset/未占用 slot、保留每类独占 slot 与多关键点物种拒绝；decode/HeadBinding 的 slot 由 kpt_channel/3 取真实槽位。
+
+**损失与目标（kpt 走 v3/loss，v1 Yolov8Loss 仍只做 det）**：
+
+- Trainer::init 把 config.loss.params 转成 TrainOptions.loss_params（调用方显式 loss_params 覆盖），经 compile_train 合并进 loss 节点；loss_pose=12.0 / loss_vis=1.0 与 apply_loss_params 一致。
+- LossSpec 的 kpt_vis_is_probability（默认 false）进 plan：compile_train 依据 pose_head.decode_folded 图事实派生，loss_spec_to_params 仅在 true 时写入节点参数（进 plan_hash，无 kpt/非概率计划 hash 稳定）；Trainer、TrainRunner 与直接消费 plan 的路径共用。true 时 vis 是概率，不得二次 sigmoid；损失值用夹紧 p 的 BCE（防 log(0)/NaN），梯度按 logit 空间给出 `p−v`（不再除以 p(1-p)、无 clamp 失真），与 pose_head 的 `kpt_vis_grad_logit_space` 直通模式成对 ⇒ 复合梯度恒 `p−v`（fp32/fp16、p=0/1 亦然）；x/y 仍为已解码 letterbox 像素的 smooth L1。
+- LossSpec::kpt_channels() 改为 max(class_kpt_offset+class_kpt_channels)（raw 通道跨度）；共享同一物种的多个类不再被求和成 2 倍通道。
+- KptTarget 类内压缩：目标行 [N,5] 的 class+ltrb 归一化坐标 → 中心点按各尺度网格落 anchor（预测张量 anchor 布局 [A,kpt_channels] 与 pose_head 输出 [1,kpt_channels,A] 由 Trainer/TrainRunner 互转）；每框只填本类自己的槽位（slot=class_kpt_offset/3 起 pts 个点），目标按类内点序 j=0..pts-1 存放（max_k=最大类内点数=1），slot0 等未占用/他类槽位不进目标。关键点按 DswyKeypoint.slot 取 letterbox 像素（scale=img_size/max(w,h)、居中 padding，与 DetectDataset 同式），vis=1 当且仅当 DSWY v>0（v=1 遮挡与 v=2 准确都按存在权重 1.0 参与，不做 1<->2 翻转；v=1/v=2 同权为设计口径，改权重需另行裁定）；v=0 坐标保持 0；保护类与无槽位类不参与；无关键点标注的框整框跳过。validate_val 独立 val_ds 时按 val 数据集自身 DswyDataset 元数据取关键点（非 DswyDataset 在 init 确定性拒绝）。TrainRunner 按运行期张量形状识别 pose_head 的 [1,kc,A] 通道主序并转置。
+- Trainer 逐样本：det 损失走 LossBridge（v1 Yolov8Loss），kpt 损失走 v3::loss::compute_loss（spec.has_det=false）；把 det 与 kpt 的 dPred 分别注入 det_value / kpt_value，再一次性 backward。批化节拍同样逐样本算 loss、栈化注入。验证 evaluate_val 把 det+kpt 之和作为样本损失。
+
+**EpochStats** 新增 kpt_pose_loss / kpt_vis_loss（未加权样本均值）与 kpt_positive_anchors（本轮累计正 anchor 数）；日志在 has_kpt 时追加 kpt_pose / kpt_vis / kpt_pos_anchors。
+
+**GPU**：PoseHeadOperator 继承 gpu::GpuOperator，supports_gpu()=true；lower.cpp 的 gpu_capable_key 加 pose_head（gpu_backends={"dx12"}）。forward_multi_device = 逐尺度子链 forward_device + pose_decode 着色器；backward_gpu_multi_tensor = pose_decode_bwd（14 槽 push_constants，末槽 vis_logit_grad）+ 逐尺度逆序 backward_gpu_tensor；Prologue/Epilogue/sync 钩子递归下沉。GPU 前向成功清空 cached_raw_；GPU 反向失败回退 CPU 前，sync_cpu_backward_cache_from_gpu 从 cached_raw_gpu_ 下载重建 cached_raw_（含形状缓存）并递归同步子算子缓存。train_session 与 gpu_executor 的「不进 CPU 镜像」白名单加 pose_head。**pose 默认 loss scale**：autocast 且未显式给合法 loss_scale_init 时用安全默认 4（默认 2^16 会使 kpt 权重 12 的梯度在 fp16 缓冲溢出丢步），默认路径 skipped_steps=0。
+
+**测试**：
+
+| 测试 | 结果 |
+|---|---|
+| tests/ai/neural_network/v3/test_v3_pose_train.cpp | D8 探针、compile_train kpt 入口（稀疏布局 offset/channels 与 max_k=1、loss 节点参数 kpt_vis_is_probability=1）、kpt 损失梯度对拍（两种 vis 口径：logit 口径扰动值、概率口径按 logit z 扰动验证 p-v）、vis 概率边界对拍（p=0/1/fp16 量化边界无 NaN，梯度恒 p-v）、真实数据 e2e（20 轮，先经 dswy_validator 全量校验，loss 趋势与 kpt 指标、nan_grad_count=0、同 seed 位级一致）、TrainRunner pose plan（vis 值梯度=p-1）、DX12 归因、pose_decode CPU↔GPU fp32/fp16 对拍、GPU 反向失败 CPU 回退（回退计数 + 梯度与纯 CPU 一致） |
+| tests/ai/neural_network/operators/test_pose_head_train.cpp | CPU backward_multi 参数+三尺度输入梯度中心差分对拍；vis logit 空间直通模式的 logit 读出对拍 |
+| tests/parser/test_dswy_chili_dataset.cpp | 辣椒苗数据集 V5-V8 全绿（130 标注；id=71 已按 V6 删除）、保护类与槽位口径断言、声明 slot 的类别缺省/空 keypoints 报 V5/V6 |
+
+**数据修正（以 DSWY 协议为准，修前→修后）**：① 辣椒苗 category 1 加 protected=true、移除 keypoints 与 num_keypoints=3→0；info.keypoint_slot_by_category["1"]=null；② 校验器严格化：V5 对声明 keypoints 的类别要求长度精确 ==3*槽位数（空/缺省也报）、类别未声明时不得有 v>0 点；V6 对非保护且声明 keypoints 的 annotation 要求 v>0 恰为 1（空/缺省记 0 ⇒ 报 V6，不再空数组跳过判绿）。据此细长叶（category 2）唯一的全零关键点标注 id=71 无合法关键点可补，整条标注删除（不伪造坐标）；标注总数 131→130，13 条正关键点标注与 101 条辣椒苗保护占位不变。e2e 真实 loss 序列存在震荡（epoch1 因分配器首轮兜底与 BN/优化器状态跳高），按验收趋势（末轮 < 首轮）判定。数据集被 .gitignore 的 res/ 忽略无法 git 跟踪（记为遗留风险；修前文件已备份到 %TEMP%）。

@@ -2,7 +2,7 @@
 
 > 模块文件：声明 `include/AI/neural_network/config/yolov8_presets.h`（header-only，全部内容为内联常量字符串，无对应 `.cpp`）
 > 职责：两份拓扑同构的 YOLOv8 预设网络配置 JSON 字面量（官方 yolov8n 参数版与库内窄通道快速版）。
-> 交叉链接：[README.md](../README.md) ｜ 相邻模块：[config_parser.md](./config_parser.md)、[../operators/detect_head_operator.md](../operators/detect_head_operator.md)、[../loss/yolov8_loss.md](../loss/yolov8_loss.md)
+> 交叉链接：[README.md](../README.md) ｜ 相邻模块：[config_parser.md](./config_parser.md)、[../operators/detect_head_operator.md](../operators/detect_head_operator.md)、[../loss/yolov8_loss.md](../loss/yolov8_loss.md)、pose 同族预设 [yolov8_pose_presets.md](./yolov8_pose_presets.md)
 
 - [1. 模块定位](#1-模块定位)
 - [2. 引入方式与依赖](#2-引入方式与依赖)

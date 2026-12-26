@@ -99,6 +99,12 @@ set(AI_NEURAL_NETWORK_SOURCES
     versioning/onnx/standard_exporter.cpp
     # T3：标准算子图反向识别（ultralytics 检测图 → 内部融合 DAG + 权重）
     versioning/onnx/ultralytics_recognizer.cpp
+    # T3：class 条目格式/调色板/数据集构造与 ModelManager 新增读取实现的头源分离
+    #（头文件只留声明/类型，实现落在 src/AI/neural_network/models/）
+    models/class_entries.cpp
+    models/class_entries_dataset.cpp
+    models/class_palette.cpp
+    models/model_manager.cpp
 )
 
 mylib_add_library(

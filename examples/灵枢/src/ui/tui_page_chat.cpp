@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "UI/Terminal/control/text_input.h"
+#include "UI/Terminal/primitives.h"
 #include "UI/Terminal/terminal_ui.h"
 #include "UI/Terminal/text_utils.h"
 #include "commands/runtime_params.h"
@@ -557,6 +558,33 @@ void draw_transcript(ui::terminal::canvas& cvs, TuiChatState& st,
     }
 }
 
+/// 模型导航栏绘制（对话界面ui构型第二列：模型1 / 模型2 / 模型3 …）
+void draw_model_nav(ui::terminal::canvas& cvs, const TuiChatState& st,
+                    const TuiRect& box, bool focused) {
+    if (box.width < 5 || box.height < 4) {
+        return;
+    }
+    ui::terminal::primitives::draw_titled_border(
+        cvs, box, "模型导航栏", ui::terminal::border_style::single, oc::border, oc::bg,
+        focused ? oc::accent : oc::title, oc::bg);
+    const TuiRect inner{box.x + 1, box.y + 1, box.width - 2, box.height - 2};
+    if (st.models_.empty()) {
+        cvs.draw_text_bounded(inner.x, inner.y, inner.width, "（无模型）", oc::dim, oc::bg);
+        return;
+    }
+    for (int i = 0; i < inner.height && i < static_cast<int>(st.models_.size()); ++i) {
+        const bool selected = i == st.model_index_;
+        const ui::terminal::terminal_color fg = selected ? oc::bg : oc::fg;
+        const ui::terminal::terminal_color bg = selected ? (focused ? oc::accent : oc::input_bg)
+                                                         : oc::bg;
+        cvs.draw_rect(inner.x, inner.y + i, inner.width, 1, U' ', fg, bg,
+                      ui::terminal::fill_mode::filled);
+        const std::string line = "模型" + std::to_string(i + 1) + " " +
+                                 st.models_[static_cast<std::size_t>(i)];
+        cvs.draw_text_bounded(inner.x, inner.y + i, inner.width, line, fg, bg);
+    }
+}
+
 /// 页绘制回调（每帧一次，bounds 为页内容区内区）
 void draw_chat_page(ui::terminal::canvas& cvs, const TuiContext& ctx,
                     const TuiRect& bounds, bool focused) {
@@ -570,14 +598,27 @@ void draw_chat_page(ui::terminal::canvas& cvs, const TuiContext& ctx,
     const TuiChatLayout layout = tui_chat_layout(bounds);
     std::lock_guard<std::mutex> lock(st.mutex_);
 
+    if (!layout.model_nav_.is_empty()) {
+        draw_model_nav(cvs, st, layout.model_nav_, focused);
+    }
+    if (!layout.model_info_.is_empty()) {
+        ui::terminal::primitives::draw_titled_border(
+            cvs, layout.model_info_, "模型具体信息", ui::terminal::border_style::single,
+            oc::border, oc::bg, oc::title, oc::bg);
+    }
     draw_header(cvs, st, layout.header_, focused);
+    if (!layout.dialog_.is_empty()) {
+        ui::terminal::primitives::draw_titled_border(
+            cvs, layout.dialog_, "对话框", ui::terminal::border_style::single,
+            oc::border, oc::bg, focused ? oc::accent : oc::title, oc::bg);
+    }
     if (!layout.transcript_.is_empty()) {
         draw_transcript(cvs, st, layout.transcript_);
     }
     if (!layout.input_.is_empty()) {
         ensure_input(st, layout.input_);
         st.input_->render(cvs);
-        const std::string title = "输入（Enter 发送 · Ctrl+V 粘贴）";
+        const std::string title = "输入框（Enter 发送 · Ctrl+V 粘贴）";
         const int max_title = std::max(0, layout.input_.width - 4);
         cvs.draw_text(layout.input_.x + 2, layout.input_.y,
                       ui::terminal::text_utils::truncate_utf8(title, max_title),
@@ -595,6 +636,25 @@ bool chat_page_mouse(const ui::terminal::terminal_mouse_event& mouse,
                         mouse.type == ui::terminal::terminal_mouse_event::kind::double_click);
     const bool move = (mouse.type == ui::terminal::terminal_mouse_event::kind::move);
     const bool wheel = (mouse.type == ui::terminal::terminal_mouse_event::kind::wheel);
+
+    // 模型导航栏：点击/双击选中模型，滚轮上下切换
+    if (!layout.model_nav_.is_empty() &&
+        layout.model_nav_.contains(mouse.x, mouse.y)) {
+        std::lock_guard<std::mutex> lock(st.mutex_);
+        const int count = static_cast<int>(st.models_.size());
+        if (count > 0) {
+            if (wheel) {
+                const int step = mouse.wheel_delta >= 0 ? -1 : 1;
+                st.model_index_ = (st.model_index_ + step + count) % count;
+            } else if (press && mouse.button == 1) {
+                const int row = mouse.y - (layout.model_nav_.y + 1);
+                if (row >= 0 && row < count) {
+                    st.model_index_ = row;
+                }
+            }
+        }
+        return true;
+    }
 
     if (!layout.input_.is_empty() && layout.input_.contains(mouse.x, mouse.y)) {
         if (press && mouse.button == 1) {
@@ -814,25 +874,58 @@ int tui_chat_max_tokens(const std::map<std::string, std::string>& params) {
 
 TuiChatLayout tui_chat_layout(const TuiRect& bounds) {
     TuiChatLayout layout;
-    if (bounds.is_empty()) {
+    if (bounds.is_empty() || bounds.width < 8 || bounds.height < 5) {
         return layout;
     }
-    layout.header_ = TuiRect{bounds.x, bounds.y, bounds.width, 1};
-    const int rest = bounds.height - 1;
-    if (rest <= 0) {
+    // 三栏：左模型导航栏 | 右区（上 模型具体信息 / 中 对话框 / 下 输入框）
+    const ui::terminal::SplitBounds split =
+        ui::terminal::split_bounds(bounds, 0.22f, ui::terminal::split_axis::left_right);
+    layout.model_nav_ = split.first_;
+    const TuiRect& right = split.second_;
+    if (right.width < 6 || right.height < 3) {
         return layout;
     }
-    int y = bounds.y + 1;
-    const int input_height = (rest >= 6) ? 3 : 0;
-    const int transcript_height = rest - input_height;
-    if (transcript_height > 0) {
-        layout.transcript_ = TuiRect{bounds.x, y, bounds.width, transcript_height};
-        y += transcript_height;
+    int info_height = 3;   // 边框 + 1 行模型具体信息 + 边框
+    int input_height = (right.height >= 11) ? 5 : ((right.height >= 7) ? 4 : 0);
+    int dialog_height = right.height - info_height - input_height;
+    if (dialog_height < 3) {
+        info_height = (right.height >= 6) ? 3 : 0;
+        input_height = (right.height - info_height >= 7) ? 4 : 0;
+        dialog_height = right.height - info_height - input_height;
+    }
+    int y = right.y;
+    if (info_height > 0) {
+        layout.model_info_ = TuiRect{right.x, y, right.width, info_height};
+        layout.header_ = TuiRect{right.x + 1, y + 1,
+                                 std::max(0, right.width - 2), info_height - 2};
+        y += info_height;
+    }
+    if (dialog_height > 0) {
+        layout.dialog_ = TuiRect{right.x, y, right.width, dialog_height};
+        layout.transcript_ = TuiRect{right.x + 1, y + 1,
+                                     std::max(0, right.width - 2), dialog_height - 2};
+        y += dialog_height;
     }
     if (input_height > 0) {
-        layout.input_ = TuiRect{bounds.x, y, bounds.width, input_height};
+        layout.input_ = TuiRect{right.x, y, right.width, input_height};
     }
     return layout;
+}
+
+void tui_chat_select_model(const std::string& model) {
+    if (model.empty()) {
+        return;
+    }
+    TuiChatState& st = chat_state();
+    std::lock_guard<std::mutex> lock(st.mutex_);
+    for (std::size_t i = 0; i < st.models_.size(); ++i) {
+        if (st.models_[i] == model) {
+            st.model_index_ = static_cast<int>(i);
+            return;
+        }
+    }
+    st.models_.insert(st.models_.begin(), model);
+    st.model_index_ = 0;
 }
 
 TuiChatKeyAction tui_chat_key_action(int key) {

@@ -59,11 +59,14 @@ struct TuiChatLine {
     TuiChatLineLevel level = TuiChatLineLevel::info;
 };
 
-/// 页面布局（bounds 为页内容区内区，已扣边框）
+/// 页面布局（bounds 为页内容区内区，已扣边框；按对话界面ui构型三栏布置）
 struct TuiChatLayout {
-    ui::terminal::rect header_{};       ///< 1 行：模型与状态
-    ui::terminal::rect transcript_{};   ///< 消息流（滚动区）
-    ui::terminal::rect input_{};        ///< 输入框（3 行，放不下时为零高）
+    ui::terminal::rect model_nav_{};    ///< 模型导航栏（含边框，第二列）
+    ui::terminal::rect model_info_{};   ///< 模型具体信息（含边框，右区顶部）
+    ui::terminal::rect dialog_{};       ///< 对话框（含边框，右区中部）
+    ui::terminal::rect input_{};        ///< 输入框（含边框，右区底部）
+    ui::terminal::rect header_{};       ///< 模型具体信息内区（1 行：模型与状态）
+    ui::terminal::rect transcript_{};   ///< 对话框内区（消息流滚动区）
 };
 
 /// 键位分派（on_key 判定表；ignore 表示不消费，交 tui_route_key 全局兜底）
@@ -119,6 +122,9 @@ TuiChatLayout tui_chat_layout(const ui::terminal::rect& bounds);
 
 /// 键位分派（纯函数，无副作用，直接单测）
 TuiChatKeyAction tui_chat_key_action(int key);
+
+/// 把指定模型设为对话页当前模型（供模型库「应用于对话」调用；已存在则直接选中）
+void tui_chat_select_model(const std::string& model);
 
 /// 只读状态快照（测试与展示用）
 TuiChatViewState tui_chat_view();

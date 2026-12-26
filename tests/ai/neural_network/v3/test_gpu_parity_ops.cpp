@@ -907,8 +907,9 @@ void run_dfl(v3r::Registry& reg) {
 // ── 键清单绑定（修复轮②）：kExpected == probe 键集 == 注册表键集 ────────────
 // kExpected 与 probe 的 kKeys 同源（t10_parity_keys.h）：任何一侧单方面改键名/漏键，
 // 这条绑定核对都会在运行期以 MISMATCH / 差集行暴露，而不是等到人工核对。
-// T9 修复轮：注册表键集先剔除非 GPU 对拍排除集（kNonGpuParityKeys，语义 = CPU-only、
-// 阶段 1 无 GPU 入口，现为 pose_head），再与 kExpected 比对 —— kExpected 的语义是
+// T9 修复轮：注册表键集先剔除非本清单排除集（kNonGpuParityKeys，语义 = 不适用本通用
+// 单输入算子对拍夹具的三输入复合头，现为 pose_head；T2 起 pose_head 已有 GPU 入口，
+// 其 CPU↔GPU 对拍在 test_v3_pose_train 的 pose_decode 对拍用例覆盖），再与 kExpected 比对 —— kExpected 的语义是
 // 「GPU 对拍子集」而非「注册表全集」；排除集内但不在注册表的键另行报 EXCL-MISSING。
 void check_key_binding(const v3r::Registry& reg) {
     const std::set<std::string> probe_set = t10_parity::probe_key_set();

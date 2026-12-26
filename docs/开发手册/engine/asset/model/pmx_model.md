@@ -539,7 +539,7 @@ load_pmx_texture
 **stb 符号隔离口径（`pmx_texture.cpp:27-29`）：** 本 TU 同时 `#define STB_IMAGE_STATIC` +
 `#define STB_IMAGE_IMPLEMENTATION`，`STBIDEF` 退化为 `static` ⇒ stb 实现符号仅本编译单元私有，
 不与其他 stb 实现撞符号。**展开点统计口径（静态验收第 4 项「`STB_IMAGE_IMPLEMENTATION` 展开点仍为
-2 处」的读法）**：该项的「2 处」指**既有链路** `src/CV/io/stb_image.cpp` + `src/ui_rhi/stb_impl.cpp`；
+2 处」的读法）**：该项的「2 处」指**既有链路** `src/CV/io/stb_image.cpp` + `src/UI/rhi/stb_impl.cpp`；
 T9 另在 `src/engine/asset/model/pmx_texture.cpp` 新增 **1 处**（带 `STB_IMAGE_STATIC`，符号 TU 内私有，
 与前两处并存不冲突），**在验收表里按此口径单列说明，不计入该「2 处」**；`tests/**`、`examples/**`
 各自独立目标 TU 的展开同样不计入本口径。本模块不引入 `mylib_CV` 或任何新图像库依赖。

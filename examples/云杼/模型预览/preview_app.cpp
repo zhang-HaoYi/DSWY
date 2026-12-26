@@ -1734,7 +1734,7 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
 
         // ── 逆序释放 rhi 资源（先于关窗；GL 需上下文 current 才能删 GL 对象，母本 P2-3）──
 #ifdef MYLIB_RHI_HAS_OPENGL
-        rhi::opengl::gl_context* gl_ctx = nullptr;
+        rhi::context* gl_ctx = nullptr;
         if (is_gl) {
             auto* gl_ad = dynamic_cast<ui::opengl_window_adapter*>(adapter.get());
             if (gl_ad) gl_ctx = gl_ad->get_gl_context();

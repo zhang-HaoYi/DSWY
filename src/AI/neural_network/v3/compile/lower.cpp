@@ -57,7 +57,8 @@ std::vector<PortSpec> standard_ports() {
 bool gpu_capable_key(const std::string& key) {
     static const char* kGpuKeys[] = {"activation", "batch_norm", "c2f",      "concat",
                                      "conv2d",     "conv_bn_silu", "dense", "detect_head",
-                                     "max_pool2d", "silu",         "sppf",  "upsample"};
+                                     "max_pool2d", "silu",         "sppf",  "upsample",
+                                     "pose_head"};
     for (const char* k : kGpuKeys) {
         if (key == k) return true;
     }
@@ -363,7 +364,8 @@ void ensure_builtin_registered(registry::Registry& reg) {
         // 吸收，与 detect_head 同款 composite 手法）。ports 与 detect_head 同款（标准
         // 端口：input_00 必需 + input_01..11 可选 + output_00 必需；三尺度输入 + 1 输出）。
         // 参数 schema 7 项全部 required（C11-④：执行器要能纯由 IR params 构造自身）。
-        // o.backends={"cpu"}、gpu_backends 留空（阶段 1 无 GPU 入口，N/A 由执行器回退计数）。
+        // T2 起本算子有 GPU 常驻入口（pose_decode 着色器 + 子链 forward_device/backward），
+        // gpu_backends={"dx12"} 由 gpu_capable_key 登记；GPU 失败由执行器按既有通道回退 CPU 并计数。
         // operator 级 snapshot_visible=false：新增算子不得改变既有 det-only 计划的
         // rule_set_version（保住 5 个 plan_hash 台账）；注意它保不住 plan_hash ——
         // pose 图的 IR params 仍进该图自己的 ir_hash/canonical_json，这是预期口径。

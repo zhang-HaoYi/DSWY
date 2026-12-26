@@ -8,7 +8,12 @@
 // - det.dfl：每正样本每边 reg_max 个 bin 的 softmax 交叉熵（软标签来自 target）
 // - det.box：DFL 期望值 e = Σ p_b·b 与目标距离的平滑 L1（beta=1）
 // - kpt.pose：类条件 gather 后逐点 (x,y) 平滑 L1，按 vis 加权
-// - kpt.vis ：vis_logit 与 0/1 的 BCE（存在性项，权重 loss_vis）
+// - kpt.vis ：存在性 BCE（权重 loss_vis），两种 vis 口径：
+//     kpt_vis_is_probability=false：预测第 3 通道是 vis logit，损失内 sigmoid 一次，
+//       梯度 (p-v)；
+//     kpt_vis_is_probability=true：预测是 pose_head decode_folded 的概率 p，损失值用
+//       p 的 BCE（夹紧防 log(0)），梯度按 logit 空间给出 p-v（与 pose_head 的
+//       kpt_vis_grad_logit_space 直通配对 ⇒ 复合梯度恒 p-v，无 clamp/除零失真）。
 // - det 三项按 max(1, positives) 归一（与 v8 的按正样本数归一同口径）
 // - total = Σ w_i · part_i；d_outputs = ∂total/∂(每个输出 value)，形状与预测一致
 
@@ -92,11 +97,16 @@ bool KptTarget::ok() const noexcept {
 }
 
 int LossSpec::kpt_channels() const noexcept {
-    std::int64_t total = 0;
+    // 预测张量的 raw 关键点通道跨度 = max(class_kpt_offset[c] + class_kpt_channels[c])。
+    // 不能对 class_kpt_channels 求和：多个类别可共享同一物种（同一段通道），求和会把
+    // 重叠通道重复计数（如两个类映射同一 K=3 物种 ⇒ 求和 18、实际 raw 通道 9）。
+    std::int64_t end = 0;
     for (std::size_t c = 0; c < class_kpt_channels.size(); ++c) {
-        total += class_kpt_channels[c];
+        if (c >= class_kpt_offset.size()) break;
+        if (class_kpt_channels[c] <= 0 || class_kpt_offset[c] < 0) continue;
+        end = std::max(end, class_kpt_offset[c] + class_kpt_channels[c]);
     }
-    return static_cast<int>(total);
+    return static_cast<int>(end);
 }
 
 std::vector<std::int64_t> LossSpec::kpt_mask_shape() const noexcept {
@@ -147,6 +157,12 @@ bool apply_loss_params(const Params& params, LossSpec& spec) {
     if (get_f64(params, "loss_dfl", d)) spec.weights.dfl = d;
     if (get_f64(params, "loss_pose", d)) spec.weights.pose = d;
     if (get_f64(params, "loss_vis", d)) spec.weights.vis = d;
+    if (auto it = params.find("kpt_vis_is_probability");
+        it != params.end()) {
+        if (const auto* v = std::get_if<std::int64_t>(&it->second)) {
+            spec.kpt_vis_is_probability = (*v != 0);
+        }
+    }
     return true;
 }
 
@@ -182,7 +198,8 @@ mylib::result<LossResult> compute_loss(const LossSpec& spec,
                 mylib::error_code::invalid_argument,
                 "V3L2001 kpt 目标/布局非法（max_k 与 LossSpec 不符或尺寸错误）");
         }
-        if (kpt.anchors != 0 && kpt.anchors != det.anchors) {
+        // 只有 det 与 kpt 同时参与时才要求两边 anchor 数一致（kpt 独立损失节点没有 det 目标）。
+        if (use_det && kpt.anchors != 0 && kpt.anchors != det.anchors) {
             return mylib::result<LossResult>::failure(
                 mylib::error_code::invalid_argument,
                 "V3L2001 kpt 目标 anchor 数 " + std::to_string(kpt.anchors) +
@@ -294,10 +311,23 @@ mylib::result<LossResult> compute_loss(const LossSpec& spec,
             l_pose += v * (lx + ly);
             g_kpt[pidx] = static_cast<float>(g_kpt[pidx] + v * gx * w_pose);
             g_kpt[pidx + 1] = static_cast<float>(g_kpt[pidx + 1] + v * gy * w_pose);
-            // 存在性项：vis_logit vs vis ∈ {0,1}
-            const double pv = sigmoid(kpt_pred[pidx + 2]);
-            l_vis += -(v * std::log(pv + kEps) + (1.0 - v) * std::log(1.0 - pv + kEps));
-            g_kpt[pidx + 2] = static_cast<float>(g_kpt[pidx + 2] + (pv - v) * w_vis);
+            // 存在性项：vis ∈ {0,1}
+            if (spec.kpt_vis_is_probability) {
+                // 预测已是 sigmoid 概率（pose_head decode_folded=true）：不得二次 sigmoid。
+                // 在 logit 空间统一求导：BCE-with-logits 对预激活的梯度恒 p-v。损失值用
+                // 夹紧后的概率防 log(0)/NaN（p=0/1 的极限），梯度直接用 p-v（有界、无除零），
+                // 并依赖 pose_head 的 vis 直通模式（kpt_vis_grad_logit_space）把它送到
+                // 原卷积输出。复合梯度恒 p-v，fp32/fp16 量化 p 下亦然。
+                const double pv = static_cast<double>(kpt_pred[pidx + 2]);
+                const double pc = std::min(std::max(pv, 1e-12), 1.0 - 1e-12);
+                l_vis += -(v * std::log(pc + kEps) + (1.0 - v) * std::log(1.0 - pc + kEps));
+                const double g_vis = pv - v;
+                g_kpt[pidx + 2] = static_cast<float>(g_kpt[pidx + 2] + g_vis * w_vis);
+            } else {
+                const double pv = sigmoid(kpt_pred[pidx + 2]);
+                l_vis += -(v * std::log(pv + kEps) + (1.0 - v) * std::log(1.0 - pv + kEps));
+                g_kpt[pidx + 2] = static_cast<float>(g_kpt[pidx + 2] + (pv - v) * w_vis);
+            }
         }
     }
 

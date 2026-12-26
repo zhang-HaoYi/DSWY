@@ -329,6 +329,17 @@ DEBUG_TEST(git_argv, clone_options) {
     }
 }
 
+DEBUG_TEST(git_argv, clone_with_progress_forces_flag) {
+    CloneOptions options;
+    options.on_progress = [](const std::string&) {};
+    auto argv = make_clone_argv("https://example.com/repo.git", "C:/tmp/dest", options);
+    DEBUG_EXPECT_TRUE(argv.ok());
+    if (argv.ok()) {
+        DEBUG_EXPECT_EQ(join_argv(argv.value()),
+                        std::string("clone|--progress|--|https://example.com/repo.git|C:/tmp/dest"));
+    }
+}
+
 DEBUG_TEST(git_argv, clone_rejects_bad_arguments) {
     auto empty_url = make_clone_argv("", "C:/tmp/dest", {});
     DEBUG_EXPECT_FALSE(empty_url.ok());
@@ -364,6 +375,15 @@ DEBUG_TEST(git_argv, pull_and_version) {
     DEBUG_EXPECT_TRUE(ff_pull.ok());
     if (ff_pull.ok()) {
         DEBUG_EXPECT_EQ(join_argv(ff_pull.value()), std::string("-C|C:/tmp/clone|pull|--ff-only"));
+    }
+
+    PullOptions progress_options;
+    progress_options.on_progress = [](const std::string&) {};
+    auto progress_pull = make_pull_argv("C:/tmp/clone", progress_options);
+    DEBUG_EXPECT_TRUE(progress_pull.ok());
+    if (progress_pull.ok()) {
+        DEBUG_EXPECT_EQ(join_argv(progress_pull.value()),
+                        std::string("-C|C:/tmp/clone|pull|--progress"));
     }
 
     auto empty_dir = make_pull_argv("", {});

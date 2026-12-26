@@ -49,7 +49,6 @@ mylib::result<HeadBinding> make_head_binding(const HeadLayout& layout,
     out.num_classes = layout.num_classes;
     out.kpt_channels = layout.kpt_channels;
     out.classes.resize(nc);
-    std::int64_t slot = 0;
     for (std::size_t c = 0; c < nc; ++c) {
         ClassKptBinding b;
         b.class_id = static_cast<std::int64_t>(c);
@@ -66,7 +65,6 @@ mylib::result<HeadBinding> make_head_binding(const HeadLayout& layout,
             b.kpt_channel = -1;
         } else if (b.kpt_channels > 0) {
             b.has_keypoints = true;
-            b.slot = slot++;
             b.kpt_channel = layout.class_kpt_offset[c];
             if (b.kpt_channel < 0) {
                 return fail("杂草类缺少关键点通道起点: " + b.name);
@@ -75,6 +73,9 @@ mylib::result<HeadBinding> make_head_binding(const HeadLayout& layout,
             if (b.keypoints < 1) {
                 return fail("杂草类的关键点通道数不是 3 的整数倍: " + b.name);
             }
+            // 稀疏槽位口径：类占用哪个全局 slot 由通道起点决定（offset = 3*slot），
+            // 不再按类别遍历顺序重新编号（否则 class 1/2 会读 slot0）。
+            b.slot = b.kpt_channel / 3;
         } else {
             // 无关键点且非作物（例如 class_species == -1 的映射）：按证据记录处理
             b.has_keypoints = false;

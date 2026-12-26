@@ -82,6 +82,8 @@ struct TrainOptions {
     bool autocast = false;
     // 动态 loss scaling（语义对齐 v1 TrainConfig）：仅 autocast 且 GPU 生效；
     // loss_scale_init=0 取默认 2^16，growth_interval=0 取默认 2000。
+    // pose（has_kpt）训练在 Trainer 侧把默认/非法初值替换为安全默认 4（默认 2^16 会
+    // 使 kpt 权重 12 的梯度在 fp16 缓冲溢出丢步）；显式合法值仍按用户配置生效。
     float loss_scale_init = 0.0f;
     int loss_scale_growth_interval = 0;
     // 计划派生结果：由 compile_train 按 optimizer / momentum 算出，执行体只读

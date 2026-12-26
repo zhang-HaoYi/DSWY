@@ -40,20 +40,20 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | builder | 1 | 1 | 1 |
 | common | 1 | 0 | 1 |
 | compute | 3 | 2 | 3 |
-| config | 2 | 1 | 2 |
+| config | 3 | 1 | 3 |
 | core | 13 | 5 | 13 |
 | data | 7 | 7 | 7 |
-| gpu（含 shaders） | 19 | 0 | 18 |
+| gpu（含 shaders） | 20 | 0 | 19 |
 | inference | 7 | 6 | 6 |
 | loss | 1 | 1 | 1 |
-| models | 1 | 0 | 1 |
-| operators | 17 | 17 | 17 |
+| models | 4 | 4 | 4 |
+| operators | 18 | 18 | 18 |
 | registry | 7 | 7 | 7 |
 | runtime | 4 | 4 | 4 |
 | training | 12 | 8 | 12 |
 | versioning | 10 | 9 | 9 |
 | v3（`v3/` 子目录，头文件在 include/AI/neural_network/v3/） | 41 | 39 | 17 |
-| 合计 | 148 | 108 | 121 |
+| 合计 | 154 | 113 | 127 |
 
 > 口径注：`v3` 行按 `include/AI/neural_network/v3/`（41 个 `.h`）与 `src/AI/neural_network/v3/`（39 个 `.cpp`）物理清点，`v3/` 手册 17 页；其余各行沿用原统计。
 
@@ -70,6 +70,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | compute | gpu_path_telemetry | gpu_path_telemetry.h + .cpp | [gpu_path_telemetry.md](./compute/gpu_path_telemetry.md) |
 | config | config_parser | config_parser.h + .cpp | [config_parser.md](./config/config_parser.md) |
 | config | yolov8_presets | yolov8_presets.h | [yolov8_presets.md](./config/yolov8_presets.md) |
+| config | yolov8_pose_presets | yolov8_pose_presets.h | [yolov8_pose_presets.md](./config/yolov8_pose_presets.md) |
 | core | aligned_allocator | aligned_allocator.h | [aligned_allocator.md](./core/aligned_allocator.md) |
 | core | ciou_geometry | ciou_geometry.h | [ciou_geometry.md](./core/ciou_geometry.md) |
 | core | config | config.h | [config.md](./core/config.md) |
@@ -107,6 +108,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | gpu/shaders | fp16_select | fp16_select.h | [fp16_select.md](./gpu/shaders/fp16_select.md) |
 | gpu/shaders | layout_adaptor_shader | layout_adaptor_shader.h | [layout_adaptor_shader.md](./gpu/shaders/layout_adaptor_shader.md) |
 | gpu/shaders | pooling_shader | pooling_shader.h | [pooling_shader.md](./gpu/shaders/pooling_shader.md) |
+| gpu/shaders | pose_decode_shader | pose_decode_shader.h | [pose_decode_shader.md](./gpu/shaders/pose_decode_shader.md) |
 | gpu/shaders | upsample_shader | upsample_shader.h | [upsample_shader.md](./gpu/shaders/upsample_shader.md) |
 | inference | async_inference_engine | async_inference_engine.h + .cpp | [async_inference_engine.md](./inference/async_inference_engine.md) |
 | inference | async_parallel_engine | async_parallel_engine.h + .cpp | [async_parallel_engine.md](./inference/async_parallel_engine.md) |
@@ -116,7 +118,10 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | inference | parallel_inference_engine | parallel_inference_engine.h + .cpp | [parallel_inference_engine.md](./inference/parallel_inference_engine.md) |
 | inference | post_processor | post_processor.h + .cpp | [post_processor.md](./inference/post_processor.md) |
 | loss | yolov8_loss | yolov8_loss.h + .cpp | [yolov8_loss.md](./loss/yolov8_loss.md) |
-| models | model_manager | model_manager.h | [model_manager.md](./models/model_manager.md) |
+| models | class_entries | class_entries.h + .cpp | [class_entries.md](./models/class_entries.md) |
+| models | class_entries_dataset | class_entries_dataset.h + .cpp | [class_entries_dataset.md](./models/class_entries_dataset.md) |
+| models | class_palette | class_palette.h + .cpp | [class_palette.md](./models/class_palette.md) |
+| models | model_manager | model_manager.h + model_manager.cpp（历史方法内联保留） | [model_manager.md](./models/model_manager.md) |
 | operators | activation_operator | activation_operator.h + .cpp | [activation_operator.md](./operators/activation_operator.md) |
 | operators | attention_operator | attention_operator.h + .cpp | [attention_operator.md](./operators/attention_operator.md) |
 | operators | batch_norm_operator | batch_norm_operator.h + .cpp | [batch_norm_operator.md](./operators/batch_norm_operator.md) |
@@ -131,6 +136,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | operators | elementwise_add_operator | elementwise_add_operator.h + .cpp | [elementwise_add_operator.md](./operators/elementwise_add_operator.md) |
 | operators | layout_adaptor_operator | layout_adaptor_operator.h + .cpp | [layout_adaptor_operator.md](./operators/layout_adaptor_operator.md) |
 | operators | pooling_operator | pooling_operator.h + .cpp | [pooling_operator.md](./operators/pooling_operator.md) |
+| operators | pose_head_operator | pose_head_operator.h + .cpp | [pose_head_operator.md](./operators/pose_head_operator.md) |
 | operators | silu_operator | silu_operator.h + .cpp | [silu_operator.md](./operators/silu_operator.md) |
 | operators | sppf_operator | sppf_operator.h + .cpp | [sppf_operator.md](./operators/sppf_operator.md) |
 | operators | upsample_operator | upsample_operator.h + .cpp | [upsample_operator.md](./operators/upsample_operator.md) |
@@ -195,7 +201,7 @@ AI/neural_network/
 ├── builder/      network_builder.h
 ├── common/       nms_config.h
 ├── compute/      compute_context.h  compute_device.h  gpu_path_telemetry.h
-├── config/       config_parser.h  yolov8_presets.h
+├── config/       config_parser.h  yolov8_presets.h  yolov8_pose_presets.h
 ├── core/         aligned_allocator.h  ciou_geometry.h  config.h  cpu_dispatch.h
 │                 fp16.h  gemm.h  intraop_parallel.h  intraop_scheduler.h
 │                 layout.h  loss.h  network.h  operator.h  tensor.h
@@ -211,7 +217,9 @@ AI/neural_network/
 ├── inference/    inference_engine.h  async_inference_engine.h  post_processor.h
 │                 i_inference_engine.h（V1/V2 共同契约）  infer_rev.h  async_parallel_engine.h  parallel_inference_engine.h
 ├── loss/         yolov8_loss.h
-├── models/       model_manager.h
+├── models/       class_entries.h  class_entries_dataset.h  class_palette.h  model_manager.h
+│                 （实现：src/AI/neural_network/models/class_entries.cpp  class_entries_dataset.cpp
+│                  class_palette.cpp  model_manager.cpp）
 ├── operators/    activation_operator.h  attention_operator.h  batch_norm_operator.h
 │                 c2f_operator.h  channel_slice_operator.h  composite_operator.h
 │                 concat_operator.h  conv2d_operator.h  conv_bn_silu_operator.h
@@ -366,3 +374,7 @@ auto res = engine.predict(input);          // detections 为画布系 ltrb
 - 2026-11-01（T3）标准图反向识别：新增 `versioning/onnx/onnx_recognizer.md`（覆盖 `ultralytics_recognizer` 模块：识别规则、与导出侧的对称性、支持面、错误码、skip 语义），`ultralytics_model_loading.md` 增补 §10「库内直读」并更新开头两条路径说明与 §9 源码索引。**表 1 与表 2 计数按实际文件重新盘点**：versioning 行 9/8/8 → 10/9/9，合计 99/62/97 → 100/63/98（表 2 数据行 98 → 99）；§3 文件引入树补 `ultralytics_recognizer.h`，§6 速查表补「标准算子图反向识别」一行。口径不变（`.cpp` 只计 CMake 收录文件）。
 - 2026-11-03（T4c）算子内并行宽度决策器：新增 `core/intraop_scheduler.md`（覆盖 `intraop_scheduler` 模块：决策模型公式、四个滑窗、常量与理由、拒绝原因表、帧上下文自动注入、`MYLIB_INTRAOP_TUNE` 标定、16/32 线程与异构核行为、本轮实测验证结论）。**表 1 与表 2 计数按 `include/`、`src/`、`docs/开发手册/ai/neural_network/` 三处物理清点**：core 行 12/4/12 → 13/5/13，合计 105/67/102 → 106/68/103；§3 引入树 core 行补 `intraop_parallel.h`（T4b 漏记）与 `intraop_scheduler.h`；`operators/{conv2d,pooling,concat}_operator.md` 的静态阈值章节改写为决策器（三处 `k*MinElemsPerBlock` 常量已从源码删除）。口径不变（`.cpp` 只计 CMake 收录文件）。
 - 2026-12（V3 执行器性能专项收尾，T8 docs-sync）：v3 手册补 **compute_context 世代 API（`generation()` / `advance_generation_for_test()`，一次 `shutdown`→`initialize` 跨两个世代）**、**ConvBnSiLU 折权缓存的世代入键与失效语义**、**cbs fp16 存储核（路线 A）的着色器常量与流程**、**BN 推理归一化循环重写的位级口径**、**conv 算子内并行十六列对齐的「83 更松 / 49 更紧」方向性**、**融合 arm 与 GPU 整网对拍的挂账 + 单次豁免口径**，并把 T5 旧性能数字统一标为历史值。**表 1 与表 2 补 v3 行**：v3 按 `include/AI/neural_network/v3/`（41 个 `.h`）与 `src/AI/neural_network/v3/`（39 个 `.cpp`）物理清点、`v3/` 手册 17 页，合计 106/68/103 → **147/107/120**（表 2 补 5 行导航 + 12 页索引）。口径不变（`.cpp` 只计 CMake 收录文件）。
+- 2026-12-26（T1）YOLOv8 pose 预设落盘：新增 `config/yolov8_pose_presets.md`（覆盖 `yolov8_pose_presets.h` 的两条 pose 预设、独立共享尾宏与层表对照），`config/config_parser.md` §3.3 补 `pose_head` 配置层放行口径；表 1 config 行 2/1/2 → 3/1/3、合计 148/108/121 → 149/108/122，表 2 补一行、§3 引入树 config 行补 `yolov8_pose_presets.h`。
+- 2026-12-26（T2 修复轮）v3 pose 训练链：新增 `operators/pose_head_operator.md` 与 `gpu/shaders/pose_decode_shader.md`（pose_head CPU/GPU 前向与训练态反向、vis 概率 logit 空间直通、sync 重建回退缓存、push_constants 14 槽）；同步 `v3/train.md`（§3 kpt.vis 双口径与稀疏槽位布局、§14 T2 接入与修复轮语义）、`v3/executor.md` §12（pose_head GPU 入口/回退缓存/对拍）、`v3/multitask.md` 易错点 5、`data/dswy_dataset.md`（slot 语义：仅通识点为 -1）；表 1 gpu 行 19/0/18 → 20/0/19、operators 行 17/17/17 → 18/18/18，合计 149/108/122 → 151/109/124，表 2 已在索引中登记两新页。
+- 2026-12-26（T3）class 条目扩展：新增 `models/class_entries.md`（class_name.txt 扩展条目格式 `#mylib-class-entries v1`：`#kpt_shape=K,3`、`protected`、`slot=N`、转义与解析错误、旧纯类名兼容、T4 消费说明）、`models/class_entries_dataset.md`（数据集元数据 -> 条目构造）与 `models/class_palette.md`（按条目数确定性调色板，颜色不入文件）；`models/model_manager.md` 同步 `load_class_names` 新旧格式语义与新增 `load_class_entries`；表 1 models 行 1/0/1 → 4/4/4、合计 151/109/124 → 154/113/127，表 2 models 四行（class_entries / class_entries_dataset / class_palette / model_manager 均含 .cpp），§3 引入树 models 行补四头文件与实现文件说明；`v3/demo.md` §15 与 `v3/train.md` §13.9 同步训练写出格式。
+- 2026-12-26（T3 修复轮）头源分离与 SKIP 口径：`class_entries.h` / `class_entries_dataset.h` / `class_palette.h` 去 header-only 表述，实现拆到 `src/AI/neural_network/models/` 的四个 .cpp（含 model_manager.cpp 的 load_class_names/load_class_entries 实现），四文件登记 `mylib_ai_neural_network`；解析按精确头行判定，错误消息带 line N 行号，保存校验 flush/close；`test_class_entries` 真实辣椒苗资产缺失时 main 返回 77 并登记 SKIP_RETURN_CODE 77。

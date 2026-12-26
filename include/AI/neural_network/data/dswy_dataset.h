@@ -40,6 +40,25 @@ struct DswyKeypoint {
     int image_index = 0;
     int annotation_index = -1;
     bool from_generic = false;
+    // 所属关键点在 annotation.keypoints 三元组里的槽位（0..3K/3-1）；读入时对所有所属
+    // 关键点赋 slot=k/3（legacy 文件同路径也赋槽位，保护类的全零占位同样带槽位）；
+    // 仅通识关键点（generic_keypoints）保持 -1
+    int slot = -1;
+};
+
+// 类别元数据（稠密 class_id 升序；下标即 class_id，与 DetectDataset 稠密化后口径一致）
+struct DswyCategoryMeta {
+    int id = 0;                              // 原始 category_id
+    std::string name;
+    bool protected_flag = false;             // categories[].protected（R4 类别级保护默认）
+    std::vector<std::string> keypoints;      // 类别声明的所属关键点槽位名
+    int keypoint_slot = -1;                  // 本类占用的关键点槽位；-1 = 无（保护/无点类）
+};
+
+// 数据集元数据：kpt_shape 与类别表（都由 DSWY JSON 原文派生，不硬编码）
+struct DswyMeta {
+    std::vector<DswyCategoryMeta> categories;  // 稠密 class_id 升序
+    std::vector<int> kpt_shape;                // info.kpt_shape 原样（可空）
 };
 
 // DSWY 直读数据集：以 DetectDataset 为基类复用其 [N,5] 与图像加载
@@ -67,6 +86,12 @@ public:
     // 读入时是否为 legacy（无 info.protocol）：legacy 分支不改 v 口径
     bool is_legacy() const { return is_legacy_; }
 
+    // 数据集元数据（kpt_shape 与类别表；类别表按稠密 class_id 升序）
+    const DswyMeta& meta() const { return meta_; }
+
+    // 取第 index 张图的原始像素尺寸（index 与 Dataset::get 的样本下标同域）
+    bool image_size(size_t index, int& width, int& height) const;
+
 private:
     // 由 DSWY 解析结果直接构建（复用 DetectDataset 保护构造）
     DswyDataset(std::vector<ImageEntry> images,
@@ -76,11 +101,13 @@ private:
                 std::vector<std::vector<DswyKeypoint>> keypoints_by_image,
                 bool has_video_frames,
                 bool is_legacy,
-                std::unordered_map<int, std::string> video_files);
+                std::unordered_map<int, std::string> video_files,
+                DswyMeta meta);
 
     std::vector<std::vector<DswyKeypoint>> keypoints_by_image_;
     bool has_video_frames_ = false;
     bool is_legacy_ = false;
+    DswyMeta meta_;
 };
 
 } // namespace AI::neural_network::data

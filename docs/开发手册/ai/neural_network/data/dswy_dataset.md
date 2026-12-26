@@ -73,6 +73,16 @@ T5 起 Registry 的 ndjson 与 dswy 工厂对 instances.json 一律走本模块�
 | image_index | int | 挂载图像的内部索引 |
 | annotation_index | int | 挂载框的索引，-1 表示未挂框 |
 | from_generic | bool | true 表示来自 generic_keypoints 表，false 表示 annotation 的所属点 |
+| slot | int | 所属关键点在 annotation.keypoints 三元组里的槽位（0..3K/3-3，k/3）；读入时对所有所属关键点赋值（legacy 文件同路径也带槽位，保护类的全零占位同样带槽位），仅通识关键点（generic_keypoints）为 -1（T2 新增，kpt 目标按槽位取值） |
+
+### 3.3 DswyMeta / DswyCategoryMeta（T2）
+
+| 类型 | 字段 | 说明 |
+|---|---|---|
+| DswyCategoryMeta | id / name / protected_flag / keypoints / keypoint_slot | 原始 category_id、类别名、categories[].protected 类别级保护、类别声明的所属关键点槽位名、本类占用的 keypoint slot（保护类或无槽位 = -1） |
+| DswyMeta | categories / kpt_shape | categories 按稠密 class_id 升序（下标即训练 class_id）；kpt_shape 是 info.kpt_shape 原样（可空） |
+
+元数据全部取自 DSWY JSON 原文（categories[].protected、info.kpt_shape、info.keypoint_slot_by_category），不硬编码类别/槽位数；保护类的 keypoint_slot 强制为 -1（即使 info 映射里写了数字）。
 
 ## 4. API 参考
 
@@ -103,7 +113,16 @@ std::vector<DswyKeypoint> keypoints_for_image(size_t image_index) const;
 
 返回指定图像索引的全部关键点（所属点在前、通识点在后）；索引越界返回空向量。
 
-### 4.3 继承接口
+### 4.3 meta / image_size（T2 新增）
+
+```cpp
+const DswyMeta& meta() const;                               // kpt_shape 与类别表（稠密 class_id 升序）
+bool image_size(size_t index, int& width, int& height) const; // 原始像素尺寸（样本下标同域）
+```
+
+meta() 供 v3 pose 训练派生 head spec：kpt_shape[0] 定物种关键点数，protected / keypoint_slot 定每类是否映射关键点通道。image_size() 供关键点绝对像素到 letterbox 像素的换算（与 DetectDataset 的 scale = img_size/max(w,h)、居中 padding 同式）。
+
+### 4.4 继承接口
 
 DswyDataset 继承 DetectDataset 的全部公共接口：size()、get(index)、indices_by_split(split)、num_classes()、class_names()、images_dir()、supports_visualization()、clear_cache()、cached_count()。其中 get() 产出 [N,5] target，与 ndjson/coco 路径逐位同口径。class_names() 需注意本模块口径（见 §5.1）：DswyDataset::load_file 未调用 fill_class_names，class_names() 返回空向量，调用方按 cls 数值回退显示——与 NDJSON/COCO 两路会填充类别名不同。
 

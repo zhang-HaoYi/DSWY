@@ -544,8 +544,11 @@ DEBUG_TEST(lingshu_tui_settings, page_draw_and_key_smoke) {
     DEBUG_ASSERT_TRUE(settings != nullptr && settings->draw_ && settings->on_key_ &&
                       settings->focusable_);
     settings->draw_(cvs, ctx, bounds, true);
-    DEBUG_EXPECT_TRUE(settings->on_key_(9, ctx, bounds, true));       // Tab：模型区 -> 列表
-    DEBUG_EXPECT_TRUE(settings->on_key_(0x0101, ctx, bounds, true));  // 下键移动高亮
+    DEBUG_EXPECT_TRUE(settings->on_key_(0x0101, ctx, bounds, true));  // 设置导航下移 -> Appearance
+    DEBUG_EXPECT_TRUE(settings->on_key_(0x0105, ctx, bounds, true));  // Home 回 General
+    DEBUG_EXPECT_TRUE(settings->on_key_(9, ctx, bounds, true));       // Tab：设置导航 -> 模型区
+    DEBUG_EXPECT_TRUE(settings->on_key_(0x0101, ctx, bounds, true));  // 下键：模型区 -> 列表
+    DEBUG_EXPECT_TRUE(settings->on_key_(0x0101, ctx, bounds, true));  // 下键：分组标题 -> 首个参数
     DEBUG_EXPECT_TRUE(settings->on_key_(13, ctx, bounds, true));      // Enter 进入值编辑
     DEBUG_EXPECT_TRUE(settings->on_key_(27, ctx, bounds, true));      // Esc 取消编辑
     DEBUG_EXPECT_FALSE(settings->on_key_(27, ctx, bounds, true));     // Esc 交全局回导航
@@ -770,44 +773,50 @@ DEBUG_TEST(lingshu_tui_settings, lmstudio_llama_and_global_cards) {
 // 分组交互：Enter 与鼠标点击折展分组、字段 Enter 进编辑、空格开关生效且校验链不变
 DEBUG_TEST(lingshu_tui_settings, grouped_fold_key_mouse_and_edit) {
     const fs::path dir = make_test_dir("lingshu_tui_settings_grouped_interaction");
-    ui::terminal::canvas cvs(60, 20);
+    ui::terminal::canvas cvs(100, 24);
     lingshu::TuiContext ctx;
     ctx.exe_dir_ = lingshu::to_utf8(dir);
     ctx.port_ = 8765;
     // 与生产一致：draw 收内容区内区，mouse / key 收含边框的内容区矩形
-    const ui::terminal::rect bounds{0, 0, 60, 20};
-    const ui::terminal::rect inner{1, 1, 58, 18};
+    const ui::terminal::rect bounds{0, 0, 100, 24};
+    const ui::terminal::rect inner{1, 1, 98, 22};
+    const lingshu::TuiSettingsLayout layout = lingshu::tui_settings_layout(inner);
+    const ui::terminal::rect content_inner{layout.content_.x + 1, layout.content_.y + 1,
+                                           layout.content_.width - 2,
+                                           layout.content_.height - 2};
+    auto body_text = [&cvs, &content_inner]() {
+        return canvas_region_text(cvs, content_inner.x, content_inner.y + 2,
+                                  content_inner.width, content_inner.height - 4);
+    };
     const lingshu::TuiPageDef* page =
         lingshu::tui_get_page(lingshu::TuiPageId::settings);
     DEBUG_ASSERT_TRUE(page != nullptr && page->draw_ && page->on_key_ && page->on_mouse_);
 
     page->draw_(cvs, ctx, inner, true);
-    const std::string body_area = canvas_region_text(cvs, 1, 3, 58, 14);
-    DEBUG_EXPECT_TRUE(body_area.find("Context and Offload") != std::string::npos);
-    DEBUG_EXPECT_TRUE(body_area.find("context_length") != std::string::npos);
+    DEBUG_EXPECT_TRUE(body_text().find("Context and Offload") != std::string::npos);
+    DEBUG_EXPECT_TRUE(body_text().find("context_length") != std::string::npos);
 
-    // 鼠标单击分组标题折叠，再单击展开（同步焦点与高亮，不依赖键盘焦点区）
+    // 鼠标单击设置界面导航项（General），再单击内容区分组标题折叠/展开
     ui::terminal::terminal_mouse_event mouse;
     mouse.type = ui::terminal::terminal_mouse_event::kind::press;
     mouse.button = 1;
-    mouse.x = 5;
-    mouse.y = 3;
+    mouse.x = layout.nav_.x + 3;
+    mouse.y = layout.nav_.y + 1;
+    DEBUG_EXPECT_TRUE(page->on_mouse_(mouse, ctx, bounds, true));
+    mouse.x = content_inner.x + 4;
+    mouse.y = content_inner.y + 2;
     DEBUG_EXPECT_TRUE(page->on_mouse_(mouse, ctx, bounds, true));
     page->draw_(cvs, ctx, inner, true);
-    DEBUG_EXPECT_TRUE(canvas_region_text(cvs, 1, 3, 58, 14).find("context_length") ==
-                      std::string::npos);
-    DEBUG_EXPECT_TRUE(canvas_region_text(cvs, 1, 3, 58, 14).find("Advanced") !=
-                      std::string::npos);
+    DEBUG_EXPECT_TRUE(body_text().find("context_length") == std::string::npos);
+    DEBUG_EXPECT_TRUE(body_text().find("Advanced") != std::string::npos);
     DEBUG_EXPECT_TRUE(page->on_mouse_(mouse, ctx, bounds, true));
     page->draw_(cvs, ctx, inner, true);
-    DEBUG_EXPECT_TRUE(canvas_region_text(cvs, 1, 3, 58, 14).find("context_length") !=
-                      std::string::npos);
+    DEBUG_EXPECT_TRUE(body_text().find("context_length") != std::string::npos);
 
     // Enter 在分组标题上折叠，再单击展开；move 悬浮与滚轮保持可用
     DEBUG_EXPECT_TRUE(page->on_key_(13, ctx, bounds, true));
     page->draw_(cvs, ctx, inner, true);
-    DEBUG_EXPECT_TRUE(canvas_region_text(cvs, 1, 3, 58, 14).find("context_length") ==
-                      std::string::npos);
+    DEBUG_EXPECT_TRUE(body_text().find("context_length") == std::string::npos);
     DEBUG_EXPECT_TRUE(page->on_mouse_(mouse, ctx, bounds, true));
     mouse.type = ui::terminal::terminal_mouse_event::kind::move;
     DEBUG_EXPECT_TRUE(page->on_mouse_(mouse, ctx, bounds, true));
@@ -817,8 +826,7 @@ DEBUG_TEST(lingshu_tui_settings, grouped_fold_key_mouse_and_edit) {
     mouse.wheel_delta = 120;
     DEBUG_EXPECT_TRUE(page->on_mouse_(mouse, ctx, bounds, true));
     page->draw_(cvs, ctx, inner, true);
-    DEBUG_EXPECT_TRUE(canvas_region_text(cvs, 1, 3, 58, 14).find("context_length") !=
-                      std::string::npos);
+    DEBUG_EXPECT_TRUE(body_text().find("context_length") != std::string::npos);
 
     // 输入模型名 m1 并确认（model= 口径）
     DEBUG_EXPECT_TRUE(page->on_key_(9, ctx, bounds, true));  // Tab 到模型区
@@ -834,8 +842,7 @@ DEBUG_TEST(lingshu_tui_settings, grouped_fold_key_mouse_and_edit) {
     }
     DEBUG_EXPECT_TRUE(page->on_key_(' ', ctx, bounds, true));
     page->draw_(cvs, ctx, inner, true);
-    DEBUG_EXPECT_TRUE(canvas_region_text(cvs, 1, 3, 58, 14).find("ON") !=
-                      std::string::npos);
+    DEBUG_EXPECT_TRUE(body_text().find("ON") != std::string::npos);
     std::vector<std::string> warnings;
     const std::map<std::string, std::string> params =
         lingshu::load_model_params(dir, "m1", warnings);
@@ -853,6 +860,119 @@ DEBUG_TEST(lingshu_tui_settings, grouped_fold_key_mouse_and_edit) {
     DEBUG_EXPECT_FALSE(page->on_key_(27, ctx, bounds, true)); // 交全局回导航
     DEBUG_EXPECT_FALSE(page->on_key_('3', ctx, bounds, true));
     DEBUG_EXPECT_FALSE(page->on_key_(0x0204, ctx, bounds, true));
+}
+
+// ===== 设置界面导航与具体内容（设置1-3 构型） =====
+DEBUG_TEST(lingshu_tui_settings, settings_nav_and_layout) {
+    const auto& items = lingshu::settings_nav_items();
+    DEBUG_EXPECT_EQ(items.size(), static_cast<std::size_t>(10));
+    DEBUG_EXPECT_EQ(lingshu::settings_nav_selectable_count(), 9);
+    DEBUG_EXPECT_EQ(items[0].label_, std::string("General"));
+    DEBUG_EXPECT_EQ(items[7].label_, std::string("System"));
+    DEBUG_EXPECT_TRUE(items[7].header_);
+    DEBUG_EXPECT_EQ(items[8].label_, std::string("Runtime"));
+    DEBUG_EXPECT_EQ(items[9].label_, std::string("Hardware"));
+    DEBUG_EXPECT_EQ(lingshu::settings_nav_title(0), std::string("General"));
+    DEBUG_EXPECT_EQ(lingshu::settings_nav_title(7), std::string("Runtime"));
+    DEBUG_EXPECT_EQ(lingshu::settings_nav_title(8), std::string("Hardware"));
+    DEBUG_EXPECT_FALSE(lingshu::settings_info_section_lines(1).empty());
+
+    const auto layout = lingshu::tui_settings_layout({1, 1, 98, 22});
+    DEBUG_EXPECT_TRUE(layout.nav_.width >= 10);
+    DEBUG_EXPECT_EQ(layout.content_.x, layout.nav_.x + layout.nav_.width + 1);
+    DEBUG_EXPECT_EQ(layout.nav_.width + 1 + layout.content_.width, 98);
+    DEBUG_EXPECT_EQ(layout.nav_.height, 22);
+    DEBUG_EXPECT_EQ(layout.content_.height, 22);
+}
+
+// ===== 单模型详情对齐三张单模型设置图片 =====
+DEBUG_TEST(lingshu_tui_settings, library_detail_tabs_and_fields) {
+    const std::vector<std::string> tabs = lingshu::library_detail_tabs();
+    DEBUG_EXPECT_EQ(tabs.size(), static_cast<std::size_t>(3));
+    DEBUG_EXPECT_EQ(tabs[0], std::string("Info"));
+    DEBUG_EXPECT_EQ(tabs[1], std::string("Load"));
+    DEBUG_EXPECT_EQ(tabs[2], std::string("Inference"));
+
+    lingshu::InstalledModel model;
+    model.name = "bartowski/MiMo-V2.6-Distill-Qwen-9B";
+    model.dir_utf8 = "C:/models/bartowski/MiMo-V2.6-Distill-Qwen-9B";
+    lingshu::ModelFixedParams fixed;
+    fixed.gguf = "MiMo-V2.6-Distill-Qwen-9B-IQ2_M.gguf";
+    fixed.max_context_length = 4096;
+    const auto fields = lingshu::library_detail_fields(model, fixed, true, "");
+    auto find_field = [&fields](const std::string& key) -> std::string {
+        for (const auto& f : fields) {
+            if (f.first == key) return f.second;
+        }
+        return std::string();
+    };
+    DEBUG_EXPECT_EQ(find_field("Model"), model.name);
+    DEBUG_EXPECT_EQ(find_field("File"), fixed.gguf);
+    DEBUG_EXPECT_EQ(find_field("Format"), std::string("GGUF"));
+    DEBUG_EXPECT_EQ(find_field("Quantization"), std::string("IQ2_M"));
+    DEBUG_EXPECT_EQ(find_field("Domain"), std::string("4k"));
+    DEBUG_EXPECT_FALSE(find_field("Arch").empty());
+
+    const std::map<std::string, std::string> params = {
+        {"context_length", "4096"}, {"gpu_layers", "32"}, {"thread_count", "1"},
+        {"n_batch", "1024"}, {"offload_kv_to_gpu", "1"}, {"kv_cache_type", "f16"},
+        {"mlock", "0"}};
+    const auto load_fields = lingshu::library_load_tab_fields(params);
+    auto find_load = [&load_fields](const std::string& key) -> std::string {
+        for (const auto& f : load_fields) {
+            if (f.first == key) return f.second;
+        }
+        return std::string();
+    };
+    DEBUG_EXPECT_EQ(find_load("CPU 线程池大小"), std::string("1"));
+    DEBUG_EXPECT_EQ(find_load("评估批处理大小"), std::string("1024"));
+    DEBUG_EXPECT_EQ(find_load("将 KV 缓存卸载到 GPU 内存"), std::string("ON"));
+    DEBUG_EXPECT_EQ(find_load("保持模型在内存中"), std::string("OFF"));
+    DEBUG_EXPECT_EQ(find_load("种子"), std::string("随机种子"));
+
+    const auto infer_fields = lingshu::library_inference_tab_fields();
+    bool has_top_k = false;
+    for (const auto& f : infer_fields) {
+        if (f.first == "Top K 采样" && f.second.find("40") != std::string::npos) {
+            has_top_k = true;
+        }
+    }
+    DEBUG_EXPECT_TRUE(has_top_k);
+}
+
+// ===== 模型库双击三选一弹窗 =====
+DEBUG_TEST(lingshu_tui_settings, model_action_popup) {
+    using lingshu::TuiModelActionChoice;
+    using lingshu::TuiKeyResult;
+    lingshu::tui_model_action_close();
+    DEBUG_EXPECT_TRUE(lingshu::tui_model_action_take_confirm() == TuiModelActionChoice::none);
+    DEBUG_EXPECT_TRUE(lingshu::tui_model_action_handle_key('1') == TuiKeyResult::ignored);
+
+    lingshu::tui_model_action_open("owner/demo");
+    DEBUG_EXPECT_TRUE(lingshu::tui_model_action_popup().open_);
+    DEBUG_EXPECT_EQ(lingshu::tui_model_action_popup().model_, std::string("owner/demo"));
+    ui::terminal::canvas cvs(80, 24);
+    lingshu::tui_model_action_draw(cvs, 80, 24);
+    DEBUG_EXPECT_TRUE(cvs.get_cell(0, 0).background == ui::terminal::colors::opencode::bg);
+
+    // 选项 1：加载
+    DEBUG_EXPECT_TRUE(lingshu::tui_model_action_handle_key('1') == TuiKeyResult::consumed);
+    DEBUG_EXPECT_FALSE(lingshu::tui_model_action_popup().open_);
+    DEBUG_EXPECT_TRUE(lingshu::tui_model_action_take_confirm() == TuiModelActionChoice::load);
+
+    // 选项 2：应用于对话（方向键 + Enter）
+    lingshu::tui_model_action_open("owner/demo");
+    DEBUG_EXPECT_TRUE(lingshu::tui_model_action_handle_key(0x0101) == TuiKeyResult::consumed);
+    DEBUG_EXPECT_EQ(lingshu::tui_model_action_popup().selected_, 1);
+    DEBUG_EXPECT_TRUE(lingshu::tui_model_action_handle_key(13) == TuiKeyResult::consumed);
+    DEBUG_EXPECT_TRUE(lingshu::tui_model_action_take_confirm() ==
+                      TuiModelActionChoice::apply_to_chat);
+
+    // 选项 3：返回
+    lingshu::tui_model_action_open("owner/demo");
+    DEBUG_EXPECT_TRUE(lingshu::tui_model_action_handle_key('3') == TuiKeyResult::consumed);
+    DEBUG_EXPECT_TRUE(lingshu::tui_model_action_take_confirm() == TuiModelActionChoice::back);
+    lingshu::tui_model_action_close();
 }
 
 int main(int argc, char** argv) {

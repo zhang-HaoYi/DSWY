@@ -28,6 +28,8 @@
 #include "UI/Terminal/terminal_ui.h"
 #include "roles/frontend_protocol.h"
 #include "server/ctl_file.h"
+#include "ui/tui_page_chat.h"
+#include "ui/tui_page_library.h"
 
 namespace lingshu {
 namespace {
@@ -192,6 +194,19 @@ int lingshu_tui_run(const std::string& exe_dir, std::uint16_t port) {
     int term_h = ui.get_terminal_height();
     ui::terminal::canvas cvs(term_w, term_h, oc::bg);
 
+    /// 模型库双击弹窗的确认动作（选项1 加载 / 选项2 加载并跳转对话 / 选项3 返回）
+    auto apply_model_action = [](TuiModelActionChoice choice, const std::string& model,
+                                 const TuiContext& context) {
+        if (choice == TuiModelActionChoice::load ||
+            choice == TuiModelActionChoice::apply_to_chat) {
+            library_load_model(context, model);
+        }
+        if (choice == TuiModelActionChoice::apply_to_chat) {
+            tui_chat_select_model(model);
+            tui_switch_page(TuiPageId::chat);
+        }
+    };
+
     bool running = true;
     while (running) {
         if (ui.check_terminal_resize() ||
@@ -209,6 +224,7 @@ int lingshu_tui_run(const std::string& exe_dir, std::uint16_t port) {
             // 下载覆盖层：打开期间 10s 节流轮询并叠画居中面板（关闭即停）
             poll_download_overlay(ctx);
             tui_overlay_draw(cvs, term_w, term_h);
+            tui_model_action_draw(cvs, term_w, term_h);
         }
         cvs.render();
 
@@ -228,6 +244,10 @@ int lingshu_tui_run(const std::string& exe_dir, std::uint16_t port) {
                     if (ev.key == kEscapeKey || is_ctrl_c) {
                         running = false;
                     }
+                } else if (tui_model_action_popup().open_ &&
+                           tui_model_action_handle_key(ev.key) == TuiKeyResult::consumed) {
+                    const std::string model = tui_model_action_popup().model_;
+                    apply_model_action(tui_model_action_take_confirm(), model, ctx);
                 } else if (!is_ctrl_c &&
                            tui_overlay_handle_key(ev.key) == TuiKeyResult::consumed) {
                     // 下载覆盖层打开期间独占按键（开合与滚动）；Ctrl+C 恒退出
@@ -238,7 +258,14 @@ int lingshu_tui_run(const std::string& exe_dir, std::uint16_t port) {
                 // 鼠标走命中测试分派；整帧覆盖器（T3 逃生舱）只认键，不接鼠标。
                 // 覆盖层打开期间鼠标不透传（关闭前不改页状态）。
                 // 返回值只有 consumed / ignored，退出仍归 Ctrl+C / Esc
-                if (!tui_overlay_state().open_) {
+                if (tui_model_action_popup().open_) {
+                    const std::string model = tui_model_action_popup().model_;
+                    const bool consumed =
+                        tui_model_action_handle_mouse(ev.mouse, term_w, term_h);
+                    if (consumed) {
+                        apply_model_action(tui_model_action_take_confirm(), model, ctx);
+                    }
+                } else if (!tui_overlay_state().open_) {
                     tui_handle_mouse(ev.mouse);
                 }
             }

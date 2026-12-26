@@ -121,6 +121,7 @@ set(LINGSHU_REPLY_FORMAT_SRC
 set(LINGSHU_RUNTIME_PARAMS_SRC
     ${LINGSHU_DIR}/src/commands/runtime_params.cpp
     ${LINGSHU_DIR}/src/config/lingshu_config.cpp
+    ${LINGSHU_DIR}/src/config/model_config.cpp
     ${LINGSHU_DIR}/src/commands/model_inventory.cpp
     ${LINGSHU_DIR}/src/commands/model_cache.cpp
 )

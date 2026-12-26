@@ -14,7 +14,12 @@
 
 #include "ui/tui_page_library.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 
@@ -50,6 +55,8 @@ using TuiRect = ui::terminal::rect;
 /// 特殊键键码（terminal_ui_manager::translate_key 口径，与五页框架同源）
 constexpr int kKeyUp = 0x0100;
 constexpr int kKeyDown = 0x0101;
+constexpr int kKeyLeft = 0x0102;
+constexpr int kKeyRight = 0x0103;
 constexpr int kKeyHome = 0x0105;
 constexpr int kKeyEnd = 0x0106;
 constexpr int kKeyPageUp = 0x0107;
@@ -69,9 +76,12 @@ struct LibraryPageState {
     bool scanned_ = false;
     std::string status_;
 
-    // 详情缓存（选中下标变化或重扫后重算）
+    // 详情缓存（选中下标 / 标签页变化或重扫后重算）
     int detail_index_ = -1;
+    TuiModelDetailTab detail_tab_ = TuiModelDetailTab::info;
+    int detail_scroll_ = 0;
     std::vector<std::pair<std::string, std::string>> detail_fields_;
+    TuiDoubleClickGuard double_click_;  ///< 模型列表双击弹窗判定
 
     // 运行状态快照（forward 协议 GET /api/task 的 running_models 口径）
     std::mutex running_mutex_;
@@ -167,6 +177,19 @@ void refresh_detail(LibraryPageState& s, const TuiContext& ctx) {
         return;
     }
     const InstalledModel& model = s.models_[static_cast<std::size_t>(index)];
+    if (s.detail_tab_ == TuiModelDetailTab::inference) {
+        s.detail_fields_ = library_inference_tab_fields();
+        s.detail_index_ = index;
+        return;
+    }
+    if (s.detail_tab_ == TuiModelDetailTab::load) {
+        std::vector<std::string> warnings;
+        const std::map<std::string, std::string> params =
+            load_model_params(path_from_utf8(ctx.exe_dir_), model.name, warnings);
+        s.detail_fields_ = library_load_tab_fields(params);
+        s.detail_index_ = index;
+        return;
+    }
     const ModelFixedParams fixed =
         inspect_model_fixed_params_in_dir(model.name, path_from_utf8(model.dir_utf8));
     bool params_exists = false;
@@ -372,27 +395,66 @@ void draw_library_page(ui::terminal::canvas& cvs, const TuiContext& ctx,
         }
     }
 
-    // 右列：Model Information 详情
+    // 右列：Model Information 详情（对齐三张单模型设置图片：头部按钮 + Info/Load/Inference 标签）
     if (layout.detail_.width > 0 && layout.detail_.height > 0) {
         draw_single_line(cvs, detail_header.x, detail_header.y, detail_header.width,
-                         "Model Information", oc::accent);
-        for (int i = 0; i < layout.detail_.height &&
-                        i < static_cast<int>(s.detail_fields_.size());
-             ++i) {
-            const auto& field = s.detail_fields_[static_cast<std::size_t>(i)];
-            draw_single_line(cvs, layout.detail_.x, layout.detail_.y + i,
-                             layout.detail_.width, field.first + ": " + field.second,
-                             oc::fg);
+                         "Model Information  (Enter 加载 · C 应用于对话)", oc::accent);
+        int row = 0;
+        const int detail_height = layout.detail_.height;
+        if (detail_height > 0) {
+            const int index = s.list_.get_highlight();
+            std::string head = index >= 0 && index < static_cast<int>(s.models_.size())
+                                   ? s.models_[static_cast<std::size_t>(index)].name
+                                   : std::string("（无选中模型）");
+            if (s.detail_tab_ == TuiModelDetailTab::info &&
+                !s.detail_fields_.empty() &&
+                s.detail_index_ == index) {
+                // 参数文件已落盘时给 Customized 徽标（对齐单模型设置-模型信息.png）
+                for (const auto& field : s.detail_fields_) {
+                    if (field.first == "params.json" && field.second.rfind("已落盘", 0) == 0) {
+                        head += "  [Customized]";
+                        break;
+                    }
+                }
+            }
+            draw_single_line(cvs, layout.detail_.x, layout.detail_.y + row,
+                             layout.detail_.width, head, oc::title);
+            ++row;
         }
-        if (s.detail_fields_.empty()) {
-            draw_single_line(cvs, layout.detail_.x, layout.detail_.y,
-                             layout.detail_.width, "（无选中模型）", oc::dim);
+        if (detail_height > row) {
+            std::string tabs = "  [Use in New Chat]   [<> Load Model]   ";
+            const std::vector<std::string>& names = library_detail_tabs();
+            for (std::size_t i = 0; i < names.size(); ++i) {
+                tabs += (static_cast<int>(s.detail_tab_) == static_cast<int>(i) ? "[" : " ") +
+                        names[i] +
+                        (static_cast<int>(s.detail_tab_) == static_cast<int>(i) ? "]" : " ");
+                if (i + 1 < names.size()) tabs += " | ";
+            }
+            draw_single_line(cvs, layout.detail_.x, layout.detail_.y + row,
+                             layout.detail_.width, tabs, oc::accent);
+            ++row;
+        }
+        const int body_height = std::max(0, detail_height - row);
+        const int max_scroll = std::max(0, static_cast<int>(s.detail_fields_.size()) - body_height);
+        s.detail_scroll_ = std::clamp(s.detail_scroll_, 0, max_scroll);
+        for (int i = 0; i < body_height; ++i) {
+            const int idx = s.detail_scroll_ + i;
+            if (idx >= static_cast<int>(s.detail_fields_.size())) break;
+            const auto& field = s.detail_fields_[static_cast<std::size_t>(idx)];
+            const bool section = field.second.empty();
+            draw_single_line(cvs, layout.detail_.x, layout.detail_.y + row + i,
+                             layout.detail_.width,
+                             section ? field.first : (field.first + ": " + field.second),
+                             section ? oc::accent : oc::fg);
         }
     }
 
     // 状态行（页内最后一行）：回读状态并入（回读中与请求提示同显，终态由
     // 回读线程写入状态行覆盖请求提示；回读失败与详情栏「未加载」可区分）
     std::string status = get_status(s);
+    if (status.empty()) {
+        status = "Enter/双击 选择模型操作  C 应用于对话  R 重扫  U 刷新运行状态  ←→ 详情标签";
+    }
     std::string running_status;
     bool running_fetching = false;
     {
@@ -401,15 +463,12 @@ void draw_library_page(ui::terminal::canvas& cvs, const TuiContext& ctx,
         running_fetching = s.running_fetching_.load();
     }
     status = library_status_line(status, running_status, running_fetching);
-    const bool has_status = !status.empty();
-    if (!has_status) {
-        status = "Enter/l 加载  R 重扫  U 刷新运行状态  方向键选择";
-    }
+    const bool has_status = true;
     draw_single_line(cvs, inner.x, inner.y + inner.height - 1, inner.width, status,
                      has_status ? oc::title : oc::dim);
 }
 
-/// 模型库页鼠标：左列点击/双击/滚轮选中并加载，右列详情悬浮反馈
+/// 模型库页鼠标：左列选中/双击弹出操作窗，右列标签切换与详情滚动
 bool library_page_mouse(const ui::terminal::terminal_mouse_event& mouse,
                         const TuiContext& ctx, const TuiRect& bounds, bool focused) {
     if (!focused || bounds.is_empty()) return false;
@@ -425,23 +484,58 @@ bool library_page_mouse(const ui::terminal::terminal_mouse_event& mouse,
         if (press && mouse.button == 1) {
             s.list_.handle_mouse(mouse, layout.list_);
             s.detail_index_ = -1;
-            if (mouse.type == ui::terminal::terminal_mouse_event::kind::double_click) {
+            s.detail_scroll_ = 0;
+            // 双击不再直接加载：弹三选一操作窗（加载 / 应用于对话 / 返回）
+            const bool dbl =
+                s.double_click_.observe(mouse.x, mouse.y,
+                                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now().time_since_epoch())
+                                            .count()) ||
+                mouse.type == ui::terminal::terminal_mouse_event::kind::double_click;
+            if (dbl) {
                 const int index = s.list_.get_highlight();
-                if (index >= 0 && index < static_cast<int>(s.models_.size()) &&
-                    !s.load_in_flight_.load()) {
-                    start_model_load(ctx, s.models_[static_cast<std::size_t>(index)].name);
+                if (index >= 0 && index < static_cast<int>(s.models_.size())) {
+                    tui_model_action_open(s.models_[static_cast<std::size_t>(index)].name);
                 }
             }
             return true;
         }
         if (move || wheel) {
             s.list_.handle_mouse(mouse, layout.list_);
-            if (s.list_.get_highlight() != before) s.detail_index_ = -1;
+            if (s.list_.get_highlight() != before) {
+                s.detail_index_ = -1;
+                s.detail_scroll_ = 0;
+            }
             return true;
         }
     }
     if (!layout.detail_.is_empty() && layout.detail_.contains(mouse.x, mouse.y)) {
-        return press || move;
+        s.double_click_.reset();
+        if (wheel) {
+            const int body = std::max(0, layout.detail_.height - 2);
+            const int max_scroll =
+                std::max(0, static_cast<int>(s.detail_fields_.size()) - body);
+            s.detail_scroll_ = std::clamp(
+                s.detail_scroll_ + (mouse.wheel_delta >= 0 ? -3 : 3), 0, max_scroll);
+        } else if (press && mouse.button == 1 && layout.detail_.height >= 2) {
+            // 点击第二行标签区切换 Info / Load / Inference
+            if (mouse.y == layout.detail_.y + 1) {
+                const std::string tabs = "  [Use in New Chat]   [<> Load Model]   ";
+                const int base_x = layout.detail_.x + static_cast<int>(
+                    ui::terminal::text_utils::string_width(tabs));
+                const int rel = mouse.x - base_x;
+                if (rel >= 0 && rel < 34) {
+                    s.detail_tab_ = TuiModelDetailTab::info;
+                } else if (rel >= 34 && rel < 52) {
+                    s.detail_tab_ = TuiModelDetailTab::load;
+                } else if (rel >= 52) {
+                    s.detail_tab_ = TuiModelDetailTab::inference;
+                }
+                s.detail_index_ = -1;
+                s.detail_scroll_ = 0;
+            }
+        }
+        return press || move || wheel;
     }
     if (!layout.upper_.is_empty() && layout.upper_.contains(mouse.x, mouse.y)) {
         return press || move || wheel;
@@ -473,19 +567,29 @@ bool library_page_key(int key, const TuiContext& ctx, const TuiRect& bounds, boo
         key == kKeyPageUp || key == kKeyPageDown) {
         s.list_.handle_key(key);
         s.detail_index_ = -1;  // 选中变化，下帧重算详情
+        s.detail_scroll_ = 0;
         return true;
     }
-    if (is_enter_key(key) || key == 'l' || key == 'L') {
+    // 左右方向键切单模型详情标签（Info / Load / Inference）
+    if (key == kKeyLeft || key == kKeyRight) {
+        const int step = (key == kKeyRight) ? 1 : -1;
+        int tab = static_cast<int>(s.detail_tab_) + step;
+        const int count = static_cast<int>(library_detail_tabs().size());
+        if (tab < 0) tab = count - 1;
+        if (tab >= count) tab = 0;
+        s.detail_tab_ = static_cast<TuiModelDetailTab>(tab);
+        s.detail_index_ = -1;
+        s.detail_scroll_ = 0;
+        return true;
+    }
+    if (is_enter_key(key) || key == 'l' || key == 'L' || key == 'c' || key == 'C') {
         const int index = s.list_.get_highlight();
         if (index < 0 || index >= static_cast<int>(s.models_.size())) {
             set_status(s, "无选中模型");
             return true;
         }
-        if (s.load_in_flight_.load()) {
-            set_status(s, "已有加载在进行中，请稍候");
-            return true;
-        }
-        start_model_load(ctx, s.models_[static_cast<std::size_t>(index)].name);
+        // 加载统一经三选一弹窗（选项1 加载 / 选项2 应用于对话 / 选项3 返回）
+        tui_model_action_open(s.models_[static_cast<std::size_t>(index)].name);
         return true;
     }
     if (key == 'r' || key == 'R') {
@@ -539,10 +643,131 @@ std::vector<InstalledModel> library_scan_rows(const std::string& models_dir_utf8
     return models;
 }
 
+const std::vector<std::string>& library_detail_tabs() {
+    static const std::vector<std::string> tabs = {"Info", "Load", "Inference"};
+    return tabs;
+}
+
+std::vector<std::pair<std::string, std::string>> library_load_tab_fields(
+    const std::map<std::string, std::string>& params) {
+    std::vector<std::pair<std::string, std::string>> fields;
+    auto get = [&params](const std::string& key) -> std::string {
+        const auto it = params.find(key);
+        return it != params.end() ? it->second : std::string("-");
+    };
+    auto on_off = [&get](const std::string& key) -> std::string {
+        return get(key) == "1" ? "ON" : "OFF";
+    };
+    fields.emplace_back("Context and Offload", "");
+    fields.emplace_back("Context Length", get("context_length"));
+    fields.emplace_back("GPU 卸载层数", get("gpu_layers"));
+    fields.emplace_back("将 KV 缓存卸载到 GPU 内存", on_off("offload_kv_to_gpu"));
+    fields.emplace_back("KV 缓存类型", get("kv_cache_type"));
+    fields.emplace_back("Advanced", "");
+    fields.emplace_back("CPU 线程池大小", get("thread_count"));
+    fields.emplace_back("评估批处理大小", get("n_batch"));
+    fields.emplace_back("Physical Batch Size", "512（只读，未接入）");
+    fields.emplace_back("Max Concurrent Pre...", "1（只读，未接入）");
+    fields.emplace_back("Unified KV Cache", "ON（只读，未接入）");
+    fields.emplace_back("Context Checkpoints", "32（只读，未接入）");
+    fields.emplace_back("Reasoning Budget Message", "（未接入）");
+    fields.emplace_back("RoPE 频率基", "自动");
+    fields.emplace_back("RoPE 频率比例", "自动");
+    fields.emplace_back("保持模型在内存中", on_off("mlock"));
+    fields.emplace_back("尝试 mmap()", "ON（只读，未接入）");
+    fields.emplace_back("种子", "随机种子");
+    fields.emplace_back("Speculative Decoding", "Off");
+    return fields;
+}
+
+std::vector<std::pair<std::string, std::string>> library_inference_tab_fields() {
+    std::vector<std::pair<std::string, std::string>> fields;
+    fields.emplace_back("系统提示", "");
+    fields.emplace_back("系统提示内容", "（由后端默认提供，未接入编辑）");
+    fields.emplace_back("Reasoning", "（由后端默认提供）");
+    fields.emplace_back("设置", "（只读）");
+    fields.emplace_back("Reasoning Parsing", "（只读）");
+    fields.emplace_back("采样", "");
+    fields.emplace_back("Top K 采样", "40（只读，未接入）");
+    fields.emplace_back("重复惩罚", "1.1（只读，未接入）");
+    fields.emplace_back("存在惩罚", "OFF（只读，未接入）");
+    return fields;
+}
+
+void library_load_model(const TuiContext& ctx, const std::string& model) {
+    start_model_load(ctx, model);
+}
+
+/// 单模型量化标签（gguf 文件名中的 Q*/IQ* 标签）
+std::string library_quant_from_file(const std::string& file_name) {
+    static const std::vector<std::string> known = {
+        "IQ4_XS", "IQ4_NL", "IQ3_M", "IQ3_S", "IQ2_M", "IQ2_S", "IQ2_XS", "IQ1_M",
+        "Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "Q4_0", "Q4_1",
+        "Q3_K_M", "Q3_K_S", "Q2_K", "F16", "F32", "BF16"};
+    for (const std::string& tag : known) {
+        std::string needle = "-" + tag + ".";
+        if (file_name.find(needle) != std::string::npos ||
+            file_name.find("_" + tag + ".") != std::string::npos) {
+            return tag;
+        }
+    }
+    return "-";
+}
+
+/// 单模型 Disk 大小（取 gguf 文件字节数，缺失时 "-"）
+std::string library_size_on_disk(const InstalledModel& model, const std::string& gguf) {
+    if (model.dir_utf8.empty() || gguf.empty()) return "-";
+    std::error_code ec;
+    const std::filesystem::path p =
+        path_from_utf8(model.dir_utf8) / path_from_utf8(gguf);
+    const auto bytes = std::filesystem::file_size(p, ec);
+    if (ec) return "-";
+    const double gb = static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
+    if (gb >= 1.0) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.2f GB", gb);
+        return buf;
+    }
+    return std::to_string(bytes) + " B";
+}
+
 std::vector<std::pair<std::string, std::string>> library_detail_fields(
     const InstalledModel& model, const ModelFixedParams& fixed, bool params_file_exists,
     const std::string& running_state) {
     std::vector<std::pair<std::string, std::string>> fields;
+    // 对齐单模型设置-模型信息.png 的 Model Information 字段
+    fields.emplace_back("Model", model.name.empty() ? std::string("-") : model.name);
+    fields.emplace_back("File", fixed.gguf.empty() ? std::string("-") : fixed.gguf);
+    fields.emplace_back("Format", fixed.gguf.empty() ? std::string("-") : "GGUF");
+    fields.emplace_back("Quantization", library_quant_from_file(fixed.gguf));
+    fields.emplace_back("Arch", "-（gguf 元数据未导出）");
+    std::string capabilities;
+    const std::string lower_name = [&] {
+        std::string s = model.name;
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    }();
+    if (lower_name.find("vision") != std::string::npos ||
+        lower_name.find("-vl") != std::string::npos ||
+        lower_name.find("vl-") != std::string::npos) {
+        capabilities = "Vision";
+    }
+    if (!capabilities.empty() &&
+        (lower_name.find("reasoning") != std::string::npos ||
+         lower_name.find("-r1") != std::string::npos ||
+         lower_name.find("think") != std::string::npos)) {
+        capabilities += ", ";
+    }
+    if (lower_name.find("reasoning") != std::string::npos ||
+        lower_name.find("-r1") != std::string::npos ||
+        lower_name.find("think") != std::string::npos) {
+        capabilities += "Reasoning";
+    }
+    fields.emplace_back("Capabilities", capabilities.empty() ? std::string("-") : capabilities);
+    fields.emplace_back("Domain", fixed.max_context_length > 0
+                                     ? (std::to_string(fixed.max_context_length / 1024) + "k")
+                                     : std::string("-"));
+    fields.emplace_back("Size on disk", library_size_on_disk(model, fixed.gguf));
     fields.emplace_back("模型", model.name.empty() ? std::string("-") : model.name);
     fields.emplace_back("形态", model.two_level ? "两层（发布者/模型）" : "单层（目录名）");
     fields.emplace_back("目录", model.dir_utf8.empty() ? std::string("-") : model.dir_utf8);

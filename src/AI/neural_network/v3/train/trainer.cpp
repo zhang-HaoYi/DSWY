@@ -31,6 +31,7 @@
 
 #include "AI/neural_network/core/cpu_dispatch.h"
 #include "AI/neural_network/data/detect_dataset.h"
+#include "AI/neural_network/data/dswy_dataset.h"
 #include "AI/neural_network/loss/yolov8_loss.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/composite_operator.h"
@@ -55,6 +56,12 @@ namespace AI::neural_network::v3::train {
 
 namespace {
 
+// pose 训练的默认 loss scale 初值（autocast 开启 + 未显式给合法 scale 时）。默认 2^16
+// 与 kpt 权重（pose=12）及反解码 2*stride 相乘后会超出 fp16 上限（65504），GradScaler
+// 丢步；取 4 使最坏 x/y 输出梯度 12*4=48、反解码后 48*64=3072，经尾层/CBS 反向
+// 逐层放大后仍在 fp16 安全区内。
+constexpr float kPoseDefaultLossScaleInit = 4.0f;
+
 // ── 小工具：错误消息统一「确定性前缀 + 说明」形态（与 T1/T2 同款） ──────────────
 std::string err(const char* code, const std::string& what) {
     return std::string(code) + " " + what;
@@ -73,6 +80,25 @@ bool read_int(const std::map<std::string, std::any>& m, const std::string& key, 
     }
     if (auto* p = std::any_cast<double>(&it->second)) {
         out = static_cast<int>(*p);
+        return true;
+    }
+    return false;
+}
+
+bool read_bool(const std::map<std::string, std::any>& m, const std::string& key,
+               bool& out) {
+    auto it = m.find(key);
+    if (it == m.end()) return false;
+    if (auto* p = std::any_cast<bool>(&it->second)) {
+        out = *p;
+        return true;
+    }
+    if (auto* p = std::any_cast<int>(&it->second)) {
+        out = *p != 0;
+        return true;
+    }
+    if (auto* p = std::any_cast<std::int64_t>(&it->second)) {
+        out = *p != 0;
         return true;
     }
     return false;
@@ -99,6 +125,33 @@ bool read_int_list(const std::map<std::string, std::any>& m, const std::string& 
         return true;
     }
     return false;
+}
+
+// 配置 loss.params（std::any）→ 计划损失参数表（类型化 ParamValue）。类型不在白名单
+// 的键被忽略（不猜值）；同名键由调用方已有 loss_params 覆盖。
+void merge_config_loss_params(Params& out, const std::map<std::string, std::any>& in) {
+    for (const auto& [k, a] : in) {
+        if (auto* p = std::any_cast<int>(&a)) {
+            out[k] = static_cast<std::int64_t>(*p);
+        } else if (auto* p = std::any_cast<std::int64_t>(&a)) {
+            out[k] = *p;
+        } else if (auto* p = std::any_cast<double>(&a)) {
+            out[k] = *p;
+        } else if (auto* p = std::any_cast<float>(&a)) {
+            out[k] = static_cast<double>(*p);
+        } else if (auto* p = std::any_cast<bool>(&a)) {
+            out[k] = *p;
+        } else if (auto* p = std::any_cast<std::string>(&a)) {
+            out[k] = *p;
+        } else if (auto* p = std::any_cast<std::vector<int>>(&a)) {
+            std::vector<std::int64_t> v;
+            v.reserve(p->size());
+            for (int x : *p) v.push_back(x);
+            out[k] = std::move(v);
+        } else if (auto* p = std::any_cast<std::vector<double>>(&a)) {
+            out[k] = *p;
+        }
+    }
 }
 
 // num_classes 的三种状态（与 v1 dag_trainer 的 auto 判定同义：字符串 auto / 负整数 /
@@ -422,11 +475,10 @@ void Trainer::init(const NetworkConfig& net) {
     // 只改副本：auto 的类别数解析后写回副本，调用方的 NetworkConfig 不被改写
     NetworkConfig resolved = net;
     OperatorConfig* head = nullptr;
+    OperatorConfig* pose_head = nullptr;
     for (auto& op : resolved.operators) {
-        if (op.type == "detect_head") {
-            head = &op;
-            break;
-        }
+        if (op.type == "detect_head" && head == nullptr) head = &op;
+        if (op.type == "pose_head" && pose_head == nullptr) pose_head = &op;
     }
     if (head == nullptr) {
         fail(kErrTrainerGraph, "NetworkConfig 无 detect_head 算子，无法派生 det 训练任务");
@@ -506,6 +558,131 @@ void Trainer::init(const NetworkConfig& net) {
     strides_ = strides;
     class_names_ = train_ds_->class_names();
 
+    // ── 3.5) pose_head 事实与 DSWY 元数据（T2：det+kpt 双任务）──────────────────
+    // 结构事实（kpt_channels / kpt_shape / strides / branch_depth / decode_folded）取自
+    // IR 的 pose_head 算子参数；物种与类别映射取自 DSWY 数据集元数据（protected 与
+    // keypoint_slot_by_category）。两者互不覆盖：图声明 kpt_channels 必须等于 3*kpt_shape[0]，
+    // head spec 派生通道必须等于图声明（V3T1007，由 apply_task_head_specs 把关）。
+    bool pose_active = false;
+    int pose_k = 0;
+    int pose_kpt_channels = 0;
+    std::vector<int> pose_strides;
+    int pose_branch_depth = 1;
+    std::vector<SpeciesKpt> pose_species;
+    std::vector<std::int64_t> pose_class_species;
+    if (pose_head != nullptr) {
+        if (pose_head->name.empty()) {
+            fail(kErrTrainerGraph, "pose_head 算子缺名字（IR 需要节点名作为任务分支节点）");
+            return;
+        }
+        std::vector<int> pose_kpt_shape;
+        if (!read_int_list(pose_head->params, "kpt_shape", pose_kpt_shape) ||
+            pose_kpt_shape.size() != 2 || pose_kpt_shape[0] < 1 || pose_kpt_shape[1] != 3) {
+            fail(kErrTrainerGraph, "pose_head 的 kpt_shape 缺失或不是 [K,3]");
+            return;
+        }
+        pose_k = pose_kpt_shape[0];
+        if (!read_int(pose_head->params, "kpt_channels", pose_kpt_channels) ||
+            pose_kpt_channels != 3 * pose_k) {
+            fail(kErrTrainerGraph, "pose_head 的 kpt_channels 与 3*kpt_shape[0] 不互洽");
+            return;
+        }
+        if (!read_int_list(pose_head->params, "strides", pose_strides) ||
+            pose_strides.size() != 3) {
+            pose_strides = {8, 16, 32};
+        }
+        for (int s : pose_strides) {
+            if (s <= 0 || img_size_ % s != 0) {
+                fail(kErrTrainerGraph,
+                     "pose_head 的 strides 非法或训练画布 " + std::to_string(img_size_) +
+                         " 不能被 stride " + std::to_string(s) + " 整除");
+                return;
+            }
+        }
+        if (!read_int(pose_head->params, "branch_depth", pose_branch_depth) ||
+            pose_branch_depth < 1) {
+            fail(kErrTrainerGraph, "pose_head 的 branch_depth 非法");
+            return;
+        }
+        bool decode_folded = false;
+        if (!read_bool(pose_head->params, "decode_folded", decode_folded) || !decode_folded) {
+            fail(kErrTrainerGraph, "pose_head 的 decode_folded 必须为 true（输出已解码，损失不得二次解码）");
+            return;
+        }
+        dswy_ = dynamic_cast<const ::AI::neural_network::data::DswyDataset*>(train_ds_);
+        if (dswy_ == nullptr) {
+            fail(kErrTrainerGraph,
+                 "pose_head 训练需要 DswyDataset 提供 kpt_shape / protected / 槽位元数据"
+                 "（当前数据集不是 DswyDataset）");
+            return;
+        }
+        const ::AI::neural_network::data::DswyMeta& meta = dswy_->meta();
+        if (static_cast<int>(meta.categories.size()) != nc) {
+            fail(kErrTrainerGraph,
+                 "DSWY 数据集类别元数据数 " + std::to_string(meta.categories.size()) +
+                     " 与训练类别数 nc=" + std::to_string(nc) + " 不一致");
+            return;
+        }
+        if (!meta.kpt_shape.empty()) {
+            if (meta.kpt_shape.size() != 2 || meta.kpt_shape[1] != 3 ||
+                meta.kpt_shape[0] != pose_k) {
+                fail(kErrTrainerGraph,
+                     "DSWY 数据集 info.kpt_shape 与 pose_head 图声明 [K,3] 不一致"
+                     "（K=" + std::to_string(pose_k) + "）");
+                return;
+            }
+        }
+        // 物种：按 DSWY 槽位语义做稀疏分配——模型结构只有一个 K 点关键点张量
+        // （kpt_shape=[K,3]，kpt_channels=3K），每个全局 slot 一个单点物种（slot=s），
+        // 类别按元数据 keypoint_slot_by_category 指向自己的 slot（保护类/无槽位类 -1）。
+        // 这样 class_kpt_offset/class_kpt_channels 让每个类只监督/解码自己的槽位，未
+        // 占用 slot 保留为 padding（kpt_channels 仍为 3K）。
+        pose_species.clear();
+        for (int s = 0; s < pose_k; ++s) {
+            SpeciesKpt sp;
+            sp.name = "dswy_slot_" + std::to_string(s);
+            sp.keypoints = 1;
+            sp.crop = false;
+            sp.slot = s;
+            pose_species.push_back(std::move(sp));
+        }
+        pose_class_species.assign(static_cast<std::size_t>(nc), -1);
+        for (int c = 0; c < nc; ++c) {
+            const auto& cat = meta.categories[static_cast<std::size_t>(c)];
+            if (cat.protected_flag) continue;
+            if (cat.keypoint_slot < 0) {
+                if (!cat.keypoints.empty()) {
+                    fail(kErrTrainerGraph,
+                         "DSWY 类别 " + std::to_string(c) + "（" + cat.name +
+                             "）声明了所属关键点但 keypoint_slot_by_category 未给出槽位");
+                    return;
+                }
+                continue;
+            }
+            if (cat.keypoint_slot >= pose_k) {
+                fail(kErrTrainerGraph,
+                     "DSWY 类别 " + std::to_string(c) + " 的槽位 " +
+                         std::to_string(cat.keypoint_slot) + " 超出 pose_head K=" +
+                         std::to_string(pose_k));
+                return;
+            }
+            pose_class_species[static_cast<std::size_t>(c)] = cat.keypoint_slot;
+        }
+        pose_active = true;
+        has_kpt_ = true;
+        kpt_strides_ = pose_strides;
+        kpt_points_ = pose_k;
+        kpt_channels_ = pose_kpt_channels;
+        // 验证集关键点目标必须按验证集自身元数据取（evaluate_val 用 vds 的索引）。独立
+        // val_ds 不是 DswyDataset 时确定性拒绝，不静默用训练集元数据错配。
+        if (val_ds_ != nullptr && val_ds_ != train_ds_ &&
+            dynamic_cast<const ::AI::neural_network::data::DswyDataset*>(val_ds_) == nullptr) {
+            fail(kErrTrainerConfig,
+                 "pose 训练的独立验证集必须是 DswyDataset（关键点目标按 val 数据集元数据取）");
+            return;
+        }
+    }
+
     // ── 4) 配置 → IR（复用 v1 JSON 语法解析 + v3 canonicalize）─────────────────
     frontend::FrontendDiagnostics diag;
     auto fr = frontend::lower_json_config(resolved, &diag);
@@ -567,10 +744,58 @@ void Trainer::init(const NetworkConfig& net) {
     det_task.outputs = {det_value};
     det_task.head_spec = std::move(spec_params).value();
     det_task.loss = "det";  // 非空 = 该任务声明损失（compile_train 的入口条件）
-    ir.tasks = {det_task};
+    std::vector<Task> tasks;
+    tasks.push_back(det_task);
+    if (pose_active) {
+        const Node* pose_node = nullptr;
+        for (const auto& n : ir.nodes) {
+            if (n.op_key == "pose_head") {
+                pose_node = &n;
+                break;
+            }
+        }
+        if (pose_node == nullptr) {
+            fail(kErrTrainerGraph, "IR 中没有 pose_head 节点（lowering 未发射该节点）");
+            return;
+        }
+        const auto pose_out = pose_node->outputs.find("output_00");
+        if (pose_out == pose_node->outputs.end()) {
+            fail(kErrTrainerGraph, "pose_head 节点无 output_00 端口声明");
+            return;
+        }
+        const std::string pose_value = pose_out->second;
+        if (std::find(ir.outputs.begin(), ir.outputs.end(), pose_value) == ir.outputs.end()) {
+            fail(kErrTrainerGraph, "pose_head 输出 " + pose_value + " 不是图输出，无法作为损失输入");
+            return;
+        }
+        HeadSpec kspec;
+        kspec.kind = "kpt";
+        kspec.branch_node = pose_node->name;
+        kspec.num_classes = nc;
+        kspec.reg_max = reg_max;
+        kspec.branch_depth = pose_branch_depth;
+        kspec.strides.assign(pose_strides.begin(), pose_strides.end());
+        kspec.species = pose_species;
+        kspec.class_species = pose_class_species;
+        kspec.embed_dim = 0;
+        kspec.outputs = {pose_value};
+        auto kspec_params = head_spec_to_params(kspec);
+        if (!kspec_params.ok()) {
+            fail(kErrTrainerGraph, "kpt head spec 编码失败（" + kspec_params.message() + "）");
+            return;
+        }
+        Task kpt_task;
+        kpt_task.name = "kpt";
+        kpt_task.kind = "kpt";
+        kpt_task.outputs = {pose_value};
+        kpt_task.head_spec = std::move(kspec_params).value();
+        kpt_task.loss = "kpt";
+        tasks.push_back(kpt_task);
+    }
+    ir.tasks = std::move(tasks);
     auto applied = apply_task_head_specs(ir);
     if (!applied.ok()) {
-        fail(kErrTrainerGraph, "det 任务 head spec 注入失败（" + applied.message() + "）");
+        fail(kErrTrainerGraph, "任务 head spec 注入失败（" + applied.message() + "）");
         return;
     }
 
@@ -600,8 +825,17 @@ void Trainer::init(const NetworkConfig& net) {
     compile::ensure_builtin_registered(reg);
     compile::CompileOptions copts;
     copts.variant = PlanVariant::train;
-    // 计划直接收同一份 TrainOptions（不再逐字段抄到第二个结构）
-    auto plan_r = compile_train(ir, reg, copts, cfg_);
+    // 计划直接收同一份 TrainOptions（不再逐字段抄到第二个结构）；损失参数表 =
+    // 配置 loss.params（std::any → 类型化）+ 调用方显式给的 TrainOptions.loss_params
+    // （后者覆盖前者）。head spec 内的 loss_* 键由 compile_train 按任务覆盖。
+    TrainOptions lopts = cfg_;
+    {
+        Params merged_loss;
+        merge_config_loss_params(merged_loss, resolved.loss.params);
+        for (const auto& [k, v] : cfg_.loss_params) merged_loss[k] = v;
+        lopts.loss_params = std::move(merged_loss);
+    }
+    auto plan_r = compile_train(ir, reg, copts, lopts);
     if (!plan_r.ok()) {
         fail(kErrTrainerPlan, "compile_train 失败（" + plan_r.message() + "）");
         return;
@@ -612,11 +846,21 @@ void Trainer::init(const NetworkConfig& net) {
         return;
     }
     if (plan_->losses.empty()) {
-        fail(kErrTrainerPlan, "train 计划无损失节点（det 任务声明未被消费）");
+        fail(kErrTrainerPlan, "train 计划无损失节点（任务声明未被消费）");
         return;
     }
-    // det 输出名与下标以计划为权威（与任务声明逐字一致性由计划保证）
-    det_value_ = plan_->losses.front().pred_value;
+    // det / kpt 输出名与下标以计划为权威（与任务声明逐字一致性由计划保证）
+    const LossNodeSpec* det_loss = nullptr;
+    const LossNodeSpec* kpt_loss = nullptr;
+    for (const auto& ln : plan_->losses) {
+        if (ln.spec.has_det() && det_loss == nullptr) det_loss = &ln;
+        if (ln.spec.has_kpt() && kpt_loss == nullptr) kpt_loss = &ln;
+    }
+    if (det_loss == nullptr) {
+        fail(kErrTrainerPlan, "train 计划没有 det 损失节点（det 任务声明未被消费）");
+        return;
+    }
+    det_value_ = det_loss->pred_value;
     bool det_found = false;
     for (std::size_t i = 0; i < plan_->plan.outputs.size(); ++i) {
         if (plan_->plan.outputs[i] == det_value_) {
@@ -629,6 +873,70 @@ void Trainer::init(const NetworkConfig& net) {
         fail(kErrTrainerPlan, "train 计划的输出表不含 det 输出 " + det_value_);
         return;
     }
+    if (has_kpt_) {
+        if (kpt_loss == nullptr) {
+            fail(kErrTrainerPlan, "train 计划没有 kpt 损失节点（kpt 任务声明未被消费）");
+            return;
+        }
+        kpt_value_ = kpt_loss->pred_value;
+        bool kpt_found = false;
+        for (std::size_t i = 0; i < plan_->plan.outputs.size(); ++i) {
+            if (plan_->plan.outputs[i] == kpt_value_) {
+                kpt_output_index_ = i;
+                kpt_found = true;
+                break;
+            }
+        }
+        if (!kpt_found) {
+            fail(kErrTrainerPlan, "train 计划的输出表不含 kpt 输出 " + kpt_value_);
+            return;
+        }
+        kpt_spec_ = kpt_loss->spec;
+        // vis 概率口径由 compile_train 依据 pose_head.decode_folded 写入计划节点参数并
+        // 派生（Trainer 与 TrainRunner/直接消费 plan 的路径共用），本类不再本地改写。
+        if (!kpt_spec_.kpt_vis_is_probability) {
+            fail(kErrTrainerPlan,
+                 "pose 训练的 kpt 损失未携带概率 vis 口径（kpt_vis_is_probability=false，"
+                 "计划派生缺失）");
+            return;
+        }
+        kpt_channels_ = kpt_spec_.kpt_channels();
+        kpt_max_k_ = kpt_spec_.max_k;
+        if (kpt_channels_ != 3 * kpt_points_) {
+            fail(kErrTrainerPlan,
+                 "kpt 损失通道数 " + std::to_string(kpt_channels_) + " 与 pose_head kpt_channels " +
+                     std::to_string(3 * kpt_points_) + " 不一致");
+            return;
+        }
+        kpt_scale_ws_.clear();
+        kpt_scale_hs_.clear();
+        kpt_anchors_ = 0;
+        for (int s : kpt_strides_) {
+            const int ws = img_size_ / s;
+            const int hs = img_size_ / s;
+            if (ws <= 0 || hs <= 0) {
+                fail(kErrTrainerPlan, "kpt 尺度网格为 0（img_size=" + std::to_string(img_size_) +
+                                          " stride=" + std::to_string(s) + "）");
+                return;
+            }
+            kpt_scale_ws_.push_back(ws);
+            kpt_scale_hs_.push_back(hs);
+            kpt_anchors_ += static_cast<std::size_t>(ws) * static_cast<std::size_t>(hs);
+        }
+        // max_k 是类内最大关键点数（稀疏槽位口径每类 1 个点 => 1），不是图 K（K 是
+        // 全局槽位数，kpt_channels=3K）。两者关系由 class_kpt_channels 校验。
+        int max_class_pts = 0;
+        for (std::int64_t ch : kpt_spec_.class_kpt_channels) {
+            if (ch > 0) max_class_pts = std::max(max_class_pts, static_cast<int>(ch / 3));
+        }
+        if (kpt_max_k_ < 1 || kpt_max_k_ != max_class_pts) {
+            fail(kErrTrainerPlan, "kpt 损失 max_k=" + std::to_string(kpt_max_k_) +
+                                      " 与 class_kpt_channels 最大类内点数 " +
+                                      std::to_string(max_class_pts) + " 不一致");
+            return;
+        }
+    }
+    cfg_.loss_params = std::move(lopts.loss_params);
 
     // ── 7.5) 混合精度（T13/T14）+ 动态 loss scale 配置 ───────────────────────
     // 库侧缺省 autocast=false ⇒ 不构造 scope、不钉路线、scaler enabled=false ⇒
@@ -665,7 +973,20 @@ void Trainer::init(const NetworkConfig& net) {
     fp16_active_ = autocast_gpu;
     // scaler 与 precision scope 同门：仅 autocast 且非 CPU 启用；OFF 轨 S≡1、缩放/解除
     // 两处调用方短路与 v1 对齐。
-    grad_scaler_.configure(cfg_.loss_scale_init, cfg_.loss_scale_growth_interval, autocast_gpu);
+    // pose 默认 loss scale：缺省 2^16 乘上 kpt 权重（pose=12）与反解码 2*stride 后
+    // 在 fp16 梯度缓冲中溢出，GradScaler 会持续丢步。pose 训练未显式给合法 scale 时
+    // 用安全默认值（kPoseDefaultLossScaleInit），默认路径不丢步；显式给出的合法值仍
+    // 按用户配置生效。
+    float scale_init = cfg_.loss_scale_init;
+    if (autocast_gpu && has_kpt_ &&
+        !(scale_init >= 1.0f && scale_init <= training::internal::GradScaler::kMaxScale)) {
+        scale_init = kPoseDefaultLossScaleInit;
+        if (cfg_.log) {
+            print(MES::_inf, "[trainer] pose 训练默认 loss_scale_init={}（默认 2^16 会使 "
+                             "kpt 梯度在 fp16 缓冲溢出丢步）", scale_init);
+        }
+    }
+    grad_scaler_.configure(scale_init, cfg_.loss_scale_growth_interval, autocast_gpu);
 
     // ── 8) 执行体 + 损失桥 ────────────────────────────────────────────────────
     session_ = std::make_unique<run::TrainSession>(*plan_);
@@ -867,19 +1188,39 @@ mylib::result<::AI::neural_network::data::Sample> Trainer::fetch(
     return mylib::result<::AI::neural_network::data::Sample>::success(std::move(value));
 }
 
-mylib::result<Tensor> Trainer::forward_det(const Tensor& input) {
+mylib::result<void> Trainer::forward_outputs(const Tensor& input, Tensor& det,
+                                               Tensor& kpt) {
     auto out = session_->forward({input});
     if (!out.ok()) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<void>::failure(
             out.error(), err(kErrTrainerStep, "前向失败（" + out.message() + "）"));
     }
     auto& outs = out.value();
     if (det_output_index_ >= outs.size()) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<void>::failure(
             mylib::error_code::internal_error,
             err(kErrTrainerStep, "前向输出个数与计划输出表不符"));
     }
-    const Tensor& pred = outs[det_output_index_];
+    det = outs[det_output_index_];
+    if (has_kpt_) {
+        if (kpt_output_index_ >= outs.size()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrTrainerStep, "前向输出表缺 kpt 输出"));
+        }
+        kpt = outs[kpt_output_index_];
+    }
+    return mylib::result<void>::success();
+}
+
+mylib::result<Tensor> Trainer::forward_det(const Tensor& input) {
+    Tensor det;
+    Tensor kpt;
+    auto r = forward_outputs(input, det, kpt);
+    if (!r.ok()) {
+        return mylib::result<Tensor>::failure(r.error(), r.message());
+    }
+    const Tensor& pred = det;
     const std::size_t expect = bridge_->expected_pred_size();
     if (pred.size() != expect) {
         return mylib::result<Tensor>::failure(
@@ -889,6 +1230,169 @@ mylib::result<Tensor> Trainer::forward_det(const Tensor& input) {
                     std::to_string(expect) + " 不一致（检查 strides / img_size / nc / reg_max）"));
     }
     return mylib::result<Tensor>::success(pred);
+}
+
+// ==============================================================================
+// pose 训练目标与 kpt 损失（v3/loss 自有实现；v1 Yolov8Loss 冻结不支持 kpt）
+// ==============================================================================
+
+// 已知限制（T2 质量轮登记，未获裁定前不改分配算法）：每尺度只取 GT 中心点落 1 个
+// anchor；同一 anchor 被多个 GT 框命中时后写覆盖前写（last-wins）。辣椒苗数据 640 画布
+// 0 冲突、64 画布 32 冲突（e2e 前 8 图的正关键点框未冲突）。冲突时不做确定性重分配。
+mylib::result<loss::KptTarget> Trainer::build_kpt_target(
+    const Tensor& target, std::size_t index,
+    const ::AI::neural_network::data::DswyDataset* ds) const {
+    auto fail = [](const std::string& m) {
+        return mylib::result<loss::KptTarget>::failure(
+            mylib::error_code::invalid_argument, "Trainer kpt 目标: " + m);
+    };
+    const ::AI::neural_network::data::DswyDataset* src = (ds != nullptr) ? ds : dswy_;
+    if (src == nullptr) return fail("数据集不是 DswyDataset");
+    if (target.size() % 5 != 0) return fail("目标行数不是 5 的倍数");
+    const std::size_t n_gt = target.size() / 5;
+    const int K = kpt_max_k_;
+    const std::size_t A = kpt_anchors_;
+    loss::KptTarget t;
+    t.anchors = static_cast<int>(A);
+    t.max_k = K;
+    t.cls.assign(A, 0.0f);
+    t.has.assign(A, 0.0f);
+    t.xy.assign(A * 2u * static_cast<std::size_t>(K), 0.0f);
+    t.vis.assign(A * static_cast<std::size_t>(K), 0.0f);
+
+    int iw = 0;
+    int ih = 0;
+    if (!src->image_size(index, iw, ih)) {
+        return fail("图像尺寸缺失（样本 " + std::to_string(index) + "）");
+    }
+    const float scale = static_cast<float>(img_size_) / static_cast<float>(std::max(iw, ih));
+    const float pad_x = (static_cast<float>(img_size_) - static_cast<float>(iw) * scale) * 0.5f;
+    const float pad_y = (static_cast<float>(img_size_) - static_cast<float>(ih) * scale) * 0.5f;
+    const auto keypoints = src->keypoints_for_image(index);
+    const float* gt = target.data();
+
+    // 类内压缩目标：每框只填本类自己的槽位（slot = class_kpt_offset/3 起 pts 个点），
+    // 目标按类内点序 j=0..pts-1 存放（最大类内点数 = K = kpt_max_k_）。与 loss 循环
+    // 的类内 j 索引一致；未占用/他类槽位不进目标。
+    std::vector<float> kxy(2u * static_cast<std::size_t>(K), 0.0f);
+    std::vector<float> kvis(static_cast<std::size_t>(K), 0.0f);
+    std::size_t scale_base = 0;
+    for (std::size_t g = 0; g < n_gt; ++g) {
+        const int cls = static_cast<int>(gt[g * 5 + 0]);
+        if (cls < 0 || cls >= num_classes_) continue;
+        const std::int64_t ch = kpt_spec_.class_kpt_channels[static_cast<std::size_t>(cls)];
+        if (ch <= 0) continue;
+        const std::int64_t off = kpt_spec_.class_kpt_offset[static_cast<std::size_t>(cls)];
+        if (off < 0 || off % 3 != 0) continue;
+        const int pts = static_cast<int>(ch / 3);
+        const int slot0 = static_cast<int>(off / 3);
+        std::fill(kxy.begin(), kxy.end(), 0.0f);
+        std::fill(kvis.begin(), kvis.end(), 0.0f);
+        bool any = false;
+        for (const auto& kp : keypoints) {
+            if (kp.annotation_index != static_cast<int>(g) || kp.from_generic) continue;
+            if (kp.slot < slot0 || kp.slot >= slot0 + pts) continue;  // 只取本类槽位
+            if (kp.slot - slot0 >= K) continue;
+            if (kp.v == ::AI::neural_network::data::dswy_visibility::absent) continue;
+            const std::size_t j = static_cast<std::size_t>(kp.slot - slot0);
+            kxy[2u * j + 0] = kp.x * scale + pad_x;
+            kxy[2u * j + 1] = kp.y * scale + pad_y;
+            kvis[j] = 1.0f;  // v=1（遮挡）与 v=2（准确）均按存在权重 1.0 参与
+            any = true;
+        }
+        if (!any) continue;  // 本框无关键点标注：不参与 kpt 损失
+        const float l = gt[g * 5 + 1];
+        const float tt = gt[g * 5 + 2];
+        const float r = gt[g * 5 + 3];
+        const float b = gt[g * 5 + 4];
+        const float cx = (l + r) * 0.5f * static_cast<float>(img_size_);
+        const float cy = (tt + b) * 0.5f * static_cast<float>(img_size_);
+        scale_base = 0;
+        for (std::size_t s = 0; s < kpt_strides_.size(); ++s) {
+            const int ws = kpt_scale_ws_[s];
+            const int hs = kpt_scale_hs_[s];
+            const std::size_t sps = static_cast<std::size_t>(ws) * static_cast<std::size_t>(hs);
+            const float stride = static_cast<float>(kpt_strides_[s]);
+            const int gx = static_cast<int>(cx / stride);
+            const int gy = static_cast<int>(cy / stride);
+            if (gx >= 0 && gx < ws && gy >= 0 && gy < hs) {
+                const std::size_t a = scale_base + static_cast<std::size_t>(gy) *
+                                                       static_cast<std::size_t>(ws) +
+                                      static_cast<std::size_t>(gx);
+                if (a < A) {
+                    t.has[a] = 1.0f;
+                    t.cls[a] = static_cast<float>(cls);
+                    for (int j = 0; j < K; ++j) {
+                        t.xy[a * 2u * static_cast<std::size_t>(K) +
+                             2u * static_cast<std::size_t>(j) + 0] =
+                            kxy[2u * static_cast<std::size_t>(j) + 0];
+                        t.xy[a * 2u * static_cast<std::size_t>(K) +
+                             2u * static_cast<std::size_t>(j) + 1] =
+                            kxy[2u * static_cast<std::size_t>(j) + 1];
+                        t.vis[a * static_cast<std::size_t>(K) +
+                              static_cast<std::size_t>(j)] =
+                            kvis[static_cast<std::size_t>(j)];
+                    }
+                }
+            }
+            scale_base += sps;
+        }
+    }
+    return mylib::result<loss::KptTarget>::success(std::move(t));
+}
+
+mylib::result<float> Trainer::kpt_loss_step(
+    const Tensor& pose_pred, const Tensor& target, std::size_t index,
+    std::vector<float>& dpred, float& pose_part, float& vis_part,
+    std::uint64_t& positives,
+    const ::AI::neural_network::data::DswyDataset* ds) const {
+    auto fail = [](const std::string& m) {
+        return mylib::result<float>::failure(mylib::error_code::invalid_argument,
+                                             "Trainer kpt 损失: " + m);
+    };
+    if (!has_kpt_) return fail("当前训练没有 kpt 任务");
+    const std::size_t kc = static_cast<std::size_t>(kpt_channels_);
+    const std::size_t A = kpt_anchors_;
+    if (pose_pred.ndim() != 3 || pose_pred.dim(0) != 1 || pose_pred.dim(1) != kc ||
+        pose_pred.dim(2) != A) {
+        return fail("pose 预测形状与 [1,kc,A] 不符");
+    }
+    // 预测值布局 [1,kpt_channels,A]（通道主序）→ 损失布局 [A,kpt_channels]（anchor 主序）
+    std::vector<float> kpt_pred(A * kc, 0.0f);
+    const float* pp = pose_pred.data();
+    for (std::size_t c = 0; c < kc; ++c) {
+        for (std::size_t a = 0; a < A; ++a) {
+            kpt_pred[a * kc + c] = pp[c * A + a];
+        }
+    }
+    auto kt = build_kpt_target(target, index, ds);
+    if (!kt.ok()) {
+        return mylib::result<float>::failure(kt.error(), kt.message());
+    }
+    loss::DetTarget dummy;
+    dummy.anchors = static_cast<int>(A);
+    dummy.nc = kpt_spec_.nc;
+    dummy.reg_max = kpt_spec_.reg_max;
+    auto lr = loss::compute_loss(kpt_spec_, {}, kpt_pred, dummy, kt.value());
+    if (!lr.ok()) {
+        return mylib::result<float>::failure(lr.error(), lr.message());
+    }
+    const auto& res = lr.value();
+    pose_part = static_cast<float>(res.parts.at("kpt.pose"));
+    vis_part = static_cast<float>(res.parts.at("kpt.vis"));
+    positives = static_cast<std::uint64_t>(res.positives);
+    const auto it = res.d_outputs.find(kpt_value_);
+    if (it == res.d_outputs.end()) return fail("损失结果缺 kpt 输出梯度");
+    const auto& ga = it->second;
+    if (ga.size() != A * kc) return fail("kpt 输出梯度元素数不符");
+    // 损失布局 [A,kc] → 输出 value 布局 [kc,A]（与注入该 value 的梯度槽形状一致）
+    dpred.assign(kc * A, 0.0f);
+    for (std::size_t c = 0; c < kc; ++c) {
+        for (std::size_t a = 0; a < A; ++a) {
+            dpred[c * A + a] = ga[a * kc + c];
+        }
+    }
+    return mylib::result<float>::success(static_cast<float>(res.total));
 }
 
 // ==============================================================================
@@ -987,6 +1491,9 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
     st.lr = lr;
     float epoch_loss = 0.0f;
     std::size_t total_samples = 0;
+    double kpt_pose_sum = 0.0;
+    double kpt_vis_sum = 0.0;
+    std::uint64_t kpt_pos_sum = 0;
     std::vector<float> batch_losses;
     batch_losses.reserve(train_batches_.size());
 
@@ -1055,31 +1562,69 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
                 V3TPROF_CONTEXT(static_cast<std::uint64_t>(epoch),
                                 static_cast<std::uint64_t>(bi), session_->forward_calls());
                 V3TPROF_TICK(t_forward);
-                auto pred = forward_det(input);
-                if (!pred.ok()) {
+                Tensor det_pred;
+                Tensor kpt_pred;
+                auto fo = forward_outputs(input, det_pred, kpt_pred);
+                if (!fo.ok()) {
                     return mylib::result<EpochStats>::failure(
-                        mylib::error_code::invalid_argument, pred.message());
+                        mylib::error_code::invalid_argument, fo.message());
                 }
                 V3TPROF_STAGE("forward", t_forward, 1, 1);
                 V3TPROF_TICK(t_loss);
-                auto step = bridge_->step_sample(pred.value(), target);
+                const std::size_t expect_det = bridge_->expected_pred_size();
+                if (det_pred.size() != expect_det) {
+                    return mylib::result<EpochStats>::failure(
+                        mylib::error_code::invalid_argument,
+                        err(kErrTrainerSample,
+                            "det 输出元素数 " + std::to_string(det_pred.size()) +
+                                " 与损失布局 " + std::to_string(expect_det) + " 不一致"));
+                }
+                auto step = bridge_->step_sample(det_pred, target);
                 if (!step.ok()) {
                     return mylib::result<EpochStats>::failure(
                         mylib::error_code::invalid_argument,
                         err(kErrTrainerStep, "样本损失与梯度失败（" + step.message() + "）"));
                 }
-                V3TPROF_STAGE("loss", t_loss, 1, 1);
                 batch_loss += step.value().loss;
+                std::vector<float> kpt_dpred;
+                if (has_kpt_) {
+                    float kp = 0.0f;
+                    float kv = 0.0f;
+                    std::uint64_t kpos = 0;
+                    auto kl = kpt_loss_step(kpt_pred, target, idxs[s], kpt_dpred, kp, kv, kpos);
+                    if (!kl.ok()) {
+                        return mylib::result<EpochStats>::failure(
+                            mylib::error_code::invalid_argument,
+                            err(kErrTrainerStep, "kpt 损失与梯度失败（" + kl.message() + "）"));
+                    }
+                    batch_loss += kl.value();
+                    kpt_pose_sum += kp;
+                    kpt_vis_sum += kv;
+                    kpt_pos_sum += kpos;
+                }
+                V3TPROF_STAGE("loss", t_loss, 1, 1);
                 // T13 loss scaling 缩放点（与 v1 同位置语义：dPred 进反向链之前整块 ×S）：
                 // OFF 轨（scaler 未启用）短路，不改 dPred 一个位；ON 轨 S==1 也短路。
                 if (grad_scaler_.enabled()) {
                     grad_scaler_.scale_buffer(step.value().dpred.data(), step.value().dpred.size());
+                    if (!kpt_dpred.empty()) {
+                        grad_scaler_.scale_buffer(kpt_dpred.data(), kpt_dpred.size());
+                    }
                 }
                 auto injected = session_->inject_dpred(det_value_, step.value().dpred);
                 if (!injected.ok()) {
                     return mylib::result<EpochStats>::failure(
                         mylib::error_code::invalid_argument,
                         err(kErrTrainerStep, "注入 dPred 失败（" + injected.message() + "）"));
+                }
+                if (has_kpt_) {
+                    auto injected_kpt = session_->inject_dpred(kpt_value_, kpt_dpred);
+                    if (!injected_kpt.ok()) {
+                        return mylib::result<EpochStats>::failure(
+                            mylib::error_code::invalid_argument,
+                            err(kErrTrainerStep,
+                                "注入 kpt dPred 失败（" + injected_kpt.message() + "）"));
+                    }
                 }
                 V3TPROF_TICK(t_backward);
                 auto backward = session_->backward();
@@ -1158,6 +1703,8 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
         V3TPROF_TICK(t_loss);
         std::vector<float> dpred_parts;
         std::size_t dpred_per = 0;
+        std::vector<float> kpt_dpred_parts;
+        std::size_t kpt_dpred_per = 0;
         for (std::size_t s = 0; s < nb; ++s) {
             const auto& outs = batch_out.value()[s];
             if (det_output_index_ >= outs.size()) {
@@ -1192,18 +1739,63 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
             }
             dpred_parts.insert(dpred_parts.end(), step.value().dpred.begin(),
                                step.value().dpred.end());
+            if (has_kpt_) {
+                if (kpt_output_index_ >= outs.size()) {
+                    return mylib::result<EpochStats>::failure(
+                        mylib::error_code::internal_error,
+                        err(kErrTrainerStep, "批前向输出表缺 kpt 输出"));
+                }
+                std::vector<float> kpt_dpred;
+                float kp = 0.0f;
+                float kv = 0.0f;
+                std::uint64_t kpos = 0;
+                auto kl = kpt_loss_step(outs[kpt_output_index_], batch_targets[s], idxs[s],
+                                        kpt_dpred, kp, kv, kpos);
+                if (!kl.ok()) {
+                    return mylib::result<EpochStats>::failure(
+                        mylib::error_code::invalid_argument,
+                        err(kErrTrainerStep, "kpt 损失与梯度失败（" + kl.message() + "）"));
+                }
+                batch_loss += kl.value();
+                kpt_pose_sum += kp;
+                kpt_vis_sum += kv;
+                kpt_pos_sum += kpos;
+                if (s == 0) {
+                    kpt_dpred_per = kpt_dpred.size();
+                    kpt_dpred_parts.reserve(kpt_dpred_per * nb);
+                } else if (kpt_dpred.size() != kpt_dpred_per) {
+                    return mylib::result<EpochStats>::failure(
+                        mylib::error_code::internal_error,
+                        err(kErrTrainerStep,
+                            "批内 kpt dPred 元素数不一致（样本 " + std::to_string(s) + "）"));
+                }
+                kpt_dpred_parts.insert(kpt_dpred_parts.end(), kpt_dpred.begin(),
+                                       kpt_dpred.end());
+            }
         }
         V3TPROF_STAGE("loss", t_loss, nb, nb);
         // T13 loss scaling 缩放点（批化节拍）：整批 dPred 栈化之后、注入之前整块 ×S；
         // 与逐样本路径同义（每个样本的 dPred 都放大 S，反向产出的参数梯度同样带 S）。
         if (grad_scaler_.enabled()) {
             grad_scaler_.scale_buffer(dpred_parts.data(), dpred_parts.size());
+            if (!kpt_dpred_parts.empty()) {
+                grad_scaler_.scale_buffer(kpt_dpred_parts.data(), kpt_dpred_parts.size());
+            }
         }
         auto injected = session_->inject_dpred(det_value_, dpred_parts);
         if (!injected.ok()) {
             return mylib::result<EpochStats>::failure(
                 mylib::error_code::invalid_argument,
                 err(kErrTrainerStep, "注入批 dPred 失败（" + injected.message() + "）"));
+        }
+        if (has_kpt_) {
+            auto injected_kpt = session_->inject_dpred(kpt_value_, kpt_dpred_parts);
+            if (!injected_kpt.ok()) {
+                return mylib::result<EpochStats>::failure(
+                    mylib::error_code::invalid_argument,
+                    err(kErrTrainerStep,
+                        "注入批 kpt dPred 失败（" + injected_kpt.message() + "）"));
+            }
         }
         V3TPROF_TICK(t_backward);
         auto backward = session_->backward();
@@ -1347,6 +1939,11 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
     st.train_loss = (total_samples > 0)
                         ? epoch_loss / static_cast<float>(total_samples)
                         : 0.0f;
+    if (has_kpt_ && total_samples > 0) {
+        st.kpt_pose_loss = static_cast<float>(kpt_pose_sum / static_cast<double>(total_samples));
+        st.kpt_vis_loss = static_cast<float>(kpt_vis_sum / static_cast<double>(total_samples));
+        st.kpt_positive_anchors = kpt_pos_sum;
+    }
 
     // ── 验证（v1 evaluate_loss 同口径：eval 模式、逐样本前向 + compute、不更新参数）──
     // T5：只控制「何时调用」，evaluate_val 的数值口径/采样语义不变。验证间隔条件：
@@ -1374,7 +1971,25 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
     if (epoch + 1 > completed_epochs_) completed_epochs_ = epoch + 1;
 
     if (cfg_.log) {
-        if (st.has_val) {
+        if (has_kpt_) {
+            if (st.has_val) {
+                print(MES::_inf,
+                      "[trainer] epoch {}/{} 完成: train_loss={:.6f} val_loss={:.6f} lr={:.6f} "
+                      "kpt_pose={:.6f} kpt_vis={:.6f} kpt_pos_anchors={} train_samples={} "
+                      "val_samples={} batches={} 耗时={:.3f}s steps={}",
+                      epoch, cfg_.epochs, st.train_loss, st.val_loss, st.lr,
+                      st.kpt_pose_loss, st.kpt_vis_loss, st.kpt_positive_anchors,
+                      st.train_samples, st.val_samples, st.batches, st.seconds, steps_);
+            } else {
+                print(MES::_inf,
+                      "[trainer] epoch {}/{} 完成: train_loss={:.6f} lr={:.6f} "
+                      "kpt_pose={:.6f} kpt_vis={:.6f} kpt_pos_anchors={} train_samples={} "
+                      "batches={} 耗时={:.3f}s steps={}",
+                      epoch, cfg_.epochs, st.train_loss, st.lr, st.kpt_pose_loss,
+                      st.kpt_vis_loss, st.kpt_positive_anchors, st.train_samples, st.batches,
+                      st.seconds, steps_);
+            }
+        } else if (st.has_val) {
             print(MES::_inf,
                   "[trainer] epoch {}/{} 完成: train_loss={:.6f} val_loss={:.6f} lr={:.6f} "
                   "train_samples={} val_samples={} batches={} 耗时={:.3f}s steps={}",
@@ -1435,6 +2050,9 @@ mylib::result<std::pair<float, std::size_t>> Trainer::evaluate_val() {
     auto* eval_loss = const_cast<LossBase*>(bridge_->loss());
     guard.enter_eval(*plan_, dynamic_cast<::AI::neural_network::loss::Yolov8Loss*>(eval_loss));
 
+    // 验证集自身的关键点元数据（独立 val_ds 时不能用训练集的 dswy_ 配 vds 的索引）。
+    const ::AI::neural_network::data::DswyDataset* vdswy =
+        has_kpt_ ? dynamic_cast<const ::AI::neural_network::data::DswyDataset*>(vds) : nullptr;
     double sum = 0.0;
     std::size_t count = 0;
     for (std::size_t idx : val_indices_) {
@@ -1444,11 +2062,23 @@ mylib::result<std::pair<float, std::size_t>> Trainer::evaluate_val() {
         Tensor input = std::move(value.input);
         Tensor target = std::move(value.target);
         if (input.ndim() == 3) input = input.unsqueeze(0);
-        auto pred = forward_det(input);
-        if (!pred.ok()) continue;
-        auto lv = eval_loss->compute(pred.value(), target);
+        Tensor det_pred;
+        Tensor kpt_pred;
+        auto fo = forward_outputs(input, det_pred, kpt_pred);
+        if (!fo.ok()) continue;
+        auto lv = eval_loss->compute(det_pred, target);
         if (!lv.ok()) continue;
-        sum += static_cast<double>(lv.value());
+        double sample_loss = static_cast<double>(lv.value());
+        if (has_kpt_) {
+            std::vector<float> kpt_dpred;
+            float kp = 0.0f;
+            float kv = 0.0f;
+            std::uint64_t kpos = 0;
+            auto kl = kpt_loss_step(kpt_pred, target, idx, kpt_dpred, kp, kv, kpos, vdswy);
+            if (!kl.ok()) continue;
+            sample_loss += static_cast<double>(kl.value());
+        }
+        sum += sample_loss;
         ++count;
     }
     if (count == 0) {

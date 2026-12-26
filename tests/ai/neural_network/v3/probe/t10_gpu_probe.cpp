@@ -1758,7 +1758,8 @@ int run_parent_mode() {
     std::vector<std::string> builder_keys;
     for (const KeyDef& kd : kKeys) builder_keys.push_back(kd.key);
     // T9 修复轮：核对口径 = 注册表键集 − 非 GPU 对拍排除集（kNonGpuParityKeys，
-    // 语义 = CPU-only、阶段 1 无 GPU 入口，现为 pose_head）== 探针键集（kKeys）。
+    // 语义 = 不适用本通用单输入算子对拍夹具的三输入复合头，现为 pose_head；T2 起
+    // pose_head 已有 GPU 入口）== 探针键集（kKeys）。
     const std::set<std::string> reg_set(keys.begin(), keys.end());
     const std::set<std::string> excl_set = t10_parity::non_gpu_parity_key_set();
     const std::set<std::string> reg_subset = t10_parity::gpu_parity_subset(reg_set);

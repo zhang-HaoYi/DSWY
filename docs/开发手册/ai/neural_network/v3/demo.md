@@ -623,12 +623,12 @@ build\bin\Release\yolov8_demo\run_yolov8_e2e.exe --v3 ^
 
 | 引擎 | 实现 | 产物（`res/models/<name>/`） | 性质 |
 |---|---|---|---|
-| V1（缺省） | v1 B 栈 DAGTrainer（examples/model/train/start_training.cpp 的 `training_body_v1`） | `<name>_config.json` + `<name>.onnx` + `class_name.txt` | **冻结**，行为与输出逐字不变 |
+| V1（缺省） | v1 B 栈 DAGTrainer（examples/model/train/start_training.cpp 的 `training_body_v1`） | `<name>_config.json` + `<name>.onnx` + `class_name.txt` | **冻结**，除 T3 的 class_name.txt 写出扩展外行为与输出逐字不变 |
 | V3 | `v3::train::Trainer` + `Trainer::save_onnx`（examples/model/train/train_v3.cpp） | `<name>.onnx` + `class_name.txt`（**不写 `_config.json`**） | v3 新训练后端 |
 
 **v1 训练冻结（唯一权威处）**
 
-v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它只作数据导出/功能基线，不再是性能门，也不接受顺手增强/修复。v1 分支的代码是原训练体**原样搬运**（仅函数名 `training_body` → `training_body_v1`，参数、语句顺序、日志文本零改动），`select`/`infer` 的 v1/v2 路径不受影响。任何要改 v1 训练语义的诉求都必须先经用户裁定，不得以「统一形制」为由改动。
+v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它只作数据导出/功能基线，不再是性能门，也不接受顺手增强/修复。v1 分支的代码是原训练体**原样搬运**（仅函数名 `training_body` → `training_body_v1`，参数、语句顺序、日志文本零改动），`select`/`infer` 的 v1/v2 路径不受影响。任何要改 v1 训练语义的诉求都必须先经用户裁定，不得以「统一形制」为由改动。**T3 例外（用户裁定 C5/D3）**：按 T3 要求把 category 清单写出块替换为库侧 `class_entries_from_dataset` + `save_class_entries_file` 共用路径（含保护类/槽位/kpt_shape 的扩展格式；无关键点元数据仍写旧纯类名格式），v1 训练其余代码不变。
 
 **界面接线（三处）**
 
@@ -658,7 +658,7 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 
 **产物与落盘口径**
 
-- 目录：`res/models/<model_name>/`；`class_name.txt` 与 v1 同格式（逐行类名，按 class id 升序）。
+- 目录：`res/models/<model_name>/`；`class_name.txt` 与 v1 同口径，共用库侧 `class_entries_from_dataset` + `save_class_entries_file`：有关键点元数据的 DSWY 数据集写扩展条目格式（`#mylib-class-entries v1` + `#kpt_shape=K,3` + `protected`/`slot` 属性），其余数据集保持旧纯类名逐行格式（按 class id 升序）；格式定义与 T4 消费见 [models/class_entries.md](../models/class_entries.md)。DSWY 类别名取 `DswyDataset::meta().categories`（其 `class_names()` 为空的历史缺口已补齐）。
 - `<name>.onnx`：结构取装配期同一份 IR（含 det 任务 head spec 与输入形状 `{1,3,img,img}`），权重取训练计划的算子表（只导前向节点）；导出走 T4 的标准域导出链路（`frontend::export_ir_to_onnx`，opset 13，自定义域计数 0），`input_dims` 按训练画布，`rule_set_version` / `bitmap_version` 取编译结果（导出端不编造）。
 - **T2 落盘对齐（2026-12-18）起**，训练完成后的目录恰为 `class_name.txt` + `<name>.onnx` + `<name>_best.onnx` + `<name>_final.onnx` + `validation/epoch_N/val_epoch_N.png` + `visualization/`（loss/lr/pr/f1 曲线 csv+png、混淆矩阵、summary），写盘全部落在库侧 `v3::train::Artifacts`（demo 只做配置映射与目录定位），口径与取证见 [train.md](./train.md) §13.9.1。
 - **不写 `_config.json`**（v3 弃用）；日志打印导出报告（nodes/initializers/elements/custom_nodes）与产物清单行。

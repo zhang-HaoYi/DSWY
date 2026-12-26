@@ -158,6 +158,65 @@ DEBUG_TEST_F(data_fixture, schema_true_source_and_head_layout) {
               << std::endl;
 }
 
+// ── ①b 稀疏槽位：显式 slot 物种、未占用 slot padding、每类独占 slot 与多关键点拒绝 ──
+DEBUG_TEST_F(data_fixture, schema_sparse_slots_and_head_layout) {
+    v3::HeadSpec spec;
+    spec.kind = "kpt";
+    spec.num_classes = 5;
+    spec.reg_max = 16;
+    for (int s = 0; s < 3; ++s) {
+        v3::SpeciesKpt sp;
+        sp.name = "slot_" + std::to_string(s);
+        sp.keypoints = 1;
+        sp.crop = false;
+        sp.slot = s;
+        spec.species.push_back(std::move(sp));
+    }
+    spec.class_species = {-1, 1, 2, -1, -1};
+    auto lay = v3::derive_head_layout(spec);
+    DEBUG_ASSERT_TRUE(lay.ok());
+    const std::vector<std::int64_t> want_off{-1, 3, 6, -1, -1};
+    const std::vector<std::int64_t> want_ch{0, 3, 3, 0, 0};
+    DEBUG_EXPECT_TRUE(lay.value().kpt_channels == 9);  // 保留 3K，未占用 slot0 是 padding
+    DEBUG_EXPECT_TRUE(lay.value().class_kpt_offset == want_off);
+    DEBUG_EXPECT_TRUE(lay.value().class_kpt_channels == want_ch);
+    DEBUG_EXPECT_TRUE((lay.value().loss_mask_shape == std::vector<std::int64_t>{5, 3}));
+
+    auto cfg = kpt_schema_from_head_spec(spec);
+    DEBUG_ASSERT_TRUE(cfg.ok());
+    if (cfg.ok()) {
+        const std::vector<std::int64_t> want_slot{-1, 1, 2, -1, -1};
+        DEBUG_EXPECT_TRUE(cfg.value().num_keypoints == 3);
+        DEBUG_EXPECT_TRUE(cfg.value().class_slot == want_slot);
+        DEBUG_EXPECT_TRUE(cfg.value().class_kpt_offset() == want_off);
+        DEBUG_EXPECT_TRUE(cfg.value().class_kpt_channels() == want_ch);
+        DEBUG_EXPECT_TRUE(cfg.value().kpt_channels() == 9);
+        DEBUG_EXPECT_TRUE(cfg.value().loss_mask_shape() ==
+                          std::vector<std::int64_t>({5, 9}));
+        auto consistent = assert_layout_consistent(cfg.value(), lay.value());
+        DEBUG_EXPECT_TRUE(consistent.ok());
+        if (!consistent.ok()) std::cout << "[schema-sparse] " << consistent.message() << std::endl;
+    }
+
+    // 显式 slot 物种多关键点：拒绝（不得绕过每类恰好 1 点约束）
+    {
+        v3::HeadSpec bad = spec;
+        bad.species[0].keypoints = 2;
+        DEBUG_EXPECT_FALSE(v3::derive_head_layout(bad).ok());
+        DEBUG_EXPECT_FALSE(kpt_schema_from_head_spec(bad).ok());
+    }
+    // 两类共享同一 slot：derive 可派生通道，但 schema 保留每类独占 slot ⇒ V3D3011 拒绝
+    {
+        v3::HeadSpec shared = spec;
+        shared.class_species = {-1, 0, 0, -1, -1};
+        auto bad = kpt_schema_from_head_spec(shared);
+        DEBUG_EXPECT_FALSE(bad.ok());
+        if (!bad.ok()) {
+            std::cout << "[schema-sparse] shared slot => " << bad.message() << std::endl;
+        }
+    }
+}
+
 // ── ② 改表零代码 + 配置级反例 ───────────────────────────────────────────────
 DEBUG_TEST_F(data_fixture, schema_is_declarative_no_hardcoding) {
     const char* json = R"({

@@ -8,6 +8,7 @@
 #include "AI/neural_network/data/dswy_dataset.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -38,12 +39,14 @@ DswyDataset::DswyDataset(std::vector<ImageEntry> images,
                          std::vector<std::vector<DswyKeypoint>> keypoints_by_image,
                          bool has_video_frames,
                          bool is_legacy,
-                         std::unordered_map<int, std::string> video_files)
+                         std::unordered_map<int, std::string> video_files,
+                         DswyMeta meta)
     : DetectDataset(std::move(images), images_dir, img_size, cache_size,
                     std::move(video_files))
     , keypoints_by_image_(std::move(keypoints_by_image))
     , has_video_frames_(has_video_frames)
-    , is_legacy_(is_legacy) {}
+    , is_legacy_(is_legacy)
+    , meta_(std::move(meta)) {}
 
 mylib::result<DswyDataset> DswyDataset::load_file(
     const std::filesystem::path& dswy_path,
@@ -140,6 +143,7 @@ mylib::result<DswyDataset> DswyDataset::load_file(
             kp.v = to_visibility(static_cast<parser::dswy::visibility>(v));
             kp.image_index = static_cast<int>(image_index);
             kp.annotation_index = annotation_index;
+            kp.slot = static_cast<int>(k / 3);
             keypoints_by_image[image_index].push_back(kp);
         }
     }
@@ -166,13 +170,61 @@ mylib::result<DswyDataset> DswyDataset::load_file(
         keypoints_by_image[it->second].push_back(kp);
     }
 
+    // ── 元数据（kpt_shape / keypoint_slot_by_category / categories.protected）──
+    // 类别表按「稠密 class_id 升序」排：与 DetectDataset 的 densify 同源（同图 boxes 的
+    // 原始 category_id 去重升序），下标即训练侧 class_id。未知/缺失字段保持缺省，
+    // 由消费方做确定性拒绝，不猜值。
+    DswyMeta meta;
+    {
+        std::set<int> ids;
+        for (const auto& img : images) {
+            for (const auto& b : img.boxes) {
+                if (b.class_id >= 0) ids.insert(b.class_id);
+            }
+        }
+        std::map<int, const parser::dswy::category*> cat_of;
+        for (const auto& c : ds.categories) cat_of[c.id] = &c;
+        std::map<int, int> slot_of_cat;
+        const auto& info_extra = ds.info_data.extra;
+        if (info_extra.is_object()) {
+            const auto& obj = info_extra.as_object();
+            auto shp = obj.find("kpt_shape");
+            if (shp != obj.end() && shp->second.is_array()) {
+                for (const auto& x : shp->second.as_array()) {
+                    if (x.is_number()) meta.kpt_shape.push_back(static_cast<int>(x.as_number()));
+                }
+            }
+            auto sl = obj.find("keypoint_slot_by_category");
+            if (sl != obj.end() && sl->second.is_object()) {
+                for (const auto& kv : sl->second.as_object()) {
+                    if (!kv.second.is_number()) continue;
+                    const int cid = std::atoi(kv.first.c_str());
+                    slot_of_cat[cid] = static_cast<int>(kv.second.as_number());
+                }
+            }
+        }
+        for (int dense_id : ids) {
+            DswyCategoryMeta m;
+            m.id = dense_id;
+            auto cit = cat_of.find(dense_id);
+            if (cit != cat_of.end()) {
+                m.name = cit->second->name;
+                m.protected_flag = cit->second->protected_flag;
+                m.keypoints = cit->second->keypoints;
+            }
+            auto sit = slot_of_cat.find(dense_id);
+            if (!m.protected_flag && sit != slot_of_cat.end()) {
+                m.keypoint_slot = sit->second;
+            }
+            meta.categories.push_back(std::move(m));
+        }
+    }
+
     DswyDataset result(std::move(images), images_dir, img_size, cache_size,
                        std::move(keypoints_by_image), has_video_frames,
-                       ds.is_legacy, std::move(video_files));
+                       ds.is_legacy, std::move(video_files), std::move(meta));
     // 类别名（稠密 id 升序；categories 缺失时保持空向量）
-    // DetectDataset 从 parser::json 填充；DSWY 的 categories 经 T1 透传在 extra 中不直接可用，
-    // 这里以轻量 json_value 重建 categories 数组复用 fill_class_names（不引入第三方依赖）
-    // 说明：所属点/通识点的 class_id 已由 category_id 稠密化到 [0,num_classes)，
+    // 所属点/通识点的 class_id 已由 category_id 稠密化到 [0,num_classes)，
     // class_names 仅作展示，缺失时调用方回退显示数值。
     return mylib::result<DswyDataset>::success(std::move(result));
 }
@@ -180,6 +232,13 @@ mylib::result<DswyDataset> DswyDataset::load_file(
 std::vector<DswyKeypoint> DswyDataset::keypoints_for_image(size_t image_index) const {
     if (image_index >= keypoints_by_image_.size()) return {};
     return keypoints_by_image_[image_index];
+}
+
+bool DswyDataset::image_size(size_t index, int& width, int& height) const {
+    if (index >= images_.size()) return false;
+    width = images_[index].width;
+    height = images_[index].height;
+    return width > 0 && height > 0;
 }
 
 } // namespace AI::neural_network::data

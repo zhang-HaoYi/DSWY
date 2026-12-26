@@ -67,8 +67,13 @@ GitResult<std::vector<std::string>> make_clone_argv(const std::string& url,
     }
 
     std::vector<std::string> argv;
-    argv.reserve(7);
+    argv.reserve(8);
     argv.emplace_back("clone");
+    // git 默认仅在 stderr 是 TTY 时输出进度；ProcessPipe 重定向为非 TTY 管道，
+    // 有进度回调时必须显式 --progress，否则 clone 期间无任何进度行上报。
+    if (options.on_progress) {
+        argv.emplace_back("--progress");
+    }
     if (options.bare) {
         argv.emplace_back("--bare");
     }
@@ -93,10 +98,14 @@ GitResult<std::vector<std::string>> make_pull_argv(const std::string& repo_dir,
     }
 
     std::vector<std::string> argv;
-    argv.reserve(5);
+    argv.reserve(6);
     argv.emplace_back("-C");
     argv.emplace_back(repo_dir);
     argv.emplace_back("pull");
+    // 与 clone 同口径：非 TTY 管道下必须强制 --progress 才有进度行
+    if (options.on_progress) {
+        argv.emplace_back("--progress");
+    }
     if (options.ff_only) {
         argv.emplace_back("--ff-only");
     }

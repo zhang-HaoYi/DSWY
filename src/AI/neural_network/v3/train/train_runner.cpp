@@ -294,10 +294,33 @@ mylib::result<loss::LossResult> TrainRunner::run_loss(const TrainInputs& in) {
                 mylib::error_code::invalid_argument,
                 "V3TR1009 单值预测不能同时作 det 与 kpt 项（需分任务/分张量）");
         }
+        bool kpt_channel_major = false;
+        int kpt_kc = 0;
+        int kpt_a = 0;
         if (ln.spec.has_det()) {
             det_pred.assign(pred.values().begin(), pred.values().end());
         } else {
-            kpt_pred.assign(pred.values().begin(), pred.values().end());
+            const int kc = ln.spec.kpt_channels();
+            // pose_head 输出布局 [1,kc,A]（通道主序）；loss 的 kpt 预测口径是 [A,kc]
+            // （anchor 主序，与 T7 合成链路 dense 输出 {A,kc} 一致）。按运行期张量形状
+            // 判定并转置，梯度再转回通道主序与 value 形状对齐（否则静默按错布局算损）。
+            if (kc > 0 && pred.ndim() == 3 && pred.dim(0) == 1 &&
+                static_cast<int>(pred.dim(1)) == kc) {
+                kpt_channel_major = true;
+                kpt_kc = kc;
+                kpt_a = static_cast<int>(pred.dim(2));
+                kpt_pred.assign(static_cast<std::size_t>(kpt_a) * static_cast<std::size_t>(kc),
+                                0.0f);
+                const float* pdata = pred.data();
+                for (int c = 0; c < kc; ++c) {
+                    for (int a = 0; a < kpt_a; ++a) {
+                        kpt_pred[static_cast<std::size_t>(a) * kc + c] =
+                            pdata[static_cast<std::size_t>(c) * kpt_a + a];
+                    }
+                }
+            } else {
+                kpt_pred.assign(pred.values().begin(), pred.values().end());
+            }
         }
         auto lr = loss::compute_loss(ln.spec, det_pred, kpt_pred, in.det, in.kpt);
         if (!lr.ok()) {
@@ -309,7 +332,23 @@ mylib::result<loss::LossResult> TrainRunner::run_loss(const TrainInputs& in) {
         for (const auto& [k, v] : one.parts) total.parts[k] += v;
         for (const auto& [k, v] : one.weighted) total.weighted[k] += v;
         total.positives = std::max(total.positives, one.positives);
-        for (const auto& [name, g] : one.d_outputs) total.d_outputs[name] = g;
+        for (const auto& [name, g] : one.d_outputs) {
+            if (kpt_channel_major && name == ln.spec.kpt_output &&
+                g.size() == static_cast<std::size_t>(kpt_a) * static_cast<std::size_t>(kpt_kc)) {
+                std::vector<float> cm(static_cast<std::size_t>(kpt_kc) *
+                                          static_cast<std::size_t>(kpt_a),
+                                      0.0f);
+                for (int c = 0; c < kpt_kc; ++c) {
+                    for (int a = 0; a < kpt_a; ++a) {
+                        cm[static_cast<std::size_t>(c) * kpt_a + a] =
+                            g[static_cast<std::size_t>(a) * kpt_kc + c];
+                    }
+                }
+                total.d_outputs[name] = std::move(cm);
+            } else {
+                total.d_outputs[name] = g;
+            }
+        }
         for (const auto& [k, v] : one.parts) (void)v;
     }
     return mylib::result<loss::LossResult>::success(std::move(total));

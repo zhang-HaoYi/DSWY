@@ -133,21 +133,20 @@ std::vector<std::int64_t> KptSchemaConfig::class_kpt_channels() const {
 
 std::vector<std::int64_t> KptSchemaConfig::class_kpt_offset() const {
     std::vector<std::int64_t> out(static_cast<std::size_t>(std::max<std::int64_t>(nc, 0)), -1);
-    std::int64_t off = 0;
     for (std::int64_t c = 0; c < nc; ++c) {
-        if (!has_keypoints(c)) continue;
-        out[static_cast<std::size_t>(c)] = off;
-        off += keypoint_dim;
+        const std::int64_t slot = slot_of(c);
+        if (slot < 0) continue;  // 作物/无槽位：结构上无通道
+        out[static_cast<std::size_t>(c)] = slot * keypoint_dim;
     }
     return out;
 }
 
 std::int64_t KptSchemaConfig::kpt_channels() const {
-    std::int64_t total = 0;
-    for (std::int64_t c = 0; c < nc; ++c) {
-        if (has_keypoints(c)) total += keypoint_dim;
-    }
-    return total;
+    // 稀疏槽位口径：raw 关键点通道跨度覆盖全部槽位（含未被任何类别占用的 padding
+    // slot）。不能对 class_kpt_channels 求和：那会把未占用 slot 挤掉、与图声明 3*K
+    // 及 T5 HeadLayout::kpt_channels 不一致。
+    if (num_keypoints <= 0) return 0;
+    return keypoint_dim * num_keypoints;
 }
 
 std::vector<std::int64_t> KptSchemaConfig::loss_mask_shape() const {
@@ -352,35 +351,17 @@ mylib::result<KptSchemaConfig> kpt_schema_from_head_spec(const HeadSpec& spec) {
                 std::to_string(spec.class_species.size()) + " != num_classes " +
                 std::to_string(spec.num_classes));
     }
-    // 非作物物种按草种表顺序分配连续 slot（与 T5 HeadLayout 的通道顺序同源）
-    cfg.class_slot.assign(static_cast<std::size_t>(std::max<std::int64_t>(spec.num_classes, 0)), -1);
-    cfg.class_names.assign(static_cast<std::size_t>(std::max<std::int64_t>(spec.num_classes, 0)), "");
-    std::int64_t next_slot = 0;
-    for (std::size_t c = 0; c < spec.class_species.size(); ++c) {
-        const std::int64_t sp = spec.class_species[c];
-        if (sp < 0 || static_cast<std::size_t>(sp) >= spec.species.size()) {
+    // 保留多关键点物种拒绝（硬约束：每个实例每类恰好 1 个 slot）。稀疏槽位由
+    // SpeciesKpt::slot 表达（显式 slot 物种 keypoints 必须为 1，由 derive_head_layout
+    // 把关），未占用 slot 保留为 padding，不压缩到前部。
+    for (const auto& s : spec.species) {
+        if (s.crop && s.keypoints != 0) {
             return mylib::result<KptSchemaConfig>::failure(
                 mylib::error_code::invalid_argument,
-                data_error_code(DataError::config_invalid) + " class_species[" +
-                    std::to_string(c) + "]=" + std::to_string(sp) + " 越界");
+                data_error_code(DataError::config_invalid) + " 作物物种 " + s.name +
+                    " 声明了 " + std::to_string(s.keypoints) + " 个关键点（结构冲突）");
         }
-        const auto& s = spec.species[static_cast<std::size_t>(sp)];
-        cfg.class_names[c] = s.name;
-        if (s.crop || s.keypoints == 0) {
-            if (s.crop && s.keypoints != 0) {
-                return mylib::result<KptSchemaConfig>::failure(
-                    mylib::error_code::invalid_argument,
-                    data_error_code(DataError::config_invalid) + " 作物物种 " + s.name +
-                        " 声明了 " + std::to_string(s.keypoints) + " 个关键点（结构冲突）");
-            }
-            cfg.class_slot[c] = -1;  // 作物/无关键点：结构上无 slot
-            continue;
-        }
-        if (s.keypoints != 1) {
-            // 硬约束（配置级，不是运行时过滤）：非作物物种每类**恰好 1 个**关键点
-            // ⇒ 每类恰好独占 1 个 slot（slot 被多类占用由 KptSchemaConfig::validate
-            // 报 V3D3011）。新口径：保护作物（无关键点）>=1、打击作物（有且只有
-            // 一个关键点）>=0 —— 两者都由草种表表达，代码里不写死任何类别数。
+        if (!s.crop && s.keypoints != 0 && s.keypoints != 1) {
             return mylib::result<KptSchemaConfig>::failure(
                 mylib::error_code::invalid_argument,
                 data_error_code(DataError::config_invalid) + " 物种 " + s.name + " 有 " +
@@ -389,9 +370,57 @@ mylib::result<KptSchemaConfig> kpt_schema_from_head_spec(const HeadSpec& spec) {
                     "（无关键点）>=1、打击作物（有且只有一个关键点）每类恰好 1 点）；"
                     "多关键点物种属 T11 复核项");
         }
-        cfg.class_slot[c] = next_slot++;
     }
-    cfg.num_keypoints = next_slot;
+    auto lay_r = derive_head_layout(spec);
+    if (!lay_r.ok()) {
+        return mylib::result<KptSchemaConfig>::failure(
+            lay_r.error(), data_error_code(DataError::config_invalid) + " " + lay_r.message());
+    }
+    const HeadLayout& lay = lay_r.value();
+    if (lay.kpt_channels % 3 != 0) {
+        return mylib::result<KptSchemaConfig>::failure(
+            mylib::error_code::invalid_argument,
+            data_error_code(DataError::config_invalid) + " HeadLayout.kpt_channels " +
+                std::to_string(lay.kpt_channels) + " 不是 keypoint_dim 的整数倍");
+    }
+    cfg.num_keypoints = lay.kpt_channels / 3;  // 全局槽位数（含 padding slot）
+    cfg.class_slot.assign(static_cast<std::size_t>(std::max<std::int64_t>(spec.num_classes, 0)), -1);
+    cfg.class_names.assign(static_cast<std::size_t>(std::max<std::int64_t>(spec.num_classes, 0)), "");
+    for (std::size_t c = 0; c < spec.class_species.size(); ++c) {
+        const std::int64_t sp = spec.class_species[c];
+        // 无物种映射（-1，作物/无槽位）用占位类名，保证 validate 的类名非空约束；
+        // 有映射取物种名。
+        cfg.class_names[c] = "class_" + std::to_string(c);
+        if (sp >= 0) {
+            if (static_cast<std::size_t>(sp) >= spec.species.size()) {
+                return mylib::result<KptSchemaConfig>::failure(
+                    mylib::error_code::invalid_argument,
+                    data_error_code(DataError::config_invalid) + " class_species[" +
+                        std::to_string(c) + "]=" + std::to_string(sp) + " 越界");
+            }
+            cfg.class_names[c] = spec.species[static_cast<std::size_t>(sp)].name;
+        }
+        if (lay.class_kpt_channels[c] <= 0) {
+            cfg.class_slot[c] = -1;  // 作物/无关键点：结构上无 slot
+            continue;
+        }
+        const std::int64_t off = lay.class_kpt_offset[c];
+        if (off < 0 || off % 3 != 0) {
+            return mylib::result<KptSchemaConfig>::failure(
+                mylib::error_code::invalid_argument,
+                data_error_code(DataError::config_invalid) + " 类别 " + std::to_string(c) +
+                    " 的 kpt 通道起点 " + std::to_string(off) + " 不是槽位边界");
+        }
+        const std::int64_t slot = off / 3;
+        if (slot >= cfg.num_keypoints) {
+            return mylib::result<KptSchemaConfig>::failure(
+                mylib::error_code::invalid_argument,
+                data_error_code(DataError::config_invalid) + " 类别 " + std::to_string(c) +
+                    " 的槽位 " + std::to_string(slot) + " 超出槽位数 " +
+                    std::to_string(cfg.num_keypoints));
+        }
+        cfg.class_slot[c] = slot;
+    }
     auto v = cfg.validate();
     if (!v.ok()) return mylib::result<KptSchemaConfig>::failure(v.error(), v.message());
     return mylib::result<KptSchemaConfig>::success(std::move(cfg));

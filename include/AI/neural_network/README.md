@@ -95,8 +95,11 @@ AI/neural_network/
 │   ├── inference_engine.h       # 推理引擎（GPU forward 接入 + 线性链 + DAG 模式 + DFL decode + NMS；load 支持 DAG 检查点 load_into，save 仅线性链）
 │   ├── async_inference_engine.h # 异步推理（单 worker 串行 predict + 有界输入队列深度 2 DropOldest + 结果单槽最新覆盖；GL worker 切绑 make_current_on_thread）
 │   └── post_processor.h         # PostProcessor 抽象 + PostProcessorRegistry（none/classify_softmax_topk/detect_dfl_nms 可插拔解码）
-├── models/
-│   └── model_manager.h          # 模型目录管理（list_models 扫描 <name>/_best/_final 三候选，_best > 无后缀 > _final；resolve_model_file；load_class_names 读 class_name.txt）
+├── models/                      # 实现均位于 src/AI/neural_network/models/ 下同名 .cpp
+│   ├── class_entries.h          # class_name.txt 扩展条目格式（#mylib-class-entries v1：kpt_shape/protected/slot；旧纯类名兼容；解析/序列化/写出）
+│   ├── class_entries_dataset.h  # 数据集元数据 -> 类别条目（DswyDataset::meta()，其余 class_names()；训练 v1/v3 共用）
+│   ├── class_palette.h          # 按条目数确定性派生每类颜色（RGB；颜色不入文件）
+│   └── model_manager.h          # 模型目录管理（list_models 扫描 <name>/_best/_final 三候选，_best > 无后缀 > _final；resolve_model_file；load_class_names/load_class_entries 读 class_name.txt，二者实现见 model_manager.cpp，其余历史方法内联保留）
 ├── runtime/                     # 运行时
 │   ├── runtime_scheduler.h      # DAG 并发调度器
 │   ├── dag_node.h               # DAG 节点

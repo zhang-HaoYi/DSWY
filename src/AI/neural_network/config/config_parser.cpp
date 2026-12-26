@@ -201,13 +201,23 @@ mylib::result<void> ConfigParser::validate(const NetworkConfig& config) {
             mylib::error_code::invalid_argument, "网络至少需要一个算子");
     }
 
+    // v3 专属复合算子的配置层面放行：pose_head 由 v3 算子契约注册表声明与创建
+    // （src/AI/neural_network/v3/compile/lower.cpp 的 ensure_builtin_registered），
+    // 不在 v1 算子工厂注册表登记，因此 v1 OperatorRegistry::create("pose_head") 仍确定性失败
+    // （tests/ai/neural_network/v3/test_pose_e2e.cpp 的 v1 不对称用例）。
+    // pose 预设（yolov8_pose_presets.h）含 pose_head 节点，validate 需要认得该类型；
+    // 这里只放行配置校验，不改变 v1 的创建能力，也不引入对 v3 注册表的链接依赖。
+    static const std::set<std::string> v3_config_only_types = {"pose_head"};
+
     // 检查算子类型是否已注册（registry 可能尚未初始化，此时跳过此检查）
     auto& registry = registry::OperatorRegistry::get_registry();
     auto registered = registry.names();
     if (!registered.empty()) {
         std::set<std::string> registered_set(registered.begin(), registered.end());
         for (const auto& op : config.operators) {
-            if (!op.type.empty() && registered_set.find(op.type) == registered_set.end()) {
+            if (!op.type.empty() &&
+                registered_set.find(op.type) == registered_set.end() &&
+                v3_config_only_types.find(op.type) == v3_config_only_types.end()) {
                 std::string msg = "算子类型未注册: \"" + op.type + "\"";
                 if (!op.name.empty()) {
                     msg += " (算子名称: \"" + op.name + "\")";

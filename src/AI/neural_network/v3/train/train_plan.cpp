@@ -52,6 +52,8 @@ Params loss_spec_to_params(const LossNodeSpec& n, const loss::LossSpec& s) {
     p["loss_dfl"] = F64(s.weights.dfl);
     p["loss_pose"] = F64(s.weights.pose);
     p["loss_vis"] = F64(s.weights.vis);
+    // 仅 true 时写入：无 kpt / 非概率 vis 的计划参数集与 hash 逐字不变（条件参数）。
+    if (s.kpt_vis_is_probability) p["kpt_vis_is_probability"] = I64(1);
     return p;
 }
 
@@ -194,6 +196,30 @@ mylib::result<TrainPlan> compile_train(const Ir& ir,
                 mylib::error_code::invalid_argument,
                 "V3TR1004 任务 \"" + task.name +
                     "\" 的损失布局非法（class_kpt_offset/class_kpt_channels 长度 != nc）");
+        }
+        // vis 概率口径由 pose_head 的图事实派生（decode_folded=true ⇒ 输出已是 sigmoid
+        // 概率，损失按 logit 空间 p-v 求导）。写入 plan 节点参数 ⇒ Trainer、TrainRunner
+        // 与直接消费 plan 的路径共用同一口径，不再有 Trainer 本地分叉。
+        if (is_kpt) {
+            const Node* branch = nullptr;
+            for (const auto& n : ir.nodes) {
+                if (n.name == spec.branch_node) {
+                    branch = &n;
+                    break;
+                }
+            }
+            if (branch != nullptr && branch->op_key == "pose_head") {
+                bool folded = false;
+                if (auto it = branch->params.find("decode_folded");
+                    it != branch->params.end()) {
+                    if (const auto* bv = std::get_if<bool>(&it->second)) {
+                        folded = *bv;
+                    } else if (const auto* iv = std::get_if<std::int64_t>(&it->second)) {
+                        folded = (*iv != 0);
+                    }
+                }
+                ln.spec.kpt_vis_is_probability = folded;
+            }
         }
         tp.losses.push_back(std::move(ln));
     }

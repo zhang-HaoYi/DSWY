@@ -222,22 +222,33 @@ DEBUG_TEST(lingshu_tui_server_chat, chat_max_tokens_follows_context_length) {
 // ===== 对话页：布局与键位 =====
 
 DEBUG_TEST(lingshu_tui_server_chat, chat_layout_allocates_header_stream_input) {
+    // 对话界面ui构型：导航栏 | 模型导航栏 | 右区（模型具体信息 / 对话框 / 输入框）
     const lsh::TuiChatLayout tall = lsh::tui_chat_layout({0, 0, 60, 20});
-    DEBUG_EXPECT_EQ(tall.header_.y, 0);
+    DEBUG_EXPECT_EQ(tall.model_nav_.x, 0);
+    DEBUG_EXPECT_EQ(tall.model_nav_.width, 13);
+    DEBUG_EXPECT_EQ(tall.model_nav_.height, 20);
+    DEBUG_EXPECT_EQ(tall.model_info_.x, 14);
+    DEBUG_EXPECT_EQ(tall.model_info_.y, 0);
+    DEBUG_EXPECT_EQ(tall.model_info_.height, 3);
     DEBUG_EXPECT_EQ(tall.header_.height, 1);
-    DEBUG_EXPECT_EQ(tall.transcript_.y, 1);
-    DEBUG_EXPECT_EQ(tall.transcript_.height, 16);
-    DEBUG_EXPECT_EQ(tall.input_.y, 17);
-    DEBUG_EXPECT_EQ(tall.input_.height, 3);
+    DEBUG_EXPECT_EQ(tall.dialog_.x, 14);
+    DEBUG_EXPECT_EQ(tall.dialog_.y, 3);
+    DEBUG_EXPECT_EQ(tall.dialog_.height, 12);
+    DEBUG_EXPECT_EQ(tall.transcript_.height, 10);
+    DEBUG_EXPECT_EQ(tall.input_.x, 14);
+    DEBUG_EXPECT_EQ(tall.input_.y, 15);
+    DEBUG_EXPECT_EQ(tall.input_.height, 5);
 
-    // 高度不够放输入框时整块让给消息流
-    const lsh::TuiChatLayout short_view = lsh::tui_chat_layout({0, 0, 60, 4});
-    DEBUG_EXPECT_EQ(short_view.transcript_.height, 3);
+    // 高度不够放输入框时整块让给对话框
+    const lsh::TuiChatLayout short_view = lsh::tui_chat_layout({0, 0, 60, 7});
+    DEBUG_EXPECT_EQ(short_view.model_info_.height, 3);
+    DEBUG_EXPECT_EQ(short_view.dialog_.height, 4);
+    DEBUG_EXPECT_EQ(short_view.transcript_.height, 2);
     DEBUG_EXPECT_TRUE(short_view.input_.is_empty());
 
-    // 只有一行时只画页头
+    // 高度不足 5 行：不画三框，等 resize
     const lsh::TuiChatLayout tiny = lsh::tui_chat_layout({0, 0, 60, 1});
-    DEBUG_EXPECT_EQ(tiny.header_.height, 1);
+    DEBUG_EXPECT_TRUE(tiny.header_.is_empty());
     DEBUG_EXPECT_TRUE(tiny.transcript_.is_empty());
     DEBUG_EXPECT_TRUE(tiny.input_.is_empty());
 

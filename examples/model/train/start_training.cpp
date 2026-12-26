@@ -33,6 +33,8 @@
 #include "AI/neural_network/registry/dataset_registry.h"
 #include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/data/detect_dataset.h"
+#include "AI/neural_network/models/class_entries.h"
+#include "AI/neural_network/models/class_entries_dataset.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "rhi/force_register_all.h"
 #include "thread/pool.hpp"
@@ -168,20 +170,20 @@ static void training_body_v1(TrainAppConfig& app_cfg) {
     LOG_INFO("模型保存目录: {}", app_cfg.checkpoint_dir);
     LOG_INFO("可视化目录: {}", app_cfg.vis_dir);
 
-    // 写出类别名清单（每行一个，按 class id 升序），供推理侧 load_class_names 读取；
-    // 数据集无类别名元数据时跳过（推理侧回退显示 cls 数值）
+    // 写出类别条目清单（T3：扩展格式时携带保护标记/关键点槽位/kpt_shape，无关键点
+    // 元数据的数据集保持旧纯类名逐行格式），供推理侧 load_class_names/load_class_entries
+    // 读取；数据集无类别名元数据时跳过（推理侧回退显示 cls 数值）
     {
-        const auto& cls_names = dataset.value()->class_names();
-        if (!cls_names.empty()) {
-            std::ofstream cnf(app_cfg.checkpoint_dir + "/class_name.txt",
-                              std::ios::trunc | std::ios::binary);
-            if (cnf.is_open()) {
-                for (const auto& cn : cls_names) cnf << cn << "\n";
+        const ClassEntries class_entries = class_entries_from_dataset(*dataset.value());
+        if (!class_entries.entries.empty()) {
+            auto write_r = save_class_entries_file(
+                app_cfg.checkpoint_dir + "/class_name.txt", class_entries);
+            if (write_r.ok()) {
                 LOG_INFO("类别名已写出: {} ({} 类)",
-                         app_cfg.checkpoint_dir + "/class_name.txt", cls_names.size());
+                         app_cfg.checkpoint_dir + "/class_name.txt",
+                         class_entries.entries.size());
             } else {
-                LOG_WARN("类别名写出失败（无法打开）: {}",
-                         app_cfg.checkpoint_dir + "/class_name.txt");
+                LOG_WARN("类别名写出失败: {}", write_r.message());
             }
         } else {
             LOG_WARN("数据集未提供类别名元数据，跳过写出 class_name.txt");

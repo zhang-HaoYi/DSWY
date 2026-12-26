@@ -33,6 +33,11 @@ struct SpeciesKpt {
     std::string name;              // 草种名（作物/杂草）
     std::int64_t keypoints = 0;    // 关键点数；一级作物必须 0
     bool crop = false;             // true = 一级作物（结构上无关键点通道）
+    // 显式全局槽位下标（T2 稀疏槽位口径）：>=0 时该物种独占槽 slot，通道起点 =
+    // keypoint_dim*slot（要求 keypoints == 1，每类独占一个 slot）；-1 = 沿用历史
+    // 顺序分配（按类别引用顺序累加）。未占用 slot 保留为 padding（kpt_channels 覆盖到
+    // 最高被占用槽位）。
+    std::int64_t slot = -1;
 };
 
 // ── head spec（声明式；IR Task.head_spec 的类型化参数即此结构的编码） ────────
@@ -55,7 +60,9 @@ struct HeadLayout {
     std::int64_t det_channels = 0;    // 4 + nc（box 4 + cls nc，单输出拼接口径）
     std::int64_t reg_channels = 0;    // 4 * reg_max
     std::int64_t cls_channels = 0;    // nc
-    std::int64_t kpt_channels = 0;    // Σ_species(3*K_s)，仅被类别引用的非作物物种
+    // 关键点通道跨度 = max(offset + channels)：显式 slot 物种按 3*slot 起算且全部计入
+    // （未占用 slot 是 padding）；历史顺序物种仅计被类别引用的非作物物种（Σ 3*K_s）。
+    std::int64_t kpt_channels = 0;
     std::vector<std::int64_t> species_kpt_channels;  // 每物种：作物=0，杂草=3*K_s
     std::vector<std::int64_t> class_kpt_offset;      // 每类：kpt 通道起点；-1 = 无
     std::vector<std::int64_t> class_kpt_channels;    // 每类：kpt 通道数；作物类 = 0
@@ -93,7 +100,10 @@ mylib::result<HeadSpec> head_spec_from_pose(std::int64_t num_classes,
 // kpt 任务的分支算子为 conv2d（1×1 关键点分支）或 pose_head（复合关键点头）之一：
 //   - conv2d   ：写 out_channels（= kpt_channels）与通道切片/embedding/mask 形状参数；
 //   - pose_head：只写 kpt_channels 与任务级通道布局（class_kpt_offset / class_kpt_channels
-//                / species_kpt_channels / loss_mask_shape），不写 conv2d 专属结构键。
+//                / species_kpt_channels / loss_mask_shape），不写 conv2d 专属结构键；
+//                同时写 kpt_vis_grad_logit_space=1（vis 输出是概率、训练损失按 logit 空间
+//                p-v 求导，pose_head 反向对 vis 通道直通；与 compile_train 写入损失节点的
+//                kpt_vis_is_probability 成对，见 loss.h）。
 // 成功后 IR 的节点参数即携带完整布局（plan_hash 可区分不同草种表）。
 mylib::result<void> apply_task_head_specs(Ir& ir);
 

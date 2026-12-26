@@ -331,16 +331,16 @@ struct ChatPageRegistrar {
 | 项 | 口径 |
 |----|------|
 | 列表 | 首帧与 R 键经 `library_scan_rows`（即 `scan_installed_models` 既有链路，不新造扫描）扫 `config.json` 的 models_dir，两层口径（发布者/模型 复合名与单层目录名）；缺目录 = 空表不报错 |
-| 详情 | 右栏 Model Information 键值（`library_detail_fields` 纯函数）：模型 / 形态 / 目录 / 权重 gguf / ctx 训练上限 / 模型总层数 / 固定内参来源（含 gguf 缺失降级说明）/ params.json 落盘状态 / 运行状态；gguf 元数据只在选中变化时读盘，不逐帧读 |
-| 加载动作 | Enter 或 l：后台线程走既有 run 协议 `POST /lingshu/v1/chat/completions`（max_tokens=1 最小请求）触发后端 `V1Runtime::ensure_model`，与 --run 完全同一链路（定位模型 -> 资源闸门 -> 拉起 llama-server），首个非错误 SSE 载荷即视为就绪；错误载荷经 `library_sse_error_text` 判定（与 run_chat 的 classify_sse_payload 同口径）。状态行显示 加载中 / 已加载 / 加载失败，llama-server 首次启动可能需数十秒（后台线程执行，不阻塞画面） |
+| 详情 | 右栏 Model Information 对齐三张单模型设置图片（单模型设置-模型信息.png / 单独模型设置-llama超参.png / 单独模型设置-默认拉起超参.png）：头部模型名 + [Customized] + `[Use in New Chat] [<> Load Model]` 按钮行 + Info / Load / Inference 标签行。`library_detail_fields` 纯函数给 Info 页字段（Model / File / Format / Quantization / Arch / Capabilities / Domain / Size on disk，并保留灵枢原有 形态 / 目录 / 权重 gguf / ctx 训练上限 / 模型总层数 / 固定内参来源 / params.json / 运行状态）；`library_load_tab_fields` 给 Load 页（Context and Offload / Advanced，含 CPU 线程池大小、评估批处理大小、将 KV 缓存卸载到 GPU 内存、保持模型在内存中、RoPE 频率基/比例、种子等）；`library_inference_tab_fields` 给 Inference 页（系统提示 / Reasoning / 设置 / Reasoning Parsing / 采样：Top K 采样 40、重复惩罚 1.1、存在惩罚）。← / → 切标签，右栏滚轮滚动详情；gguf 元数据与 params.json 只在选中变化/切标签时读盘，不逐帧读 |
+| 加载动作 | **双击模型不再直接加载**：双击（或 Enter / l / c）弹三选一操作窗（`tui_model_action_popup`，选项 1 加载 / 选项 2 应用于对话 / 选项 3 返回）。选项 1 与原有加载一致：后台线程走既有 run 协议 `POST /lingshu/v1/chat/completions`（max_tokens=1 最小请求）触发后端 `V1Runtime::ensure_model`，与 --run 完全同一链路（定位模型 -> 资源闸门 -> 拉起 llama-server），首个非错误 SSE 载荷即视为就绪；错误载荷经 `library_sse_error_text` 判定。选项 2 同链加载并 `tui_chat_select_model` + `tui_switch_page(TuiPageId::chat)` 跳转对话窗口；选项 3 关闭弹窗留模型库。状态行显示 加载中 / 已加载 / 加载失败，llama-server 首次启动可能需数十秒（后台线程执行，不阻塞画面） |
 | 运行状态 | 首帧与 U 键经既有 forward 协议 `GET /api/task`（Bearer ctl 令牌，`forward_task`）回读 running_models（task 协议口径，后端现算不缓存），命中给 `running :<端口>`；快照版本变化自动失效详情缓存。回读状态接入状态行（`library_status_line` 拼装）：请求提示「已请求回读运行状态」后显示 回读中，完成时被结果覆盖为 回读成功: 运行中模型 N 个 或 回读失败: <error>；回读失败时详情栏运行状态由 `library_running_display` 给失败文本，不与真实「未加载」混淆 |
-| 键位 | ↑↓ PageUp PageDown Home End 选择；Enter / l 加载；R 重扫；U 刷新运行状态；Esc、数字键 1-5 与 Ctrl 组合一律交全局（Ctrl+D 归下载覆盖层） |
-| 鼠标（T10A） | 左栏 `tui_library_layout` 列表按行点击选中、双击加载、滚轮滚动与悬浮高亮；右栏详情悬浮反馈 |
+| 键位 | ↑↓ PageUp PageDown Home End 选择；Enter / l / c 弹模型操作窗；← / → 切详情标签 Info/Load/Inference；R 重扫；U 刷新运行状态；Esc、数字键 1-5 与 Ctrl 组合一律交全局（Ctrl+D 归下载覆盖层）。弹窗内 1/2/3 直接确认，↑↓ + Enter 选择，Esc 返回 |
+| 鼠标（T10A） | 左栏 `tui_library_layout` 列表按行点击选中、`TuiDoubleClickGuard` 判定的双击弹模型操作窗、滚轮滚动与悬浮高亮；右栏点击标签行切 Info/Load/Inference、滚轮滚动详情、悬浮反馈 |
 | 分栏 | 库件 `ui::terminal::split_bounds`（[layout.md](../../ui/Terminal/layout.md)）按 0.4 比例左右二分，中间 1 列分隔条，底部 1 行状态条 |
 
 ### 10.2 设置页（Settings）
 
-三个展示分区用 ← / → 循环切换：参数编辑 / llama 版本信息 / 全局项只读。
+按「设置界面ui构型.bmp」与「设置1-3.png」调整为三栏：外层导航栏 | 设置界面导航（`tui_settings_layout`，默认 0.24 比例二分）| 具体设置内容。设置界面导航 `settings_nav_items` 对齐设置1-3 侧栏：General / Appearance / Developer / Chat / Model Defaults / Integrations / LM Link + System 分组下 Runtime、Hardware；内容面板标题即选中项名（General / Runtime / Hardware / …）。General 对应 11 键参数编辑（对齐设置1 General 卡片），Runtime 对应 llama 版本信息（对齐设置3 Runtime Selections / Engines & Frameworks），Hardware 对应全局项只读（对齐设置2 CPU / Memory / GPUs / Resource Monitor / Guardrails），其余导航项给只读说明。默认焦点在设置界面导航，↑↓ 切导航项，Enter / Tab / → 进入具体内容，← / Esc 回导航或全局。
 
 参数编辑分区（T10B 靠齐 LM Studio 分组格式，纯终端，不引入 Window UI 构型）：
 
@@ -349,7 +349,7 @@ struct ChatPageRegistrar {
 | 分组层级 | `settings_param_groups` 把 11 键分为三组：Context and Offload（context_length / gpu_layers / offload_kv_to_gpu / kv_cache_type）、Advanced（thread_count / n_batch / mlock / flash_attn / cil_max_history）、Guardrails / Resource Budget（kv_cache_budget_bytes / context_budget_tokens）；三组恰好覆盖 `settings_param_key_order` 全部 11 键，默认全展开。底部另有一行只读提示「采样（只读，未接入）」，不伪造可编辑参数 |
 | 展示格式 | 分组标题带 ▾ / ▸ 折叠箭头与强调色；展开组左侧强调条；参数行左对齐中文标签（附键名）、右对齐数值；0/1 开关键（mlock / offload_kv_to_gpu / flash_attn）显示 ON / OFF 并配 `primitives::draw_checkbox`；模型名行在模型侧落盘后带 [Customized] 标记。中文标签表见 config.md 第 1 节 |
 | 折叠与滚动 | Enter 或空格在分组标题上切换展开/折叠，在字段上 Enter 进入值编辑；`settings_display_lines` 纯函数按折叠态生成展示行（3 分组标题 + 展开字段 + 1 只读提示），列表可视高 `settings_param_visible_height` = inner 高 - 4，滚动上限与 `settings_max_scroll` 同口径，折叠后行数与滚动上限同步收紧 |
-| 焦点分区 | 模型名输入区与参数列表区 Tab 互切（↑↓ 也可从模型行进列表）；Esc 交全局回导航；Enter 进入值编辑，编辑态 Enter 保存、Esc 取消、Tab 不切焦点（防丢输入）；非参数分区 Tab 在三个展示分区间循环 |
+| 焦点分区 | 设置界面导航区与具体内容的模型名输入区 / 参数列表区三区；导航区 ↑↓ 切项、Enter/Tab/→ 进内容、←/Esc 交全局；内容内 Tab 在模型名与参数列表间互切（↑↓ 也可从模型行进列表）；Esc 交全局回导航；← 回设置界面导航；Enter 进入值编辑，编辑态 Enter 保存、Esc 取消、Tab 不切焦点（防丢输入） |
 | 鼠标（T10A / T10B） | 点击模型行切模型区并定位光标、单击分组标题折叠/展开、点击参数行选中、双击参数行或点击值行进入编辑、滚轮滚动列表/行块、move 悬浮高亮；复用 `list_view::item_index_at/handle_mouse` 与 `list_view` 键盘滚动状态，不回退 T10A 鼠标行为 |
 | 展示取值 | 模型侧 params.json 优先（0 也算有效值）；params.json 未落盘回退 config.json 历史值并带降级告警（列表项标 [config兜底]，值行重复告警文本）；再回退内置默认（标 [默认]）——`settings_resolve_param_value` 纯函数 |
 | 11 键面 | 9 运行参数 + 2 资源预算键，顺序见 `settings_param_key_order`（与 `is_model_param_key` 键面一致，config.md 第 1 节归属表同源） |
@@ -376,12 +376,13 @@ llama 版本信息分区：
 | 项 | 操作 | 预期 |
 |----|------|------|
 | 设置页参数编辑 | 数字键 5 进设置页，Tab 到模型行输入模型名 Enter，列表选参数 Enter 改值 Enter | params.json 落盘且重读值已更新；越界值（超 gguf 训练上限）报 写入失败 且含 超过模型训练上限，失败不落盘 |
-| 设置页三分区 | 列表区 ← / → 循环 | 参数 / llama 版本信息 / 全局项 三区标题与内容切换，Esc 回导航 |
+| 设置页三栏导航 | ↑↓ 切设置界面导航项，Enter 进内容，← 回设置导航 | General / Runtime / Hardware 等侧栏项与具体设置内容面板标题联动，Esc 回导航 |
 | 设置页分组折叠与 ON/OFF | 数字键 5 进设置页，Tab 进列表，Home 到分组标题按 Enter 折叠/展开；点击分组标题亦可折展；空格切 mlock / offload_kv_to_gpu / flash_attn | 分组标题 ▾/▸ 切换、展开组左侧强调条、字段行随折叠隐藏且滚动上限同步收紧；开关键显示 ON/OFF 与复选框并写 params.json；采样只读提示不可编辑 |
 | 设置页 Runtime / 全局卡片 | ← / → 切到 llama 与全局项区 | llama 区显示 Runtime 与 Engines & Frameworks 卡片（tag / 发布时间 / 预发布 / 附件数，V 强制刷新）；全局区显示 General / Hardware / Guardrails 卡片，全只读且 R 重读 |
 | llama 版本信息 | 进入该分区（首次自动取）或按 V | 状态行由 取数中 变 已加载 N 条版本，下列 releases 行；编译/下载进度提示见 Ctrl+D 下载覆盖层 |
 | 模型库扫描与详情 | 数字键 3 进模型库，↑↓ 选择 | 左栏列表与 models_dir 扫描一致；右栏 Model Information 随选中变化 |
-| 模型库加载 | 选中模型 Enter（或 l），等状态行变化 | 状态行 加载中 -> 已加载（后端 ensure_model 链路拉起）；按 U 回读后运行状态由 未加载 变 running :端口，状态行按 回读中 -> 回读成功 或 回读失败: <error> 变化（后端不可达 / 401 时详情栏显示回读失败而非 未加载）；无模型或加载中重复按给出明确提示 |
+| 模型库双击弹窗 | 选中模型双击（或 Enter / l / c） | 弹三选一窗口：1 加载 / 2 应用于对话（加载并跳转对话窗口）/ 3 返回（留模型库）；双击本身不再直接加载 |
+| 模型库加载 | 选弹窗选项 1（或 2）确认，等状态行变化 | 状态行 加载中 -> 已加载（后端 ensure_model 链路拉起）；选项 2 同时切到对话页并选中该模型；按 U 回读后运行状态由 未加载 变 running :端口，状态行按 回读中 -> 回读成功 或 回读失败: <error> 变化（后端不可达 / 401 时详情栏显示回读失败而非 未加载）；无模型或加载中重复按给出明确提示 |
 
 ## 11 T5 页面：模型搜索与下载覆盖层
 
@@ -481,5 +482,16 @@ llama 版本信息分区：
 | X | 停止后端 | `request_shutdown`（POST /admin/shutdown，Bearer ctl 令牌）→ 等 500ms 收口 → 回读确认；ctl 不可用时不发请求并记原因 |
 | C | 命令通道自检 | `forward_command` cmd=list：回显业务码与已安装模型条数（解析复用 `tui_page_parse_model_names`） |
 | PageUp / PageDown / ↑ / ↓ | 日志翻页 | 页内滚动，越界钳回 |
+
+### 12.2 对话页（Chat）
+
+按「对话界面ui构型.bmp」调整为三栏（外层导航栏 | 模型导航栏 | 右区）：`tui_chat_layout` 纯函数按 0.22 比例把页内容区分为模型导航栏与右区，右区自上而下为「模型具体信息」（3 行含边框，1 行模型与状态）、「对话框」（消息流滚动区，带边框与标题）、「输入框」（text_input 自带边框与「输入框」标题）。模型导航栏列展示 `模型1 <模型名>` / `模型2 <模型名>` …，当前对话模型高亮；点击/双击/滚轮选中模型，Ctrl+P/N 仍可循环切换，Ctrl+R 刷新模型清单。模型库弹窗选「应用于对话」时经 `tui_chat_select_model` + `tui_switch_page(TuiPageId::chat)` 直达本页。
+
+### 12.3 对话页人工验收补充
+
+| 项 | 操作 | 预期 |
+|----|------|------|
+| 三栏构型 | 数字键 1 进对话页 | 左导航栏、模型导航栏（模型1/2/3…）、右区模型具体信息 / 对话框 / 输入框三块均可见，输入框可正常输入并 Enter 发送 |
+| 模型导航栏交互 | 点击模型导航栏某行或滚轮 | 当前模型高亮随之切换，模型具体信息行同步显示新模型名 |
 
 边界与降级：

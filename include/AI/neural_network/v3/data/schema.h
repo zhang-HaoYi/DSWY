@@ -91,9 +91,12 @@ struct KptSchemaConfig {
 
     // 每类关键点通道数（作物 0；草种 = keypoint_dim×本类 slot 数 = 3×1）
     std::vector<std::int64_t> class_kpt_channels() const;
-    // 每类通道起点（按类别顺序累计；作物 = -1）
+    // 每类通道起点（稀疏槽位口径：slot*keypoint_dim；作物/无槽位 = -1。未占用 slot
+    // 保留为 padding，不压缩到前部）
     std::vector<std::int64_t> class_kpt_offset() const;
-    std::int64_t kpt_channels() const;  // Σ 各类通道数（与 T5 HeadLayout::kpt_channels 同值）
+    // 全部槽位的 raw 关键点通道跨度 = keypoint_dim*num_keypoints（含未占用 slot 的
+    // padding；与 T5 HeadLayout::kpt_channels 同值）
+    std::int64_t kpt_channels() const;
     // {nc, keypoint_dim*num_keypoints}（与 T5 HeadLayout::loss_mask_shape 同形；真 schema [4,9]）
     std::vector<std::int64_t> loss_mask_shape() const;
 
