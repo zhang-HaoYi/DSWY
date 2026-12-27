@@ -9,7 +9,8 @@
  * - 公共头不得暴露进程管道/线程池细节：本头只前置声明 Impl，不引入
  *   communication 的进程管道实现头；
  * - 环境变量与路径均为 UTF-8；
- * - 本目录（detail/）的符号不导出（不加 DSWY_API），仅 adb 子模块内部使用。
+ * - 本目录（detail/）的符号跨 TU（含单测）使用，以 DSWY_API 导出（非对外承诺 API），
+ *   仅 adb 子模块内部与单测使用。
  */
 
 #pragma once
@@ -73,7 +74,7 @@ class adb_transport;
  * 说明：adb shell 默认关闭 PTY（adb_config::prefer_no_pty 追加 -T），
  * 因此不会出现设备侧命令回显把哨兵提前带回来的情况。
  */
-class shell_session {
+class DSWY_API shell_session {
 public:
     shell_session();
     ~shell_session();
@@ -142,7 +143,7 @@ private:
  * @details 持有解析后的 adb 路径与 config；所有 adb 交互都走 argv 化的
  *          子进程执行（ProcessPipe），不做文本 shell 拼接。
  */
-class adb_transport {
+class DSWY_API adb_transport {
 public:
     adb_transport(const adb_transport&) = default;
     adb_transport& operator=(const adb_transport&) = default;

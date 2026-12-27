@@ -798,14 +798,14 @@ std::string timestamp_string()
 /// 与 thread_pool.cpp 的 read_task_log_env() 一致，仅用于在输出里标明当前口径。
 bool task_log_env_enabled()
 {
-    return mylib::debug::env_on(DSWY_THREAD_POOL_LOG);
+    return dswy::debug::env_on(DSWY_THREAD_POOL_LOG);
 }
 
 /// DSWY_BENCH_PROBE：每任务探针开关。默认开启；=0/false/off/no 关闭。
 /// 关闭后 [3] 表就是「无探针」口径，[3.1]/[3.2] 只打印说明——用于量化探针开销。
 bool bench_probe_env_enabled()
 {
-    const std::string value = mylib::debug::env_canonical(DSWY_BENCH_PROBE);
+    const std::string value = dswy::debug::env_canonical(DSWY_BENCH_PROBE);
     return !(value == "0" || value == "false" || value == "off" || value == "no");
 }
 
@@ -2900,7 +2900,7 @@ std::string read_first_line(const std::filesystem::path &path)
 std::string git_head_commit()
 {
     std::string git_head_override;
-    if (mylib::debug::env_on(DSWY_BENCH_GIT_HEAD, git_head_override))
+    if (dswy::debug::env_on(DSWY_BENCH_GIT_HEAD, git_head_override))
         return git_head_override;
 #if defined(_WIN32)
     try
@@ -3608,7 +3608,7 @@ std::size_t print_header(std::size_t threads)
 
     const bool log_enabled = task_log_env_enabled();
     std::string raw_env;
-    (void)mylib::debug::env_on(DSWY_THREAD_POOL_LOG, raw_env);
+    (void)dswy::debug::env_on(DSWY_THREAD_POOL_LOG, raw_env);
     std::cout << "每任务日志            : "
               << (log_enabled ? "开启（恢复每任务一条 |LOG|）" : "关闭（新默认口径）")
               << "（DSWY_THREAD_POOL_LOG="
@@ -3626,7 +3626,7 @@ std::size_t print_header(std::size_t threads)
 
     const bool probe_enabled = bench_probe_env_enabled();
     std::string raw_probe_env;
-    (void)mylib::debug::env_on(DSWY_BENCH_PROBE, raw_probe_env);
+    (void)dswy::debug::env_on(DSWY_BENCH_PROBE, raw_probe_env);
     std::cout << "每任务探针            : "
               << (probe_enabled ? "开启（默认；每任务 3 个时间戳 + LP 采样 + 打包事件）"
                                 : "关闭（无探针口径，用于与探针开对比开销）")

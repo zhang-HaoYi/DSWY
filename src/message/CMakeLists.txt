@@ -18,7 +18,7 @@ set(DSWY_MESSAGE_SOURCES
     core/message_bus.cpp
 )
 
-mylib_add_library(
+dswy_add_library(
     NAME message
     SOURCES ${DSWY_MESSAGE_SOURCES}
 )

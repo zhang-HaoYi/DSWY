@@ -21,7 +21,7 @@
 
 #pragma warning(disable: 4251)
 
-namespace message::node {
+namespace MES::node {
 
 // ============================================================
 // 内部常量
@@ -688,6 +688,6 @@ std::string http_transport::http_del(const std::string& host, int port,
     return "";
 }
 
-} // namespace message::node
+} // namespace MES::node
 
 #endif // DSWY_NODE_ENABLED

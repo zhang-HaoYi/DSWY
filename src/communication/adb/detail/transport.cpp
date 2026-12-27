@@ -63,7 +63,7 @@ std::string to_hex(std::uint64_t value) {
 /// 生成 ack 哨兵：会话 nonce + 递增序号 + 每次随机段。
 /// 只含 [A-Za-z0-9_]，可直接交给设备 shell echo，无需额外转义。
 std::string make_ack_token(std::uint64_t session_nonce, unsigned long long seq) {
-    return "__MYLIB_ADB_ACK_" + to_hex(session_nonce) + "_" + std::to_string(seq) + "_" +
+    return "__DSWY_ADB_ACK_" + to_hex(session_nonce) + "_" + std::to_string(seq) + "_" +
            to_hex(random_u64()) + "__";
 }
 

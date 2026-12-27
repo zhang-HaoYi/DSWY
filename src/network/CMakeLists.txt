@@ -53,36 +53,35 @@ else()
     set(DSWY_NETWORK_HAS_NLOHMANN_JSON OFF)
 endif()
 
+# SSL 条件统一走 DSWYDebugConfig 规范条件变量 DSWY_SSL_ENABLED（OpenSSL 找到即 ON）
 find_package(OpenSSL QUIET)
 if(OpenSSL_FOUND)
-    set(DSWY_NETWORK_SSL_ENABLED ON)
+    set(DSWY_SSL_ENABLED ON)
 else()
-    set(DSWY_NETWORK_SSL_ENABLED OFF)
+    set(DSWY_SSL_ENABLED OFF)
 endif()
 
-mylib_add_library(
+dswy_add_library(
     NAME network
     SOURCES ${DSWY_NETWORK_SOURCES}
     DEPENDS message runtime communication
 )
 
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（保留 dswy_network 目标名与 MYLIB_* 旧入口）
+# 变量别名向后兼容区（保留 mylib_network 目标名与 MYLIB_* 旧入口）
 # ------------------------------------------------------------------------------
 
 set(MYLIB_NETWORK_HAS_NLOHMANN_JSON "${DSWY_NETWORK_HAS_NLOHMANN_JSON}")
-set(MYLIB_NETWORK_SSL_ENABLED "${DSWY_NETWORK_SSL_ENABLED}")
+set(MYLIB_NETWORK_SSL_ENABLED "${DSWY_SSL_ENABLED}")
 set(MYLIB_NETWORK_PRIVATE_COMPILE_DEFS "${DSWY_NETWORK_PRIVATE_COMPILE_DEFS}")
 set(MYLIB_NETWORK_PUBLIC_COMPILE_DEFS "${DSWY_NETWORK_PUBLIC_COMPILE_DEFS}")
-if(DSWY_NETWORK_SSL_ENABLED)
-    set(MYLIB_SSL_ENABLED ON)
-endif()
+set(MYLIB_SSL_ENABLED "${DSWY_SSL_ENABLED}")
 
 # ------------------------------------------------------------------------------
 # 正文要求合规区（仅使用 DSWY_* 变量与 dswy_* 目标名）
 # ------------------------------------------------------------------------------
 # 根 CMakeLists.txt 在 WIN32 下包装了 target_link_libraries，内部
-# _target_link_libraries 不接受 ALIAS 名；此处解析真实目标名后再设属性与链接。
+# _target_link_libraries 不接受 ALIAS 名；此处直接使用真实目标名 dswy_network。
 set(_DSWY_NETWORK_REAL_TARGET dswy_network)
 
 target_include_directories(${_DSWY_NETWORK_REAL_TARGET}
@@ -99,7 +98,7 @@ if(DSWY_NETWORK_HAS_NLOHMANN_JSON)
         PRIVATE nlohmann_json::nlohmann_json)
 endif()
 
-if(DSWY_NETWORK_SSL_ENABLED)
+if(DSWY_SSL_ENABLED)
     target_link_libraries(${_DSWY_NETWORK_REAL_TARGET}
         PUBLIC OpenSSL::SSL OpenSSL::Crypto)
     # 存在性语义：DSWY_SSL_ENABLED 与 MYLIB_SSL_ENABLED 均为宏开关，

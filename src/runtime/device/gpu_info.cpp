@@ -51,20 +51,20 @@ void ensure_default_probes() {
 }
 }  // namespace
 
-mylib::result<void> GpuProbeService::register_probe(std::string backend_name,
-                                                    GpuProbe* probe) {
+dswy::result<void> GpuProbeService::register_probe(std::string backend_name,
+                                                   GpuProbe* probe) {
     if (!probe) {
-        return mylib::result<void>::failure(mylib::error_code::null_pointer,
-                                            "GpuProbe 为空");
+        return dswy::result<void>::failure(dswy::error_code::null_pointer,
+                                           "GpuProbe 为空");
     }
     std::lock_guard<std::mutex> lock(probe_mutex());
     auto& map = probe_map();
     if (map.count(backend_name) != 0) {
-        return mylib::result<void>::failure(mylib::error_code::already_exists,
-                                            "该 GPU 探测后端已注册: " + backend_name);
+        return dswy::result<void>::failure(dswy::error_code::already_exists,
+                                           "该 GPU 探测后端已注册: " + backend_name);
     }
     map[backend_name] = probe;
-    return mylib::result<void>::success();
+    return dswy::result<void>::success();
 }
 
 bool GpuProbeService::unregister_probe(const std::string& backend_name) {

@@ -11,7 +11,7 @@
 #include <functional>
 #include <memory>
 
-namespace message::node {
+namespace MES::node {
 
 /**
  * @brief 服务端模板类
@@ -82,4 +82,4 @@ private:
     Handler handler_;
 };
 
-} // namespace message::node
+} // namespace MES::node

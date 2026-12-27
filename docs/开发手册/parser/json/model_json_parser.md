@@ -24,7 +24,7 @@
 设计要点：
 
 - 全部方法在类内定义，header-only，不需要链接 `dswy_parser` 之外的解析实现。
-- JSON 解析与序列化交给 `nlohmann::json`，错误经 `mylib::result` 返回，不抛异常。
+- JSON 解析与序列化交给 `nlohmann::json`，错误经 `dswy::result` 返回，不抛异常。
 - 伴生文件命名：把 `.json` 路径的扩展名换成 `.bin`，其余部分不变。
 
 ## 2. 引入方式与依赖
@@ -39,14 +39,14 @@
 model_json_parser.h
 ├── <string>、<vector>、<fstream>、<sstream>、<filesystem>、<cstdint>
 ├── <nlohmann/json.hpp>   → 第三方 nlohmann-json
-└── "mylib/result.hpp"    → include/mylib/result.hpp（mylib::result、mylib::error_code）
+└── "dswy/result.hpp"     → include/dswy/result.hpp（dswy::result、dswy::error_code；旧路径 include/mylib/result.hpp 为兼容转发头）
 ```
 
 | 依赖 | 用途 |
 |---|---|
 | nlohmann-json | JSON 读写 |
 | `std::filesystem` | 目录创建、路径推导、文件存在性检查 |
-| `mylib::result` | 错误返回 |
+| `dswy::result` | 错误返回 |
 
 ## 3. 类型定义
 
@@ -54,9 +54,9 @@ model_json_parser.h
 
 | 类型别名 | 定义 | 用途 |
 |---|---|---|
-| `save_result` | `mylib::result<void>` | `save` 返回值 |
-| `load_result` | `mylib::result<std::pair<nlohmann::json, std::vector<uint8_t>>>` | `load` 返回值 |
-| `metadata_result` | `mylib::result<nlohmann::json>` | `load_metadata` 返回值 |
+| `save_result` | `dswy::result<void>` | `save` 返回值 |
+| `load_result` | `dswy::result<std::pair<nlohmann::json, std::vector<uint8_t>>>` | `load` 返回值 |
+| `metadata_result` | `dswy::result<nlohmann::json>` | `load_metadata` 返回值 |
 
 ## 4. API 参考
 
@@ -77,7 +77,7 @@ static save_result save(
 | `binary_data` | `const void*` | `nullptr` | 二进制数据指针，空则不写 .bin |
 | `binary_size` | `std::size_t` | `0` | 二进制字节数 |
 
-成功返回无值的 `save_result`；失败返回 `mylib::error_code` 与描述。
+成功返回无值的 `save_result`；失败返回 `dswy::error_code` 与描述。
 
 处理流程（与实现一致）：
 
@@ -209,4 +209,4 @@ my_model
 
 **为什么 `load` 不报 .bin 缺失？** 实现把 .bin 当可选伴生文件，缺失时返回空 vector。要区分“没有权重”和“文件损坏”，由调用方检查返回 vector 是否为空。
 
-**`mylib::result<void>` 怎么判断成功？** 用 `ok()`，如 `if (!saved.ok())`。`value()` 对 void 特化的行为以 `include/mylib/result.hpp` 为准，本模块源码中只使用 `ok()` 与 `failure(...)`。
+**`dswy::result<void>` 怎么判断成功？** 用 `ok()`，如 `if (!saved.ok())`。`value()` 对 void 特化的行为以 `include/dswy/result.hpp` 为准，本模块源码中只使用 `ok()` 与 `failure(...)`。

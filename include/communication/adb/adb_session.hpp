@@ -287,7 +287,7 @@ private:
 };
 
 /**
- * @brief T6 门面内部命令构造与校验（实现细节，不导出、不属公开 API）
+ * @brief T6 门面内部命令构造与校验（实现细节，不属公开 API；跨 TU 使用故以 DSWY_API 导出）
  * @details 所有函数返回的 vector 是传给 adb 可执行文件的参数列表（argv，不含可执行文件本身），
  *          与 detail::adb_transport::run(executable, argv) 的 argv 参数一一对应；
  *          门面实现与离线单测共用同一份构造逻辑，保证「测试断言的 argv 就是实际下发的 argv」。
@@ -302,18 +302,18 @@ inline constexpr std::size_t k_max_shell_command_bytes = 64 * 1024;
  * @param command 已转义的单行命令
  * @param limit 上限（默认 64 KiB）
  */
-adb_result<void> validate_shell_command_length(
+DSWY_API adb_result<void> validate_shell_command_length(
     const std::string& command, std::size_t limit = k_max_shell_command_bytes);
 
 /// adb 设备前缀参数：serial 非空时返回 {"-s", serial}，否则空
-std::vector<std::string> adb_device_prefix(const std::string& serial);
+DSWY_API std::vector<std::string> adb_device_prefix(const std::string& serial);
 
 /**
  * @brief 构造 adb shell <单引号转义命令> 的参数
  * @param serial 设备序列号（空 = 不加 -s）
  * @param device_argv 设备侧命令 argv（逐项校验 + 转义；总长 ≤ 64 KiB）
  */
-adb_result<std::vector<std::string>> make_shell_argv(
+DSWY_API adb_result<std::vector<std::string>> make_shell_argv(
     const std::string& serial, const std::vector<std::string>& device_argv);
 
 /**
@@ -321,8 +321,8 @@ adb_result<std::vector<std::string>> make_shell_argv(
  * @param serial 设备序列号
  * @param raw 调用方自行拼接的命令行
  */
-adb_result<std::vector<std::string>> make_raw_shell_argv(const std::string& serial,
-                                                        const std::string& raw);
+DSWY_API adb_result<std::vector<std::string>> make_raw_shell_argv(const std::string& serial,
+                                                                 const std::string& raw);
 
 /**
  * @brief 构造一次性 adb 设备命令参数（shell / exec-out / exec-in）
@@ -330,29 +330,30 @@ adb_result<std::vector<std::string>> make_raw_shell_argv(const std::string& seri
  * @param serial 设备序列号（空 = 不加 -s）
  * @param device_argv 设备侧命令 argv
  */
-adb_result<std::vector<std::string>> make_exec_argv(
+DSWY_API adb_result<std::vector<std::string>> make_exec_argv(
     const std::string& adb_command, const std::string& serial,
     const std::vector<std::string>& device_argv);
 
 /// 构造持久 shell 进程参数：{"-s", serial, "shell"[, "-T"]}
-std::vector<std::string> make_shell_session_argv(const std::string& serial, bool no_pty);
+DSWY_API std::vector<std::string> make_shell_session_argv(const std::string& serial, bool no_pty);
 
 /// 构造 adb push <local> <remote> 参数（{"-s", serial, "push", local, remote}）
-adb_result<std::vector<std::string>> make_push_argv(const std::string& serial,
-                                                   const std::string& local,
-                                                   const std::string& remote);
+DSWY_API adb_result<std::vector<std::string>> make_push_argv(const std::string& serial,
+                                                             const std::string& local,
+                                                             const std::string& remote);
 
 /// 构造 adb pull <remote> <local> 参数（{"-s", serial, "pull", remote, local}）
-adb_result<std::vector<std::string>> make_pull_argv(const std::string& serial,
-                                                   const std::string& remote,
-                                                   const std::string& local);
+DSWY_API adb_result<std::vector<std::string>> make_pull_argv(const std::string& serial,
+                                                             const std::string& remote,
+                                                             const std::string& local);
 
 /// 构造 adb install [-r] <apk> 参数（{"-s", serial, "install"[, "-r"], apk}）
-adb_result<std::vector<std::string>> make_install_argv(const std::string& serial,
-                                                      const std::string& apk, bool replace);
+DSWY_API adb_result<std::vector<std::string>> make_install_argv(const std::string& serial,
+                                                                const std::string& apk,
+                                                                bool replace);
 
 /// 构造 adb [-s serial] get-state 参数
-adb_result<std::vector<std::string>> make_get_state_argv(const std::string& serial);
+DSWY_API adb_result<std::vector<std::string>> make_get_state_argv(const std::string& serial);
 
 } // namespace detail
 

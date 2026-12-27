@@ -1,7 +1,7 @@
 // onnx_parser.h - 标准 ONNX 模型解析器（自研，纯 C++）
 //
 // 直接解析 ONNX protobuf wire-format，得到 parser::onnx::model 通用中间表示。
-// 零第三方依赖，通过 mylib_file 读取文件字节后解析。
+// 零第三方依赖，通过 file 模块读取文件字节后解析。
 // 与 onnx_writer.h 配套：可对标准 ONNX 文件进行完整解析（读），亦能导出标准 ONNX（写）。
 
 #pragma once

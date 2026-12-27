@@ -46,9 +46,9 @@ test_runner.h
 └── <vector> → 保留引入
 ```
 
-实现文件 `src/debug/test/test_runner.cpp` 引入五个框架与调试头（`test_runner.h`、`test_assertions.h`、`test_case.h`、`<debug/assert.hpp>`、`<debug/stacktrace.hpp>`）以及 `<algorithm>`、`<cctype>`、`<csetjmp>`、`<csignal>`、`<cstdlib>`、`<cstring>`、`<iostream>`、`<memory>`、`<regex>`、`<sstream>`；`_WIN32` 下再引入 `<windows.h>`。链接目标 `mylib_debug_test`。
+实现文件 `src/debug/test/test_runner.cpp` 引入五个框架与调试头（`test_runner.h`、`test_assertions.h`、`test_case.h`、`<debug/assert.hpp>`、`<debug/stacktrace.hpp>`）以及 `<algorithm>`、`<cctype>`、`<csetjmp>`、`<csignal>`、`<cstdlib>`、`<cstring>`、`<iostream>`、`<memory>`、`<regex>`、`<sstream>`；`_WIN32` 下再引入 `<windows.h>`。链接目标 `dswy_debug_test`。
 
-T6 ASAN 自拉起管道另由独立目标 `mylib_debug_test_asan`（源 `src/debug/test/asan/asan_pipeline.cpp`、头 `include/debug/test/asan_pipeline.hpp`）提供，仅 `MYLIB_ENABLE_ASAN=ON` 时构建，链接 `mylib_debug_test` 与 `mylib_communication`（`comm::ProcessPipe`）；`mylib_debug` 核心与 `mylib_debug_test` 均不新增 comm 依赖。
+T6 ASAN 自拉起管道另由独立目标 `dswy_debug_test_asan`（源 `src/debug/test/asan/asan_pipeline.cpp`、头 `include/debug/test/asan_pipeline.hpp`）提供，仅 `DSWY_ENABLE_ASAN=ON` 时构建，链接 `dswy_debug_test` 与 `dswy_communication`（`comm::ProcessPipe`）；`dswy_debug` 核心与 `dswy_debug_test` 均不新增 comm 依赖。
 
 ## 3. 类型定义
 
@@ -186,7 +186,7 @@ int run_all_tests(const runner_config& config);
 
 汇总时该消息加 `CRASH: ` 前缀写入 `crash_message` 并打印。
 
-> ⚠️ Windows 的崩溃拦截用 MSVC 的 `__try` / `__except` 语法（`run_test_with_seh_raw`），MinGW g++ 编译 `test_runner.cpp` 直接报错（g++ 15.2 实测）。Windows 下构建 `mylib_debug_test` 需用 MSVC；`mylib_debug` 的断言、栈、符号部分 MinGW 可编译。
+> ⚠️ Windows 的崩溃拦截用 MSVC 的 `__try` / `__except` 语法（`run_test_with_seh_raw`），MinGW g++ 编译 `test_runner.cpp` 直接报错（g++ 15.2 实测）。Windows 下构建 `dswy_debug_test` 需用 MSVC；`dswy_debug` 的断言、栈、符号部分 MinGW 可编译。
 
 ### 5.5 返回值与计数
 
@@ -206,19 +206,19 @@ int run_all_tests(const runner_config& config);
 
 ### 5.6 ASAN 自拉起管道（T6）
 
-`DSWY_ENABLE_ASAN` 是规范入口（别名 `MYLIB_ENABLE_ASAN`，`cmake/Variables.cmake` 登记并全局下发 `MYLIB_ASAN_ACTIVE=1`，规范名 `DSWY_ASAN_ACTIVE`；根 `CMakeLists.txt` 按编译器分别下发 MSVC `/fsanitize=address` 与 `/RTC1`、`/INCREMENTAL` 摘除，或 GCC/Clang `-fsanitize=address -fno-omit-frame-pointer`）。判定多配置感知，不再依赖 `CMAKE_BUILD_TYPE STREQUAL "Debug"`，因此 VS 多配置与 Ninja 单配置下开关均生效。
+`DSWY_ENABLE_ASAN` 是规范入口（别名 `MYLIB_ENABLE_ASAN`，`cmake/Variables.cmake` 登记并全局下发 `DSWY_ASAN_ACTIVE=1`，旧名 `MYLIB_ASAN_ACTIVE` 在别名区保留；根 `CMakeLists.txt` 按编译器分别下发 MSVC `/fsanitize=address` 与 `/RTC1`、`/INCREMENTAL` 摘除，或 GCC/Clang `-fsanitize=address -fno-omit-frame-pointer`）。判定多配置感知，不再依赖 `CMAKE_BUILD_TYPE STREQUAL "Debug"`，因此 VS 多配置与 Ninja 单配置下开关均生效。
 
-按 C10 用户裁定，拉起自身复用库的 ipc 通讯分支 `communication/comm`（`comm::ProcessPipe` 三管道），不做裸 `CreateProcessW` 拼装。因 debug 引入 comm 构建依赖，ASAN 功能经独立 cmake 目标与 debug 核心分离：框架目标名核实为 `mylib_debug_test`（`src/debug/test/CMakeLists.txt`），ASAN 目标定名 `mylib_debug_test_asan`，仅在启用态构建；`mylib_debug` 核心与 `mylib_debug_test` 不新增 comm 依赖，关闭态链接集与现状一致。
+按 C10 用户裁定，拉起自身复用库的 ipc 通讯分支 `communication/comm`（`comm::ProcessPipe` 三管道），不做裸 `CreateProcessW` 拼装。因 debug 引入 comm 构建依赖，ASAN 功能经独立 cmake 目标与 debug 核心分离：框架目标名核实为 `dswy_debug_test`（`src/debug/test/CMakeLists.txt`），ASAN 目标定名 `dswy_debug_test_asan`，仅在启用态构建；`dswy_debug` 核心与 `dswy_debug_test` 不新增 comm 依赖，关闭态链接集与现状一致。
 
 执行链路：
 
-1. `tests/CMakeLists.txt` 在启用态以 `WHOLE_ARCHIVE` 挂入 `mylib_debug_test_asan`，其静态初始化调用 `set_asan_launch_handler` 注册父实例钩子，并在 `init`/`run_all_tests` 既有 argv 通道上识别 `ASAN-TEST-<测试项目>`。既有测试 `main`（init + run_all_tests 骨架）零修改兼容。
+1. `tests/CMakeLists.txt` 在启用态以 `WHOLE_ARCHIVE` 挂入 `dswy_debug_test_asan`，其静态初始化调用 `set_asan_launch_handler` 注册父实例钩子，并在 `init`/`run_all_tests` 既有 argv 通道上识别 `ASAN-TEST-<测试项目>`。既有测试 `main`（init + run_all_tests 骨架）零修改兼容。
 2. 子实例（收到指令）：走原逻辑跑真测试，`--debug_filter` 等既有参数行为不变。
 3. 父实例（未收到指令、启用态、钩子已注册）：经 `comm::ProcessPipe` 拉起自身可执行路径，透传原参数并追加 `ASAN-TEST-<自身测试项目>`；不执行本地用例。
 4. `ProcessPipe::read_output`/`read_error` 为消费型接口且读线程在子进程退出后冲刷管道，因此等待退出（有界超时）后留 50ms flush 窗口，再循环排空 stdout 与 stderr；stdout 转发到父进程标准输出；stderr 仅在未检出 ASAN 报告时透传，避免报告原文污染外层父实例判定。
 5. 解析 stderr 含 `ERROR: AddressSanitizer` 即判失败返回 1；未检出时按子实例退出码返回。超时同样返回 1，`pipe.stop()` 负责回收残留进程与句柄。
 
-开态注入验证：`tests/debug/test_asan_pipeline.cpp` 注册 `test_asan_pipeline`（两态：指令解析与报告检测单元测试），启用态另注册 `test_asan_pipeline_injected`（环境变量 `DSWY_ASAN_PIPELINE_TEST_LIVE=1`（兼容旧键 `MYLIB_ASAN_PIPELINE_TEST_LIVE`）门控，避免普通运行递归自拉起）。该用例先以 `DSWY_ASAN_TEST_INJECT_REPORT=0`（兼容旧键 `MYLIB_ASAN_TEST_INJECT_REPORT`） 验证正常自拉起返回 0，再置 `1` 令子实例向 stderr 写一条 `ERROR: AddressSanitizer: injected report for pipeline test` 并以 1 退出，断言父实例检出并返回 1。此注入开关仅存在于 `mylib_debug_test_asan` 目标，关闭态不编译。
+开态注入验证：`tests/debug/test_asan_pipeline.cpp` 注册 `test_asan_pipeline`（两态：指令解析与报告检测单元测试），启用态另注册 `test_asan_pipeline_injected`（环境变量 `DSWY_ASAN_PIPELINE_TEST_LIVE=1`（兼容旧键 `MYLIB_ASAN_PIPELINE_TEST_LIVE`）门控，避免普通运行递归自拉起）。该用例先以 `DSWY_ASAN_TEST_INJECT_REPORT=0`（兼容旧键 `MYLIB_ASAN_TEST_INJECT_REPORT`） 验证正常自拉起返回 0，再置 `1` 令子实例向 stderr 写一条 `ERROR: AddressSanitizer: injected report for pipeline test` 并以 1 退出，断言父实例检出并返回 1。此注入开关仅存在于 `dswy_debug_test_asan` 目标，关闭态不编译。
 
 ## 6. 旧版兼容接口
 

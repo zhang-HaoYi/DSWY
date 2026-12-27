@@ -2,7 +2,7 @@
 
 > 位置：`include/communication/llama/`（公共头）+ `src/communication/llama/`（实现，细节在 `detail/`）
 > 命名空间：`comm::llama`（detail 层在 `comm::llama::detail`）
-> CMake 目标：`dswy_communication_llama`（`mylib_add_library`，仅 PUBLIC 依赖 `communication`，不链任何 UI/示例目标）
+> CMake 目标：`dswy_communication_llama`（`dswy_add_library`，仅 PUBLIC 依赖 `communication`，不链任何 UI/示例目标）
 
 ## 模块概述
 
@@ -18,7 +18,7 @@
 设计要点：
 
 - **生命周期与传输分离**：`LlamaServer` 只管进程与状态机，HTTP 全部经 `LlamaApi`；`LlamaApi` 只依赖抽象 `HttpTransport`。测试用注入的 mock 编排响应，也可把传输指向任意端点。
-- **错误模型**：统一 `llama_result<T> = mylib::result<T, LlamaError>` + ADL `error_message`；HTTP 状态码不是传输错误（`health` 对 503 返回 `ready=false` 的成功），高层方法（`complete`/`props_json`）才把非 2xx 映射为 `http_error`。
+- **错误模型**：统一 `llama_result<T> = dswy::result<T, LlamaError>` + ADL `error_message`；HTTP 状态码不是传输错误（`health` 对 503 返回 `ready=false` 的成功），高层方法（`complete`/`props_json`）才把非 2xx 映射为 `http_error`。
 - **就绪语义**：`LlamaServer::wait_ready` 每轮先查进程存活再打 `/health`——进程死亡立刻返回 `process_not_running`（状态置 `failed`），传输错误按未就绪重试，总超时返回 `timeout`。
 - **停机语义**：`stop()` 先 POST `shutdown_path`（默认 `/admin/shutdown`，可配置、置空则跳过），在 `stop_grace_ms` 内等进程自行退出；端点缺失/非 2xx/等待超时一律**强制兜底**（`ProcessPipe::stop`，先等 1s 再强杀）。析构只做强制兜底、不发 HTTP，保证析构快速返回。
 
@@ -29,7 +29,7 @@
 ```text
 cmake -S . -B build/t2 -G "Visual Studio 18 2026" -A x64 ^
   -DCMAKE_TOOLCHAIN_FILE=E:/Environment/c++/vcpkg/scripts/buildsystems/vcpkg.cmake ^
-  -DMYLIB_VCPKG_ROOT=E:/Environment/c++/vcpkg -DMYLIB_BUILD_TESTS=ON
+  -DDSWY_VCPKG_ROOT=E:/Environment/c++/vcpkg -DDSWY_BUILD_TESTS=ON
 cmake --build build/t2 --config Release --target dswy_communication_llama
 ```
 
@@ -69,7 +69,7 @@ ctest --test-dir build/t2 -C Release -R "^test_llama$" --output-on-failure
 
 | 类型 / 函数 | 头文件 | 关键成员 | 说明 |
 |-------------|--------|----------|------|
-| `LlamaError` | `llama_error.hpp` | 十一项枚举 | 模块领域错误；`error_string()` 经 ADL 输出中文描述，`to_mylib_error()` 映射项目级错误码 |
+| `LlamaError` | `llama_error.hpp` | 十一项枚举 | 模块领域错误；`error_string()` 经 ADL 输出中文描述，`to_dswy_error()` 映射项目级错误码（旧名 `to_mylib_error()` 在别名区内联转发） |
 | `llama_result<T>` | `llama_error.hpp` | `ok()` / `value()` / `error_string()` | 统一返回类型别名 |
 | `ServerConfig` | `llama_types.hpp` | `executable_path`、`model_path`、`host/port`、`ctx_size/threads`、`extra_args`、`shutdown_path`、`ready_timeout_ms`、`ready_interval_ms`、`stop_grace_ms` | 启动与运行配置；数值 0 表示省略对应命令行开关 |
 | `ServerState` | `llama_types.hpp` | `idle/running/stopping/stopped/failed` | 进程状态机（含 `operator<<`） |
@@ -92,7 +92,7 @@ include/communication/llama/
 ├── llama_api.hpp            # LlamaApi（health/wait_ready/props/complete/get/post）
 ├── llama_server.hpp         # LlamaServer 生命周期门面（PIMPL）
 ├── README.md                # 本文件
-└── detail/                  # 实现细节头（不加 DSWY_API，公共头不得包含）
+└── detail/                  # 实现细节头（跨 TU/单测使用故以 DSWY_API 导出，非对外承诺 API；公共头不得包含）
     ├── http_codec.hpp       # 请求序列化 / 响应解析 / chunked 解码 / 收齐判定
     ├── json_field.hpp       # 顶层字段提取（字符串/整数）+ JSON 字面量编码
     └── server_process.hpp   # ServerProcess（ProcessPipe 薄包装）+ build_server_argv
@@ -148,7 +148,7 @@ auto report = server.stop();                     // report.value().graceful 标�
 
 | 方向 | 内容 |
 |------|------|
-| 依赖 | `communication`（`comm::ProcessPipe` 进程管道、`mylib_message` 日志随之传递） |
+| 依赖 | `communication`（`comm::ProcessPipe` 进程管道、`dswy_message` 日志随之传递） |
 | 被依赖 | 无（不参与 communicate 分发/注册器；不进根 CMake 伞状目标，独立目标可单独构建） |
 | 明确不引入 | httplib / nlohmann_json / network 模块 / 任何新外部依赖；不下载、不构建 llama.cpp |
 
@@ -159,5 +159,5 @@ auto report = server.stop();                     // report.value().graceful 标�
 - **线程约束**：`LlamaServer` / `LlamaApi` 非线程安全，单线程使用；每个线程需要时各自构造 `LlamaApi` 实例（对象廉价，每次请求独立建连）。
 - **默认传输的定位**：面向本机小 JSON 报文（health/props/completion），`Connection: close` 每请求一连；大文件下载、流式响应（`stream=true`）不在其能力范围，需要时注入自定义 `HttpTransport`。
 - **就绪 ≠ 存活**：`process_alive()` 只说明进程在，`health().ready` 才说明模型加载完成；`wait_ready` 同时覆盖两者。
-- **公共头约束**：本目录公共头不得 include `communication/process_pipe.hpp` 或 `detail/` 头；进程管道只出现在 `detail/server_process`，实现细节不导出（detail 头不加 `DSWY_API`）。
+- **公共头约束**：本目录公共头不得 include `communication/process_pipe.hpp` 或 `detail/` 头；进程管道只出现在 `detail/server_process`；detail 头符号跨 TU（含单测）使用，以 `DSWY_API` 导出（非对外承诺 API）。
 - **C8 独立目标**：`dswy_communication_llama` 只链 `communication`，不链接任何 UI/示例目标；注册于 `src/communication/CMakeLists.txt`，可单独构建。

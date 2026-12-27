@@ -24,7 +24,7 @@ namespace fs = std::filesystem;
 
 std::string make_temp_dir() {
     std::error_code ec;
-    fs::path dir = fs::temp_directory_path(ec) / "mylib_gpu_discovery_test";
+    fs::path dir = fs::temp_directory_path(ec) / "dswy_gpu_discovery_test";
     if (!ec) {
         fs::create_directories(dir, ec);
     }
@@ -65,7 +65,7 @@ DEBUG_TEST(gpu_discovery, driver_store_fake_smi_detects_vram) {
     write_fake_smi(fake);
 
     gpu_search_paths paths;
-    paths.smi_candidates = {"__mylib_missing_nvidia_smi__"};
+    paths.smi_candidates = {"__dswy_missing_nvidia_smi__"};
     paths.driver_store_root =
         (fs::path(root) / "System32" / "DriverStore" / "FileRepository").string();
 
@@ -162,8 +162,8 @@ DEBUG_TEST(gpu_discovery, bad_first_candidate_falls_back_to_driver_store) {
     write_fake_smi(fake);
 
     gpu_search_paths paths;
-    paths.smi_candidates = {"C:\\__mylib_missing_driver__\\nvidia-smi.exe",
-                            "C:\\__mylib_missing_driver__\\nvsmi\\nvidia-smi.exe"};
+    paths.smi_candidates = {"C:\\__dswy_missing_driver__\\nvidia-smi.exe",
+                            "C:\\__dswy_missing_driver__\\nvsmi\\nvidia-smi.exe"};
     paths.driver_store_root =
         (fs::path(root) / "System32" / "DriverStore" / "FileRepository").string();
 
@@ -217,12 +217,12 @@ DEBUG_TEST(gpu_discovery, shell_runner_captures_stdout) {
     std::string output;
     bool threw = false;
     try {
-        output = comm::shell("echo mylib_t2_shell_capture_ok");
+        output = comm::shell("echo dswy_t2_shell_capture_ok");
     } catch (...) {
         threw = true;
     }
     DEBUG_EXPECT_FALSE(threw);
-    DEBUG_EXPECT_TRUE(output.find("mylib_t2_shell_capture_ok") != std::string::npos);
+    DEBUG_EXPECT_TRUE(output.find("dswy_t2_shell_capture_ok") != std::string::npos);
 }
 
 // 测试：命令非零退出码必须上抛为失败，不再记成执行成功（C6 钉住项）

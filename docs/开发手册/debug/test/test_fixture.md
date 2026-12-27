@@ -43,7 +43,7 @@ test_fixture.h
 └── "test_case.h" → include/debug/test/test_case.h（基类 test_case）
 ```
 
-标准库依赖：无新增。本头文件不引入 `test_assertions.h`，用例体里的断言宏要另外引入。链接目标 `mylib_debug_test`（注册表实现在 `src/debug/test/test_registry.cpp`）。
+标准库依赖：无新增。本头文件不引入 `test_assertions.h`，用例体里的断言宏要另外引入。链接目标 `dswy_debug_test`（注册表实现在 `src/debug/test/test_registry.cpp`）。
 
 ## 3. 类型定义
 

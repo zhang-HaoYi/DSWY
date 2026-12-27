@@ -46,7 +46,7 @@ src/debug/assert.cpp
 └── <windows.h>           → 仅 _WIN32：MSVC CRT 报告钩子所需
 ```
 
-链接目标：`mylib_debug`。MSVC 下 `set_assert_handler` 还依赖 Debug CRT 的 `_CrtSetReportHook2`（`<cstdlib>` 提供）。
+链接目标：`dswy_debug`。MSVC 下 `set_assert_handler` 还依赖 Debug CRT 的 `_CrtSetReportHook2`（`<cstdlib>` 提供）。
 
 ## 3. 类型定义
 

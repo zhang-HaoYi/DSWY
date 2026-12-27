@@ -8,7 +8,7 @@
 // 设计约束：
 // - Header-only 实现（所有方法 inline 定义在类中）
 // - 使用 std::filesystem 进行路径操作
-// - 使用 mylib::result 进行错误处理
+// - 使用 ::dswy::result 进行错误处理
 // - 伴生 .bin 文件名由 .json 路径自动推导（同名替换扩展名）
 
 #pragma once
@@ -26,7 +26,7 @@
 #include <cstdint>
 
 #include <nlohmann/json.hpp>
-#include "mylib/result.hpp"
+#include "dswy/result.hpp"
 
 // ==============================================================================
 // 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
@@ -70,13 +70,13 @@ namespace parser::json {
 class DSWY_API ModelJsonParser {
 public:
     /// 保存结果类型
-    using save_result = mylib::result<void>;
+    using save_result = ::dswy::result<void>;
 
     /// 加载结果类型：pair<JSON 元数据, 二进制数据>
-    using load_result = mylib::result<std::pair<nlohmann::json, std::vector<uint8_t>>>;
+    using load_result = ::dswy::result<std::pair<nlohmann::json, std::vector<uint8_t>>>;
 
     /// 仅加载元数据结果类型
-    using metadata_result = mylib::result<nlohmann::json>;
+    using metadata_result = ::dswy::result<nlohmann::json>;
 
     /// 保存 JSON 元数据 + 伴生 .bin 文件
     ///
@@ -102,7 +102,7 @@ public:
         fs::create_directories(path.parent_path(), ec);
         if (ec) {
             return save_result::failure(
-                mylib::error_code::io_error,
+                ::dswy::error_code::io_error,
                 "Failed to create directory: " + ec.message());
         }
 
@@ -111,19 +111,19 @@ public:
             std::ofstream file(path);
             if (!file.is_open()) {
                 return save_result::failure(
-                    mylib::error_code::io_error,
+                    ::dswy::error_code::io_error,
                     "Failed to open JSON file for writing: " + path.string());
             }
             try {
                 file << metadata.dump(4);
             } catch (const std::exception& e) {
                 return save_result::failure(
-                    mylib::error_code::serialization_error,
+                    ::dswy::error_code::serialization_error,
                     std::string("Failed to serialize JSON: ") + e.what());
             }
             if (!file.good()) {
                 return save_result::failure(
-                    mylib::error_code::io_error,
+                    ::dswy::error_code::io_error,
                     "Failed to write JSON data to: " + path.string());
             }
         }
@@ -135,7 +135,7 @@ public:
             std::ofstream bin_file(bin_path, std::ios::binary);
             if (!bin_file.is_open()) {
                 return save_result::failure(
-                    mylib::error_code::io_error,
+                    ::dswy::error_code::io_error,
                     "Failed to open binary file for writing: " + bin_path.string());
             }
             bin_file.write(
@@ -143,7 +143,7 @@ public:
                 static_cast<std::streamsize>(binary_size));
             if (!bin_file.good()) {
                 return save_result::failure(
-                    mylib::error_code::io_error,
+                    ::dswy::error_code::io_error,
                     "Failed to write binary data to: " + bin_path.string());
             }
         }
@@ -166,14 +166,14 @@ public:
         {
             if (!fs::exists(path)) {
                 return load_result::failure(
-                    mylib::error_code::not_found,
+                    ::dswy::error_code::not_found,
                     "JSON file not found: " + path.string());
             }
 
             std::ifstream file(path);
             if (!file.is_open()) {
                 return load_result::failure(
-                    mylib::error_code::io_error,
+                    ::dswy::error_code::io_error,
                     "Failed to open JSON file: " + path.string());
             }
 
@@ -181,11 +181,11 @@ public:
                 file >> metadata;
             } catch (const nlohmann::json::parse_error& e) {
                 return load_result::failure(
-                    mylib::error_code::parse_error,
+                    ::dswy::error_code::parse_error,
                     std::string("JSON parse error: ") + e.what());
             } catch (const std::exception& e) {
                 return load_result::failure(
-                    mylib::error_code::parse_error,
+                    ::dswy::error_code::parse_error,
                     std::string("Failed to read JSON: ") + e.what());
             }
         }
@@ -198,7 +198,7 @@ public:
             std::ifstream bin_file(bin_path, std::ios::binary | std::ios::ate);
             if (!bin_file.is_open()) {
                 return load_result::failure(
-                    mylib::error_code::io_error,
+                    ::dswy::error_code::io_error,
                     "Failed to open binary file: " + bin_path.string());
             }
 
@@ -211,7 +211,7 @@ public:
                 size);
             if (!bin_file.good()) {
                 return load_result::failure(
-                    mylib::error_code::io_error,
+                    ::dswy::error_code::io_error,
                     "Failed to read binary data from: " + bin_path.string());
             }
         }
@@ -229,14 +229,14 @@ public:
 
         if (!fs::exists(path)) {
             return metadata_result::failure(
-                mylib::error_code::not_found,
+                ::dswy::error_code::not_found,
                 "JSON file not found: " + path.string());
         }
 
         std::ifstream file(path);
         if (!file.is_open()) {
             return metadata_result::failure(
-                mylib::error_code::io_error,
+                ::dswy::error_code::io_error,
                 "Failed to open JSON file: " + path.string());
         }
 
@@ -245,11 +245,11 @@ public:
             file >> metadata;
         } catch (const nlohmann::json::parse_error& e) {
             return metadata_result::failure(
-                mylib::error_code::parse_error,
+                ::dswy::error_code::parse_error,
                 std::string("JSON parse error: ") + e.what());
         } catch (const std::exception& e) {
             return metadata_result::failure(
-                mylib::error_code::parse_error,
+                ::dswy::error_code::parse_error,
                 std::string("Failed to read JSON: ") + e.what());
         }
 

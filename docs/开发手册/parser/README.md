@@ -112,7 +112,7 @@ parser 是文本与数据结构的统一解析分支，解决四件事：
 
 ```text
 include/parser/parser_error.hpp
-└── #include "../mylib/result.hpp"        → include/mylib/result.hpp（mylib::error_code、mylib::result）
+└── #include "../dswy/result.hpp"         → include/dswy/result.hpp（dswy::error_code、dswy::result；旧路径 include/mylib/result.hpp 为兼容转发头）
 
 include/parser/html/html_parser.h
 ├── #include "dom_node.h"                 → include/parser/html/dom_node.h
@@ -132,7 +132,7 @@ src/parser/onnx_parser.cpp
 
 include/parser/json/model_json_parser.h
 ├── #include <nlohmann/json.hpp>          → 第三方 nlohmann-json
-└── #include "mylib/result.hpp"           → include/mylib/result.hpp
+└── #include "dswy/result.hpp"            → include/dswy/result.hpp
 ```
 
 用户侧引入（把 `include` 目录加入头文件搜索路径后）：
@@ -155,7 +155,7 @@ include/parser/json/model_json_parser.h
 | 用途 | 接口 | 定义位置 |
 |---|---|---|
 | 枚举文字 | `error_message(error)` | `include/parser/parser_error.hpp` |
-| 跨模块映射 | `to_mylib_error(error)` | 同上 |
+| 跨模块映射 | `to_dswy_error(error)`（旧名 `to_mylib_error` 内联转发） | 同上 |
 | 结果包装 | `parser_result<T>` | 同上 |
 | YAML 结果别名 | `yaml_result = parser_result<yaml_value>` | `include/parser/yaml/yaml_parser.h` |
 
@@ -165,7 +165,7 @@ include/parser/json/model_json_parser.h
 |---|---|---|
 | `parser_result<T>` | yaml、html、onnx | 错误码 + 描述 |
 | 抛 `std::runtime_error` | json_value 的 `parse` 与 `as_*` | 异常 |
-| `mylib::result` | model_json_parser、json_parser 接口 | 错误码 |
+| `dswy::result` | model_json_parser、json_parser 接口 | 错误码 |
 | 异常分层 | argparse 两套实现 | `argument_error` / `conversion_error` |
 
 ### 4.3 编码与线程
@@ -277,7 +277,7 @@ my_lib
 
 ```text
 dswy_parser
-├── include/mylib/result.hpp     错误码与结果包装
+├── include/dswy/result.hpp      错误码与结果包装
 ├── include/file/file.hpp        ONNX 宽路径读取（仅 onnx_parser.cpp）
 ├── message/print.hpp            日志输出
 ├── nlohmann/json.hpp            仅 model_json_parser、nlohmann_compat
@@ -304,7 +304,7 @@ dswy_parser
 
 | 事项 | 原因 | 影响 |
 |---|---|---|
-| `mylib::result` 的完整接口 | `include/mylib/result.hpp` 不在授权读取范围，手册只按源码出现的调用写 | 示例中 `mylib::result` 的构造写法需集成时复核 |
+| `dswy::result` 的完整接口 | `include/dswy/result.hpp` 为准，`include/mylib/result.hpp` 为兼容转发头 | 示例中 `dswy::result` 的构造写法以头文件为准 |
 | 编译标准设置 | 根 `CMakeLists.txt` 不在授权范围；`text_stream::read_while(auto)` 语法要求 C++20 | 构建时若为 C++17，text_stream 需调整或不使用该接口 |
 | 是否有外部类继承 `parser::json::json_parser` | 实现可能在授权范围外 | 该接口的错误码约定需集成方确认 |
 | `ModelJsonParser::save` 传无目录的相对路径 | `create_directories` 对空路径的行为依赖标准库实现 | 建议传带目录的路径 |

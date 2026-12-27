@@ -7,7 +7,7 @@
 #include "message/node/intra_router.h"
 #include "message/node/message_base.h"
 
-namespace message::node {
+namespace MES::node {
 
 // ============================================================
 // intra_process_transport
@@ -123,4 +123,4 @@ size_t intra_process_transport::get_subscriber_count(const std::string& topic) c
     return count;
 }
 
-} // namespace message::node
+} // namespace MES::node

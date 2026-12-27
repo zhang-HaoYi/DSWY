@@ -16,7 +16,7 @@
 #include <stdexcept>
 #include <algorithm>
 
-namespace message::node {
+namespace MES::node {
 
 // ============================================================
 // node_handle::impl — Pimpl 内部实现
@@ -395,4 +395,4 @@ bool node_handle::enable_udp_mcast(const std::string& group, uint16_t port,
 }
 #endif
 
-} // namespace message::node
+} // namespace MES::node

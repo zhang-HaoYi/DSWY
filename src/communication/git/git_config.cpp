@@ -96,18 +96,10 @@ std::vector<std::filesystem::path> search_path_entries() {
     return entries;
 }
 
-/// 读取 DSWY_GIT_PATH（UTF-8），未设置或空值时回退 MYLIB_GIT_PATH 旧键；未设置返回空串
+/// 读取 DSWY_GIT_PATH（UTF-8），未设置或空值时由 env_on 自动回退 MYLIB_GIT_PATH 旧键；未设置返回空串
 std::string read_git_path_env() {
-#ifdef _WIN32
-    const wchar_t* raw = _wgetenv(L"DSWY_GIT_PATH");
-    if (raw == nullptr || raw[0] == L'\0') {
-        raw = _wgetenv(L"MYLIB_GIT_PATH");
-    }
-    return raw == nullptr ? std::string() : detail::path_text::to_utf8(std::wstring(raw));
-#else
     std::string value;
-    return mylib::debug::env_on(kGitPathEnvVar, value) ? value : std::string();
-#endif
+    return dswy::debug::env_on(kGitPathEnvVar, value) ? value : std::string();
 }
 
 /// 解析失败（编码非法/无法解码）时的统一错误构造

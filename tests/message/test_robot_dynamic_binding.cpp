@@ -32,7 +32,7 @@ using namespace robot_control;
 namespace {
 
 /// 无网络的可控双轨 transport：记录订阅并按 topic 注入回调
-class fake_transport : public message::node::transport {
+class fake_transport : public MES::node::transport {
 public:
     struct record {
         std::uint64_t id = 0;
@@ -215,7 +215,7 @@ DEBUG_TEST(robot_dynamic_binding, default_subscriptions_exclude_camera) {
         DEBUG_EXPECT_TRUE(t != cfg.topic_image_realsense);
     }
 
-    auto node = message::node::node_handle::create("test_bridge_default");
+    auto node = MES::node::node_handle::create("test_bridge_default");
     auto tr = std::make_shared<fake_transport>();
     data_bridge bridge;
     DEBUG_EXPECT_EQ(bridge.attach(node, tr, cfg), 10);
@@ -224,7 +224,7 @@ DEBUG_TEST(robot_dynamic_binding, default_subscriptions_exclude_camera) {
 
     ui::render::view_scene_data data;
     bridge.pump(data);
-    const auto blob = message::node::payload_traits<depth_msg>::to_bytes(make_depth(4, 3));
+    const auto blob = MES::node::payload_traits<depth_msg>::to_bytes(make_depth(4, 3));
     DEBUG_EXPECT_FALSE(tr->emit_binary(cfg.topic_depth, blob));
     DEBUG_EXPECT_TRUE(data.depth.values.empty());
     bridge.detach();
@@ -260,7 +260,7 @@ DEBUG_TEST(robot_dynamic_binding, registry_collects_static_and_discovered) {
 
 DEBUG_TEST(robot_dynamic_binding, bind_unbind_lifecycle_and_stale_callback) {
     const auto cfg = make_cfg();
-    auto node = message::node::node_handle::create("test_bridge_dynamic");
+    auto node = MES::node::node_handle::create("test_bridge_dynamic");
     auto tr = std::make_shared<fake_transport>();
     data_bridge bridge;
     DEBUG_EXPECT_EQ(bridge.attach(node, tr, cfg), 10);
@@ -276,7 +276,7 @@ DEBUG_TEST(robot_dynamic_binding, bind_unbind_lifecycle_and_stale_callback) {
                                               cfg.topic_image_stereo, "image_msg", "stereo"));
     DEBUG_EXPECT_EQ(bridge.dynamic_subscription_count(), 3);
 
-    const auto depth_blob = message::node::payload_traits<depth_msg>::to_bytes(make_depth(4, 3));
+    const auto depth_blob = MES::node::payload_traits<depth_msg>::to_bytes(make_depth(4, 3));
     DEBUG_EXPECT_TRUE(tr->emit_binary(cfg.topic_depth, depth_blob));
     DEBUG_EXPECT_TRUE(bridge.depth_frame().valid);
     DEBUG_EXPECT_EQ(bridge.counters().depth, 1u);
@@ -303,7 +303,7 @@ DEBUG_TEST(robot_dynamic_binding, format_mismatch_popup_and_codec_decode) {
     int popup_count = 0;
     std::string last_error;
 
-    auto node = message::node::node_handle::create("test_bridge_format");
+    auto node = MES::node::node_handle::create("test_bridge_format");
     auto tr = std::make_shared<fake_transport>();
     data_bridge bridge;
     bridge.set_error_throttle_ms(0);
@@ -336,7 +336,7 @@ DEBUG_TEST(robot_dynamic_binding, format_mismatch_popup_and_codec_decode) {
     bad.codec = 1;
     bad.data = {0xFF, 0xD8, 0x11, 0x22, 0x33, 0xFF, 0xD9};
     tr->emit_binary(cfg.topic_image_stereo,
-                    message::node::payload_traits<image_msg>::to_bytes(bad));
+                    MES::node::payload_traits<image_msg>::to_bytes(bad));
     DEBUG_EXPECT_EQ(bridge.counters().frame_rejected, 1u);
     DEBUG_EXPECT_FALSE(bridge.rgb_frame().valid);
     bridge.pump_popup_errors();
@@ -347,14 +347,14 @@ DEBUG_TEST(robot_dynamic_binding, format_mismatch_popup_and_codec_decode) {
     // camera_info 来源不符也拒绝
     bridge.on_view_camera_info(make_camera_info("realsense", 4, 3, 4, 3));
     tr->emit_binary(cfg.topic_image_stereo,
-                    message::node::payload_traits<image_msg>::to_bytes(make_raw(4, 3)));
+                    MES::node::payload_traits<image_msg>::to_bytes(make_raw(4, 3)));
     DEBUG_EXPECT_FALSE(bridge.rgb_frame().valid);
     DEBUG_EXPECT_GE(bridge.counters().frame_rejected, 2u);
 
     // 来源匹配后：codec=0 raw BGR 解码成功
     bridge.on_view_camera_info(make_camera_info("stereo", 4, 3, 4, 3));
     tr->emit_binary(cfg.topic_image_stereo,
-                    message::node::payload_traits<image_msg>::to_bytes(make_raw(4, 3, 77)));
+                    MES::node::payload_traits<image_msg>::to_bytes(make_raw(4, 3, 77)));
     DEBUG_EXPECT_TRUE(bridge.rgb_frame().valid);
     DEBUG_EXPECT_EQ(bridge.rgb_frame().codec, 0u);
     DEBUG_EXPECT_EQ(bridge.rgb_frame().bgr.size(), 4u * 3u * 3u);
@@ -365,7 +365,7 @@ DEBUG_TEST(robot_dynamic_binding, format_mismatch_popup_and_codec_decode) {
     jpg.codec = 1;
     jpg.data = jpeg_fixture();
     tr->emit_binary(cfg.topic_image_stereo,
-                    message::node::payload_traits<image_msg>::to_bytes(jpg));
+                    MES::node::payload_traits<image_msg>::to_bytes(jpg));
     DEBUG_EXPECT_TRUE(bridge.rgb_frame().valid);
     DEBUG_EXPECT_EQ(bridge.rgb_frame().codec, 1u);
     DEBUG_EXPECT_EQ(bridge.rgb_frame().width, 4);
@@ -377,7 +377,7 @@ DEBUG_TEST(robot_dynamic_binding, format_mismatch_popup_and_codec_decode) {
     bridge.on_view_camera_info(make_camera_info("stereo", 8, 6, 8, 6));
     const auto before = bridge.counters().frame_rejected;
     tr->emit_binary(cfg.topic_image_stereo,
-                    message::node::payload_traits<image_msg>::to_bytes(make_raw(4, 3)));
+                    MES::node::payload_traits<image_msg>::to_bytes(make_raw(4, 3)));
     DEBUG_EXPECT_EQ(bridge.counters().frame_rejected, before + 1u);
     bridge.pump_popup_errors();
     DEBUG_EXPECT_GE(popup_count, 4);
@@ -395,7 +395,7 @@ DEBUG_TEST(robot_dynamic_binding, transport_thread_error_pumped_on_main_thread) 
     std::atomic<bool> callback_on_main{true};
     std::atomic<bool> injected_off_main{false};
 
-    auto node = message::node::node_handle::create("test_bridge_transport_thread");
+    auto node = MES::node::node_handle::create("test_bridge_transport_thread");
     auto tr = std::make_shared<fake_transport>();
     data_bridge bridge;
     bridge.set_error_throttle_ms(0);
@@ -412,7 +412,7 @@ DEBUG_TEST(robot_dynamic_binding, transport_thread_error_pumped_on_main_thread) 
     bad.channels = 4;   // RGB 视图要求 3 通道
     bad.step = 16;
     bad.data.assign(48, 77);
-    const auto blob = message::node::payload_traits<image_msg>::to_bytes(bad);
+    const auto blob = MES::node::payload_traits<image_msg>::to_bytes(bad);
 
     // 在独立线程经订阅的 transport 回调投递坏帧：模拟组播/HTTP 传输线程
     std::thread transport_thread([&]() {
@@ -439,7 +439,7 @@ DEBUG_TEST(robot_dynamic_binding, camera_info_size_checked_on_first_frame) {
     const auto cfg = make_cfg();
     ui::control::popup_manager::instance().close();
     int error_count = 0;
-    auto node = message::node::node_handle::create("test_bridge_first_frame");
+    auto node = MES::node::node_handle::create("test_bridge_first_frame");
     auto tr = std::make_shared<fake_transport>();
     data_bridge bridge;
     bridge.set_error_throttle_ms(0);
@@ -454,7 +454,7 @@ DEBUG_TEST(robot_dynamic_binding, camera_info_size_checked_on_first_frame) {
                                               cfg.topic_image_stereo, "image_msg", "stereo"));
     bridge.on_view_camera_info(make_camera_info("stereo", 8, 6, 8, 6));
     tr->emit_binary(cfg.topic_image_stereo,
-                    message::node::payload_traits<image_msg>::to_bytes(make_raw(4, 3)));
+                    MES::node::payload_traits<image_msg>::to_bytes(make_raw(4, 3)));
     DEBUG_EXPECT_EQ(bridge.counters().frame_rejected, 1u);
     DEBUG_EXPECT_FALSE(bridge.rgb_frame().valid);
     DEBUG_EXPECT_EQ(bridge.counters().rgb, 0u);
@@ -466,7 +466,7 @@ DEBUG_TEST(robot_dynamic_binding, camera_info_size_checked_on_first_frame) {
                                               cfg.topic_depth, "depth_msg", "stereo"));
     bridge.on_view_camera_info(make_camera_info("stereo", 8, 6, 8, 6));
     tr->emit_binary(cfg.topic_depth,
-                    message::node::payload_traits<depth_msg>::to_bytes(make_depth(4, 3)));
+                    MES::node::payload_traits<depth_msg>::to_bytes(make_depth(4, 3)));
     DEBUG_EXPECT_EQ(bridge.counters().frame_rejected, 2u);
     DEBUG_EXPECT_FALSE(bridge.depth_frame().valid);
     DEBUG_EXPECT_EQ(bridge.counters().depth, 0u);
@@ -485,7 +485,7 @@ DEBUG_TEST(robot_dynamic_binding, camera_info_mismatch_from_transport_thread_no_
     std::atomic<bool> last_title_ok{true};
     std::atomic<bool> injected_off_main{false};
 
-    auto node = message::node::node_handle::create("test_bridge_camera_info_thread");
+    auto node = MES::node::node_handle::create("test_bridge_camera_info_thread");
     auto tr = std::make_shared<fake_transport>();
     data_bridge bridge;
     bridge.set_error_throttle_ms(0);

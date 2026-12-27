@@ -16,7 +16,8 @@
  *   重启帧（restart 位）不参与连续性判定；任何异常只计数，不抛异常、不崩溃；
  * - 流重启/重连（新进程、seq 与 timestamp 重新起步）时调用 reset() 清掉
  *   残留半帧，否则旧数据会作为「待凑齐的半帧」吞掉新流的开头；
- * - 本头属于 detail 层：不加 DSWY_API，不 include process_pipe/thread_pool，
+ * - 本头属于 detail 层：符号跨 TU（含单测）使用，以 DSWY_API 导出（非对外承诺 API）；
+ *   不 include process_pipe/thread_pool，
  *   也不使用 comm::shell；日志由实现按「状态/错误」维度打点（MES::_log/_war），
  *   热路径不逐帧打印。
  */
@@ -66,7 +67,7 @@ inline constexpr std::uint32_t crc32c_initial_state = 0xFFFFFFFFu;
  * @return 新的内部状态（未取反）
  * @details 反射多项式 0x82F63B78 的查表实现，结果与平台/字节序无关。
  */
-std::uint32_t crc32c_update(std::uint32_t state, std::string_view data) noexcept;
+DSWY_API std::uint32_t crc32c_update(std::uint32_t state, std::string_view data) noexcept;
 
 /// 内部状态取反得到最终校验值
 inline constexpr std::uint32_t crc32c_finish(std::uint32_t state) noexcept {
@@ -97,7 +98,7 @@ inline std::uint32_t crc32c_extend(std::uint32_t previous, std::string_view data
  * @details 每调用一次 encode() 消耗一个 seq（从 0 开始），返回完整线格式字节串。
  *          非线程安全：一个流一个实例。
  */
-class frame_encoder {
+class DSWY_API frame_encoder {
 public:
     /**
      * @brief 构造编码器
@@ -195,7 +196,7 @@ struct decoded_frame {
  *
  * 非线程安全：一个流一个实例。
  */
-class frame_decoder {
+class DSWY_API frame_decoder {
 public:
     /// 帧回调：返回 false 表示调用方不再需要后续帧（feed_into 提前返回）
     using frame_sink = std::function<bool(const frame_envelope&)>;

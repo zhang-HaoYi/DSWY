@@ -15,7 +15,7 @@ set(DSWY_MEMORY_SOURCES
     arena.cpp
 )
 
-mylib_add_library(
+dswy_add_library(
     NAME runtime_memory
     SOURCES ${DSWY_MEMORY_SOURCES}
     HEADERS

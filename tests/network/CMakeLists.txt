@@ -25,46 +25,46 @@ set(MYLIB_NETWORK_TEST_TARGETS "")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${DSWY_NETWORK_TEST_OUTPUT_DIR}")
 
 # 网络基础与压力测试（原 test_network 单测，改名以让位聚合目标 test_network）
-mylib_add_simple_test(test_network_entry network)
+dswy_add_simple_test(test_network_entry network)
 list(APPEND DSWY_NETWORK_TEST_TARGETS test_network_entry)
-list(APPEND MYLIB_NETWORK_TEST_TARGETS test_network_entry)
 
 # HTTP API 与集成测试
-mylib_add_simple_test(test_network_api network)
+dswy_add_simple_test(test_network_api network)
 list(APPEND DSWY_NETWORK_TEST_TARGETS test_network_api)
-list(APPEND MYLIB_NETWORK_TEST_TARGETS test_network_api)
 
 # HTTP 服务器流式响应回归
-mylib_add_executable(
+dswy_add_executable(
     NAME test_http_server_stream
     SOURCES test_http_server_stream.cpp
     DEPENDS network debug_test message
 )
 add_test(NAME test_http_server_stream COMMAND test_http_server_stream)
 list(APPEND DSWY_NETWORK_TEST_TARGETS test_http_server_stream)
-list(APPEND MYLIB_NETWORK_TEST_TARGETS test_http_server_stream)
 
 # SSL 逐帧日志门控测试：get/set、懒求值、两态输出（debug::test 框架）
-mylib_add_executable(
+dswy_add_executable(
     NAME test_ssl_frame_log
     SOURCES test_ssl_frame_log.cpp
     DEPENDS network debug_test message
 )
 add_test(NAME test_ssl_frame_log COMMAND test_ssl_frame_log)
 list(APPEND DSWY_NETWORK_TEST_TARGETS test_ssl_frame_log)
-list(APPEND MYLIB_NETWORK_TEST_TARGETS test_ssl_frame_log)
 
 # 网络层超时分离回归
-mylib_add_executable(
+dswy_add_executable(
     NAME test_network_timeout_split
     SOURCES test_network_timeout_split.cpp
     DEPENDS network debug_test message
 )
 add_test(NAME test_network_timeout_split COMMAND test_network_timeout_split)
 list(APPEND DSWY_NETWORK_TEST_TARGETS test_network_timeout_split)
-list(APPEND MYLIB_NETWORK_TEST_TARGETS test_network_timeout_split)
 
 # test_network 聚合目标（STANDARDS §4.6）：network 模块总编译目标
 add_custom_target(test_network DEPENDS ${DSWY_NETWORK_TEST_TARGETS})
 message(STATUS "[DSWY][network] 聚合目标 test_network 覆盖 ${DSWY_NETWORK_TEST_TARGETS} 共 5 个测试目标")
+
+# ------------------------------------------------------------------------------
+# 变量别名向后兼容区（正文登记完成后回写 MYLIB_NETWORK_TEST_TARGETS 旧入口）
+# ------------------------------------------------------------------------------
+set(MYLIB_NETWORK_TEST_TARGETS "${DSWY_NETWORK_TEST_TARGETS}")
 

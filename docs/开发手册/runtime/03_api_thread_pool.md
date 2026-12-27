@@ -345,7 +345,7 @@ void shut_down();
 
 > 环境变量只在 `init()` 时读取（`DSWY_POOL_FORCE_BIND_FAIL` 在绑定路径读取）；运行中修改不会生效。
 >
-> 规范键与旧键统一由 `include/debug/debug_config.hpp` 声明，读取经 `mylib::debug::env_on` / `env_canonical` 优先取 `DSWY_` 键、未设置时自动回退同名 `MYLIB_` 旧键；键名回退兼容旧脚本与 CTest 环境变量；真值判定统一按 `env_on` 真值表（旧口径 `1` / `true` 为子集）。
+> 规范键与旧键统一由 `include/debug/debug_config.hpp` 声明，读取经 `dswy::debug::env_on` / `env_canonical`（`include/debug/env.hpp`）优先取 `DSWY_` 键、未设置时自动回退同名 `MYLIB_` 旧键；键名回退兼容旧脚本与 CTest 环境变量；真值判定统一按 `env_on` 真值表（旧口径 `1` / `true` 为子集）。
 
 ## 兼容层
 

@@ -10,6 +10,7 @@
 
 // ==============================================================================
 // 头文件声明区（DSWY_* 规范宏与依赖引入）
+// language.h 为纯头文件实现（全部 inline，无对应 .cpp），不标注 DSWY_API。
 // ==============================================================================
 
 #include <string>
@@ -29,7 +30,8 @@
 #include "config_error.hpp"
 
 // ==============================================================================
-// 变量别名向后兼容区（MYLIB_API -> DSWY_API）
+// 变量别名向后兼容区（MYLIB_API -> DSWY_API；mylib::result 兼容别名由
+// dswy/result.hpp 别名区提供，模块正文仅用 dswy:: 规范名）
 // ==============================================================================
 
 #ifndef MYLIB_API
@@ -50,7 +52,7 @@ namespace config {
      * 
      * 负责语言文件的加载、解析和缓存，提供线程安全的语言文本查询接口
      */
-    class DSWY_API LanguageManager {
+    class LanguageManager {
     public:
         LanguageManager(const LanguageManager&) = delete;
         LanguageManager& operator=(const LanguageManager&) = delete;
@@ -109,12 +111,12 @@ namespace config {
                 }
 
                 LanguageData data;
-                data.language_name = language_name;
-                data.file_path = actual_path;
+                data.language_name_ = language_name;
+                data.file_path_ = actual_path;
 
                 for (auto& [key, value] : lang_data.items()) {
                     if (value.is_string()) {
-                        data.translations[key] = value.get<std::string>();
+                        data.translations_[key] = value.get<std::string>();
                     }
                 }
 
@@ -190,8 +192,8 @@ namespace config {
                 return chinese_text;
             }
 
-            auto trans_it = lang_it->second.translations.find(chinese_text);
-            if (trans_it == lang_it->second.translations.end()) {
+            auto trans_it = lang_it->second.translations_.find(chinese_text);
+            if (trans_it == lang_it->second.translations_.end()) {
                 print(MES::_log, "<Language> 翻译不存在: [" + chinese_text + "]");
                 return chinese_text;
             }
@@ -268,7 +270,7 @@ namespace config {
                 return false;
             }
 
-            return lang_it->second.translations.find(chinese_text) != lang_it->second.translations.end();
+            return lang_it->second.translations_.find(chinese_text) != lang_it->second.translations_.end();
         }
 
         /**
@@ -315,7 +317,7 @@ namespace config {
                 return config_result<void>::failure(error::language_not_loaded, msg);
             }
 
-            std::string file_path = it->second.file_path;
+            std::string file_path = it->second.file_path_;
             lock.unlock();
 
             return load_language(language_name, file_path);
@@ -341,8 +343,8 @@ namespace config {
                 return chinese_text;
             }
 
-            auto trans_it = lang_it->second.translations.find(chinese_text);
-            if (trans_it == lang_it->second.translations.end()) {
+            auto trans_it = lang_it->second.translations_.find(chinese_text);
+            if (trans_it == lang_it->second.translations_.end()) {
                 return chinese_text;
             }
 
@@ -351,9 +353,9 @@ namespace config {
 
     private:
         struct LanguageData {
-            std::string language_name;
-            std::string file_path;
-            std::unordered_map<std::string, std::string> translations;
+            std::string language_name_;
+            std::string file_path_;
+            std::unordered_map<std::string, std::string> translations_;
         };
 
         std::unordered_map<std::string, LanguageData> languages_;

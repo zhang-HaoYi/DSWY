@@ -246,11 +246,23 @@ DEBUG_TEST(js_bridge, create_context) {
     DEBUG_EXPECT_TRUE(ctx != nullptr);
 }
 
+#if defined(DSWY_PARSER_JS_ENABLED) && DSWY_PARSER_JS_ENABLED
+DEBUG_TEST(js_bridge, enabled_context_evaluates_script) {
+    auto ctx = parser::html::create_js_context();
+    DEBUG_EXPECT_TRUE(ctx->evaluate_script("var dswy_probe = 'ok';"));
+    auto probe = ctx->get_global_string("dswy_probe");
+    DEBUG_EXPECT_TRUE(probe.has_value());
+    if (probe) {
+        DEBUG_EXPECT_EQ(*probe, std::string("ok"));
+    }
+}
+#else
 DEBUG_TEST(js_bridge, null_context_returns_false) {
     auto ctx = parser::html::create_js_context();
     DEBUG_EXPECT_FALSE(ctx->evaluate_script("1+1"));
     DEBUG_EXPECT_FALSE(ctx->get_global_string("test").has_value());
 }
+#endif
 
 // ═══════════════════════════════════════════════════
 // parser::json::json_value JSON 值测试

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../config.hpp"
+#include "../message_compat.h"
 
 /**
  * @file typed_payload.h
@@ -26,6 +27,11 @@
  *
  * 同一 topic 只绑定一种载荷类型（§4.4）：由 `advertise_typed<T>` /
  * `subscribe_typed<T>` 的模板参数在编译期定死，运行期不做类型探测。
+ *
+ * 命名空间（STANDARDS §1.4 渐进整改）：规范名为 MES::node；本头暂保留
+ * message::node 定义并在文末以 using-declaration 再导出到 MES::node。
+ * 原因：examples/Robot Control/src/net/topic_msgs.h 在 message::node 内显式特化
+ * payload_traits，跨命名空间特化非法；待示例迁移到 MES::node 后本头再收口。
  */
 
 #include <cstdint>
@@ -294,3 +300,17 @@ private:
 };
 
 } // namespace message::node
+
+// ==============================================================================
+// 变量别名向后兼容区（本头历史命名空间 message::node 的符号再导出到规范名 MES::node）
+// ==============================================================================
+
+namespace MES::node {
+using message::node::payload_track;
+using message::node::payload_traits;
+using message::node::is_json_payload_v;
+using message::node::is_binary_payload_v;
+using message::node::payload_track_of_v;
+using message::node::byte_writer;
+using message::node::byte_reader;
+} // namespace MES::node

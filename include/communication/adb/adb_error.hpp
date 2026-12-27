@@ -2,7 +2,7 @@
  * @file adb_error.hpp
  * @brief adb 子模块统一错误类型
  * @details 定义 comm::adb 领域错误枚举，并提供 ADL 可用的 error_message 重载，
- *          使 adb 的公共 API 统一使用 mylib::result<T, adb_error> 作为返回值。
+ *          使 adb 的公共 API 统一使用 dswy::result<T, adb_error> 作为返回值。
  */
 
 #pragma once
@@ -23,7 +23,7 @@
 // ==============================================================================
 
 
-#include "../../mylib/result.hpp"
+#include "../../dswy/result.hpp"
 #include <ostream>
 #include <string>
 
@@ -31,7 +31,7 @@ namespace comm::adb {
 
 /**
  * @brief adb 子模块领域错误枚举
- * @details 第一项必须为 success = 0，以符合 mylib::result<T, E> 的成功判定约定。
+ * @details 第一项必须为 success = 0，以符合 dswy::result<T, E> 的成功判定约定。
  */
 enum class adb_error {
     success = 0,              ///< 成功
@@ -65,11 +65,11 @@ enum class adb_error {
  * @brief adb 子模块统一结果类型别名
  */
 template<typename T>
-using adb_result = mylib::result<T, adb_error>;
+using adb_result = dswy::result<T, adb_error>;
 
 /**
  * @brief adb_error 的中文描述（ADL）
- * @details 该重载位于 comm::adb 命名空间内，mylib::result 的 error_string() 会通过 ADL
+ * @details 该重载位于 comm::adb 命名空间内，dswy::result 的 error_string() 会通过 ADL
  *          优先找到此函数，从而输出模块级精确错误描述。
  */
 inline std::string error_message(adb_error e) {
@@ -111,36 +111,48 @@ inline std::ostream& operator<<(std::ostream& os, adb_error e) {
 }
 
 /**
- * @brief 将 adb_error 映射为项目级 mylib::error_code
+ * @brief 将 adb_error 映射为项目级 dswy::error_code
  * @details 便于跨模块调用方做通用错误处理。
  */
-inline mylib::error_code to_mylib_error(adb_error e) noexcept {
+inline dswy::error_code to_dswy_error(adb_error e) noexcept {
     switch (e) {
-        case adb_error::success: return mylib::error_code::success;
+        case adb_error::success: return dswy::error_code::success;
         case adb_error::adb_not_found:
-        case adb_error::device_not_found: return mylib::error_code::not_found;
+        case adb_error::device_not_found: return dswy::error_code::not_found;
         case adb_error::adb_path_invalid:
         case adb_error::serial_invalid:
         case adb_error::invalid_argument:
-        case adb_error::unsafe_raw_forbidden: return mylib::error_code::invalid_argument;
+        case adb_error::unsafe_raw_forbidden: return dswy::error_code::invalid_argument;
         case adb_error::process_start_failed:
         case adb_error::process_io_failed:
         case adb_error::nonzero_exit:
         case adb_error::output_limit_exceeded:
-        case adb_error::shell_restart_failed: return mylib::error_code::io_error;
+        case adb_error::shell_restart_failed: return dswy::error_code::io_error;
         case adb_error::timeout:
-        case adb_error::shell_ack_timeout: return mylib::error_code::timeout;
-        case adb_error::shell_not_running: return mylib::error_code::unavailable;
-        case adb_error::invalid_state: return mylib::error_code::unavailable;
-        case adb_error::capability_unsupported: return mylib::error_code::unsupported;
-        case adb_error::ui_dump_failed: return mylib::error_code::io_error;
-        case adb_error::parse_error: return mylib::error_code::parse_error;
-        case adb_error::node_not_found: return mylib::error_code::not_found;
-        case adb_error::device_offline: return mylib::error_code::unavailable;
-        case adb_error::device_unauthorized: return mylib::error_code::unavailable;
+        case adb_error::shell_ack_timeout: return dswy::error_code::timeout;
+        case adb_error::shell_not_running: return dswy::error_code::unavailable;
+        case adb_error::invalid_state: return dswy::error_code::unavailable;
+        case adb_error::capability_unsupported: return dswy::error_code::unsupported;
+        case adb_error::ui_dump_failed: return dswy::error_code::io_error;
+        case adb_error::parse_error: return dswy::error_code::parse_error;
+        case adb_error::node_not_found: return dswy::error_code::not_found;
+        case adb_error::device_offline: return dswy::error_code::unavailable;
+        case adb_error::device_unauthorized: return dswy::error_code::unavailable;
         case adb_error::internal_error:
-        default: return mylib::error_code::internal_error;
+        default: return dswy::error_code::internal_error;
     }
+}
+
+} // namespace comm::adb
+
+// ==============================================================================
+// 变量别名向后兼容区（旧函数名 to_mylib_error 内联转发到 to_dswy_error）
+// ==============================================================================
+
+namespace comm::adb {
+
+inline dswy::error_code to_mylib_error(adb_error e) noexcept {
+    return to_dswy_error(e);
 }
 
 } // namespace comm::adb

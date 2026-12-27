@@ -56,7 +56,7 @@ DEBUG_TEST_F(registry_fixture, registry_value_type_mismatch) {
     reg::RegistryValue i(7LL);
     auto sv = i.get_t<std::string>();
     DEBUG_EXPECT_FALSE(sv.ok());
-    DEBUG_EXPECT_TRUE(sv.error() == mylib::error_code::invalid_argument);
+    DEBUG_EXPECT_TRUE(sv.error() == dswy::error_code::invalid_argument);
 }
 
 // 测试：键值注册表 set/get 基本类型
@@ -64,7 +64,7 @@ DEBUG_TEST_F(registry_fixture, key_value_set_get) {
     reg::KeyValueRegistry kv;
     DEBUG_EXPECT_TRUE(kv.set_int("count", 10).ok());
     DEBUG_EXPECT_TRUE(kv.set_double("pi", 3.14).ok());
-    DEBUG_EXPECT_TRUE(kv.set_string("name", std::string("mylib")).ok());
+    DEBUG_EXPECT_TRUE(kv.set_string("name", std::string("dswy")).ok());
     DEBUG_EXPECT_TRUE(kv.set_bool("flag", true).ok());
     DEBUG_EXPECT_TRUE(kv.set_blob("data", std::vector<uint8_t>{9, 9}).ok());
 
@@ -78,7 +78,7 @@ DEBUG_TEST_F(registry_fixture, key_value_set_get) {
 
     auto name = kv.get<std::string>("name");
     DEBUG_EXPECT_TRUE(name.ok());
-    DEBUG_EXPECT_EQ(name.value(), std::string("mylib"));
+    DEBUG_EXPECT_EQ(name.value(), std::string("dswy"));
 
     auto flag = kv.get<bool>("flag");
     DEBUG_EXPECT_TRUE(flag.ok());
@@ -92,11 +92,11 @@ DEBUG_TEST_F(registry_fixture, key_value_not_found) {
     reg::KeyValueRegistry kv;
     auto v = kv.get_value("missing");
     DEBUG_EXPECT_FALSE(v.ok());
-    DEBUG_EXPECT_TRUE(v.error() == mylib::error_code::not_found);
+    DEBUG_EXPECT_TRUE(v.error() == dswy::error_code::not_found);
 
     auto typed = kv.get<int64_t>("missing");
     DEBUG_EXPECT_FALSE(typed.ok());
-    DEBUG_EXPECT_TRUE(typed.error() == mylib::error_code::not_found);
+    DEBUG_EXPECT_TRUE(typed.error() == dswy::error_code::not_found);
 }
 
 // 测试：类型不匹配返回 invalid_argument
@@ -105,7 +105,7 @@ DEBUG_TEST_F(registry_fixture, key_value_typed_mismatch) {
     kv.set_int("n", 5);
     auto s = kv.get<std::string>("n");
     DEBUG_EXPECT_FALSE(s.ok());
-    DEBUG_EXPECT_TRUE(s.error() == mylib::error_code::invalid_argument);
+    DEBUG_EXPECT_TRUE(s.error() == dswy::error_code::invalid_argument);
 }
 
 // 测试：has/remove/clear/keys
@@ -193,7 +193,7 @@ DEBUG_TEST_F(registry_fixture, type_register_duplicate) {
     DEBUG_EXPECT_TRUE(tr.register_type<std::string>("str").ok());
     auto dup = tr.register_type<std::string>("str");
     DEBUG_EXPECT_FALSE(dup.ok());
-    DEBUG_EXPECT_TRUE(dup.error() == mylib::error_code::already_exists);
+    DEBUG_EXPECT_TRUE(dup.error() == dswy::error_code::already_exists);
 
     // overwrite 后可覆盖
     DEBUG_EXPECT_TRUE(tr.register_type<std::string>("str", true).ok());
@@ -202,7 +202,7 @@ DEBUG_TEST_F(registry_fixture, type_register_duplicate) {
     // 创建未知类型返回 not_found
     auto miss = tr.create("nope");
     DEBUG_EXPECT_FALSE(miss.ok());
-    DEBUG_EXPECT_TRUE(miss.error() == mylib::error_code::not_found);
+    DEBUG_EXPECT_TRUE(miss.error() == dswy::error_code::not_found);
 
     // 注销
     DEBUG_EXPECT_TRUE(tr.unregister("str"));

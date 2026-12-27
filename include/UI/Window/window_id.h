@@ -11,7 +11,7 @@ namespace ui {
  *
  * 提供简洁的窗口标识接口，底层复用 uid::UID 的引用计数管理。
  */
-class window_id {
+class DSWY_API window_id {
 public:
     window_id();
     explicit window_id(const std::string& name);

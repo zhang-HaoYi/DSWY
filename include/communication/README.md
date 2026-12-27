@@ -189,7 +189,7 @@ communication_module.hpp
 
 ### Docker IPC 子模块
 
-提供 Docker 命令透传与容器、镜像、网络等常用命令封装。Linux 平台完整实现，Windows 平台保留一致 API 但内部为空桩。所有接口返回 `mylib::result<T, docker_error>`，并通过单一 `docker` 字段校验、危险模式过滤、`sudo` 提权白名单等机制保障命令安全。详见 [docker/README.md](docker/README.md)。
+提供 Docker 命令透传与容器、镜像、网络等常用命令封装。Linux 平台完整实现，Windows 平台保留一致 API 但内部为空桩。所有接口返回 `dswy::result<T, docker_error>`，并通过单一 `docker` 字段校验、危险模式过滤、`sudo` 提权白名单等机制保障命令安全。详见 [docker/README.md](docker/README.md)。
 
 ---
 

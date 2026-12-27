@@ -29,7 +29,7 @@
 // 头文件声明区（DSWY_* 诊断键由 debug/debug_config.hpp 统一声明）
 // ------------------------------------------------------------------------------
 #include "debug/debug_config.hpp"
-#include "debug/env.hpp"  // 统一 env 解析 mylib::debug::env_on / env_canonical
+#include "debug/env.hpp"  // 统一 env 解析 dswy::debug::env_on / env_canonical
 
 // ------------------------------------------------------------------------------
 // 变量别名向后兼容区（MYLIB_* 旧键由 debug/env.hpp 自动回退兼容）
@@ -64,7 +64,7 @@ namespace runtime
         // 默认关闭后由 init() 读一次环境变量缓存，worker 热路径不再查环境。
         bool read_task_log_env()
         {
-            return mylib::debug::env_on(DSWY_THREAD_POOL_LOG);
+            return dswy::debug::env_on(DSWY_THREAD_POOL_LOG);
         }
 
         // 跨组全局 LP 键：Windows 处理器组恒 64 LP（与 runtime::device::cpu_topology 同口径）
@@ -146,7 +146,7 @@ namespace runtime
         // 受控测试注入（不伪造硬件即可真实走一遍退化分支）：
         //   DSWY_POOL_FORCE_TOPOLOGY=invalid       → 模拟拓扑查询失败
         //   DSWY_POOL_FORCE_TOPOLOGY=heterogeneous → 模拟异构核心（大小核）
-        const std::string forced = mylib::debug::env_canonical(DSWY_POOL_FORCE_TOPOLOGY);
+        const std::string forced = dswy::debug::env_canonical(DSWY_POOL_FORCE_TOPOLOGY);
         if (forced == "invalid" || forced == "heterogeneous")
         {
             print(MES::_war, "<Thread_pool> 测试注入 DSWY_POOL_FORCE_TOPOLOGY=" + forced +
@@ -881,7 +881,7 @@ namespace runtime
         // 受控测试注入：DSWY_POOL_FORCE_BIND_FAIL
         //   all / 1（兼容旧写法）→ 所有核心线程的每次尝试都失败（覆盖「全部持久失败」）
         //   first               → 仅 1 号核心线程的每次尝试都失败（覆盖「单线程持久失败 → 整机回退」）
-        const std::string forced = mylib::debug::env_canonical(DSWY_POOL_FORCE_BIND_FAIL);
+        const std::string forced = dswy::debug::env_canonical(DSWY_POOL_FORCE_BIND_FAIL);
         if (forced == "all" || forced == "1" || (forced == "first" && thread_index == 1))
         {
             return false;

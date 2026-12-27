@@ -12,7 +12,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace message::node {
+namespace MES::node {
 
 // ============================================================
 // CRC-32（IEEE 802.3，反射多项式 0xEDB88320）
@@ -421,4 +421,4 @@ bool reassembler::on_datagram(const std::uint8_t* datagram, std::size_t len,
     return false;
 }
 
-} // namespace message::node
+} // namespace MES::node

@@ -27,7 +27,7 @@
 三条设计要点：
 
 1. **内存表示统一 UTF-8**：`read_text` 无论源文件是什么编码，返回的都是 UTF-8 `std::string`；`write_text` 的入参 `content` 也约定为 UTF-8，写出时才转成目标编码。
-2. **错误不外抛**：内部捕获文件系统异常并映射为 `file::io_error`，对外一律返回 `mylib::result<T, io_error>`。
+2. **错误不外抛**：内部捕获文件系统异常并映射为 `file::io_error`，对外一律返回 `dswy::result<T, io_error>`。
 3. **新旧双轨**：新版是 `read_text / write_text / read_bytes / write_bytes` 自由函数；旧版 `file` 类与 `Encoding` 枚举保留兼容，新代码不要使用。
 
 ---
@@ -43,10 +43,10 @@
 ```
 include/file/file.hpp
   ├── "../config.hpp"       → DSWY_API 导出宏、平台宏
-  └── "mylib/result.hpp"    → mylib::result<T, E>
+  └── "dswy/result.hpp"     → dswy::result<T, E>
 ```
 
-实现文件 `src/file/file.cpp` 额外引入 `message/print.hpp`（旧 `file` 类报错时打印日志）与平台头（Windows: `windows.h`；POSIX: `iconv.h`、`unistd.h`）。链接目标：`mylib_file`。
+实现文件 `src/file/file.cpp` 额外引入 `message/print.hpp`（旧 `file` 类报错时打印日志）与平台头（Windows: `windows.h`；POSIX: `iconv.h`、`unistd.h`）。链接目标：`dswy_file`。
 
 ---
 
@@ -96,7 +96,7 @@ inline std::string file::error_message(io_error error);
 ### 4.1 `read_text` —— 读取文本文件
 
 ```cpp
-mylib::result<std::string, io_error>
+dswy::result<std::string, io_error>
 read_text(const sf::path& p, encoding enc = encoding::utf8);
 ```
 
@@ -120,7 +120,7 @@ read_text(const sf::path& p, encoding enc = encoding::utf8);
 ### 4.2 `read_bytes` —— 读取二进制文件
 
 ```cpp
-mylib::result<std::vector<uint8_t>, io_error>
+dswy::result<std::vector<uint8_t>, io_error>
 read_bytes(const sf::path& p);
 ```
 
@@ -134,7 +134,7 @@ read_bytes(const sf::path& p);
 ### 4.3 `write_text` —— 写入文本文件
 
 ```cpp
-mylib::result<void, io_error>
+dswy::result<void, io_error>
 write_text(const sf::path& p, std::string_view content,
            const write_options& opts = {});
 ```
@@ -152,7 +152,7 @@ write_text(const sf::path& p, std::string_view content,
 ### 4.4 `write_bytes` —— 写入二进制文件
 
 ```cpp
-mylib::result<void, io_error>
+dswy::result<void, io_error>
 write_bytes(const sf::path& p, std::span<const uint8_t> data,
             const write_options& opts = {});
 ```
@@ -170,7 +170,7 @@ write_bytes(const sf::path& p, std::span<const uint8_t> data,
 ### 5.1 `convert_encoding` —— 编码互转
 
 ```cpp
-mylib::result<std::string, io_error>
+dswy::result<std::string, io_error>
 convert_encoding(std::string_view input, encoding from, encoding to);
 ```
 

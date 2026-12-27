@@ -35,71 +35,71 @@ struct test_result {
 };
 
 /// @brief 获取当前线程正在写入的测试结果（运行器设置）
-test_result* current_test_result() noexcept;
+DSWY_API test_result* current_test_result() noexcept;
 
 /// @brief 设置当前线程的测试结果上下文
-void set_current_test_result(test_result* result) noexcept;
+DSWY_API void set_current_test_result(test_result* result) noexcept;
 
 /// @brief 记录一次非致命失败
 DSWY_API void record_failure(const assertion_result& result);
 
 /// @brief 记录一次致命失败并抛出 fatal_exception
-[[noreturn]] void record_fatal_failure(const assertion_result& result);
+[[noreturn]] DSWY_API void record_fatal_failure(const assertion_result& result);
 
 /// @brief 判断当前是否启用堆栈输出
-bool is_stacktrace_enabled() noexcept;
+DSWY_API bool is_stacktrace_enabled() noexcept;
 
 /// @brief 设置是否启用堆栈输出（运行器调用）
-void set_stacktrace_enabled(bool enabled) noexcept;
+DSWY_API void set_stacktrace_enabled(bool enabled) noexcept;
 
 // ── 比较断言底层实现 ──
-assertion_result expect_eq_impl(const std::string& expr1, const std::string& expr2,
-                                const std::string& actual1, const std::string& actual2,
-                                const char* file, int line);
-assertion_result expect_ne_impl(const std::string& expr1, const std::string& expr2,
-                                const std::string& actual1, const std::string& actual2,
-                                const char* file, int line);
-assertion_result expect_lt_impl(const std::string& expr1, const std::string& expr2,
-                                const std::string& actual1, const std::string& actual2,
-                                const char* file, int line);
-assertion_result expect_le_impl(const std::string& expr1, const std::string& expr2,
-                                const std::string& actual1, const std::string& actual2,
-                                const char* file, int line);
-assertion_result expect_gt_impl(const std::string& expr1, const std::string& expr2,
-                                const std::string& actual1, const std::string& actual2,
-                                const char* file, int line);
-assertion_result expect_ge_impl(const std::string& expr1, const std::string& expr2,
-                                const std::string& actual1, const std::string& actual2,
-                                const char* file, int line);
+DSWY_API assertion_result expect_eq_impl(const std::string& expr1, const std::string& expr2,
+                                         const std::string& actual1, const std::string& actual2,
+                                         const char* file, int line);
+DSWY_API assertion_result expect_ne_impl(const std::string& expr1, const std::string& expr2,
+                                         const std::string& actual1, const std::string& actual2,
+                                         const char* file, int line);
+DSWY_API assertion_result expect_lt_impl(const std::string& expr1, const std::string& expr2,
+                                         const std::string& actual1, const std::string& actual2,
+                                         const char* file, int line);
+DSWY_API assertion_result expect_le_impl(const std::string& expr1, const std::string& expr2,
+                                         const std::string& actual1, const std::string& actual2,
+                                         const char* file, int line);
+DSWY_API assertion_result expect_gt_impl(const std::string& expr1, const std::string& expr2,
+                                         const std::string& actual1, const std::string& actual2,
+                                         const char* file, int line);
+DSWY_API assertion_result expect_ge_impl(const std::string& expr1, const std::string& expr2,
+                                         const std::string& actual1, const std::string& actual2,
+                                         const char* file, int line);
 
 // ── 布尔/空/真值断言底层实现 ──
-assertion_result expect_true_impl(const std::string& expr, bool value,
-                                  const char* file, int line);
-assertion_result expect_false_impl(const std::string& expr, bool value,
-                                   const char* file, int line);
+DSWY_API assertion_result expect_true_impl(const std::string& expr, bool value,
+                                           const char* file, int line);
+DSWY_API assertion_result expect_false_impl(const std::string& expr, bool value,
+                                            const char* file, int line);
 
 // ── 字符串断言底层实现 ──
-assertion_result expect_str_eq_impl(const std::string& expr1, const std::string& expr2,
-                                    const char* s1, const char* s2,
-                                    const char* file, int line);
-assertion_result expect_str_ne_impl(const std::string& expr1, const std::string& expr2,
-                                    const char* s1, const char* s2,
-                                    const char* file, int line);
+DSWY_API assertion_result expect_str_eq_impl(const std::string& expr1, const std::string& expr2,
+                                             const char* s1, const char* s2,
+                                             const char* file, int line);
+DSWY_API assertion_result expect_str_ne_impl(const std::string& expr1, const std::string& expr2,
+                                             const char* s1, const char* s2,
+                                             const char* file, int line);
 
 // ── 浮点断言底层实现 ──
-assertion_result expect_float_eq_impl(const std::string& expr1, const std::string& expr2,
-                                      double v1, double v2, double eps,
-                                      const char* file, int line);
+DSWY_API assertion_result expect_float_eq_impl(const std::string& expr1, const std::string& expr2,
+                                               double v1, double v2, double eps,
+                                               const char* file, int line);
 
 // ── 异常与死亡测试底层实现 ──
-assertion_result expect_throw_impl(void (*stmt)(), const char* stmt_text,
-                                   const char* expected_type,
-                                   const char* file, int line);
-assertion_result expect_no_throw_impl(void (*stmt)(), const char* stmt_text,
-                                      const char* file, int line);
-assertion_result expect_death_impl(void (*stmt)(), const char* stmt_text,
-                                   const char* expected_msg,
-                                   const char* file, int line);
+DSWY_API assertion_result expect_throw_impl(void (*stmt)(), const char* stmt_text,
+                                            const char* expected_type,
+                                            const char* file, int line);
+DSWY_API assertion_result expect_no_throw_impl(void (*stmt)(), const char* stmt_text,
+                                               const char* file, int line);
+DSWY_API assertion_result expect_death_impl(void (*stmt)(), const char* stmt_text,
+                                            const char* expected_msg,
+                                            const char* file, int line);
 
 // ── 内部辅助：将任意值转为字符串 ──
 template<typename T>

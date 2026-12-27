@@ -13,9 +13,9 @@
 // 设计约束：
 // - 跨平台，仅依赖 C++17/20 标准库，无第三方库
 // - 类名驼峰，变量/函数/方法 snake_case
-// - 错误统一用 mylib::result<void> / mylib::result<T> 返回
+// - 错误统一用 dswy::result<void> / dswy::result<T> 返回
 
-#include "mylib/result.hpp"
+#include "dswy/result.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -30,7 +30,7 @@
 
 namespace runtime::registry {
 
-using mylib::result;  // 统一错误返回类型
+using dswy::result;  // 统一错误返回类型
 
 // ==============================================================================
 // 值类型枚举
@@ -92,12 +92,12 @@ public:
 
     // 通用类型化取值，类型不匹配返回 invalid_argument
     template<typename T>
-    mylib::result<T> get_t() const {
+    dswy::result<T> get_t() const {
         if (const T* p = std::get_if<T>(&storage_)) {
-            return mylib::result<T>::success(*p);
+            return dswy::result<T>::success(*p);
         }
-        return mylib::result<T>::failure(mylib::error_code::invalid_argument,
-                                         "值类型不匹配");
+        return dswy::result<T>::failure(dswy::error_code::invalid_argument,
+                                        "值类型不匹配");
     }
 
     // 便于调试的文本表示
@@ -170,7 +170,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = map_.find(key);
         if (it == map_.end())
-            return result<RegistryValue>::failure(mylib::error_code::not_found,
+            return result<RegistryValue>::failure(dswy::error_code::not_found,
                                                   "键不存在: " + key);
         return result<RegistryValue>::success(it->second);
     }
@@ -181,7 +181,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = map_.find(key);
         if (it == map_.end())
-            return result<T>::failure(mylib::error_code::not_found,
+            return result<T>::failure(dswy::error_code::not_found,
                                       "键不存在: " + key);
         return it->second.template get_t<T>();
     }

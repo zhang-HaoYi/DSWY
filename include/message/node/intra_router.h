@@ -20,12 +20,12 @@
 #include <string>
 #include <cstdint>
 
-namespace message::node {
+namespace MES::node {
 
 /**
  * @brief 进程级共享路由（单例）
  *
- * 内部复用 message::core::message_tree（Trie 层级路由，线程安全）。
+ * 内部复用 MES::core::message_tree（Trie 层级路由，线程安全）。
  * tree 回调签名为 (topic, data)，此处适配为订阅者侧的 (data)。
  */
 class DSWY_API intra_router {
@@ -75,7 +75,7 @@ public:
 
 private:
     intra_router() = default;
-    message::core::message_tree tree_;
+    MES::core::message_tree tree_;
 };
 
-} // namespace message::node
+} // namespace MES::node

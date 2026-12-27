@@ -19,10 +19,10 @@
 /**
  * @file communication_error.hpp
  * @brief communication 模块统一错误码
- * @details 将 communication 模块内 bool/异常混合的错误处理迁移到 mylib::result<T, E>
+ * @details 将 communication 模块内 bool/异常混合的错误处理迁移到 dswy::result<T, E>
  */
 
-#include "../mylib/result.hpp"
+#include "../dswy/result.hpp"
 #include <string>
 
 namespace comm {
@@ -58,7 +58,7 @@ enum class communication_error {
  * @brief communication 模块统一返回值别名
  */
 template<typename T>
-using comm_result = mylib::result<T, communication_error>;
+using comm_result = dswy::result<T, communication_error>;
 
 /**
  * @brief ADL 重载：communication_error 的中文描述
@@ -91,11 +91,11 @@ inline std::string error_message(communication_error e) {
 }
 
 /**
- * @brief 将 communication_error 映射为 mylib::error_code
+ * @brief 将 communication_error 映射为 dswy::error_code
  */
-inline mylib::error_code to_mylib_error(communication_error e) {
+inline dswy::error_code to_dswy_error(communication_error e) {
     switch (e) {
-        case communication_error::success: return mylib::error_code::success;
+        case communication_error::success: return dswy::error_code::success;
         case communication_error::executable_not_found:
         case communication_error::python_not_found:
         case communication_error::venv_not_found:
@@ -105,7 +105,7 @@ inline mylib::error_code to_mylib_error(communication_error e) {
         case communication_error::whisper_not_available:
         case communication_error::aria2_not_available:
         case communication_error::docker_not_available:
-            return mylib::error_code::not_found;
+            return dswy::error_code::not_found;
         case communication_error::process_start_failed:
         case communication_error::venv_creation_failed:
         case communication_error::venv_delete_failed:
@@ -113,15 +113,27 @@ inline mylib::error_code to_mylib_error(communication_error e) {
         case communication_error::media_probe_failed:
         case communication_error::docker_command_failed:
         case communication_error::rpc_error:
-            return mylib::error_code::io_error;
+            return dswy::error_code::io_error;
         case communication_error::process_not_running:
         case communication_error::write_failed:
         case communication_error::read_failed:
-            return mylib::error_code::io_error;
+            return dswy::error_code::io_error;
         case communication_error::internal_error:
         default:
-            return mylib::error_code::internal_error;
+            return dswy::error_code::internal_error;
     }
+}
+
+} // namespace comm
+
+// ==============================================================================
+// 变量别名向后兼容区（旧函数名 to_mylib_error 内联转发到 to_dswy_error）
+// ==============================================================================
+
+namespace comm {
+
+inline dswy::error_code to_mylib_error(communication_error e) {
+    return to_dswy_error(e);
 }
 
 } // namespace comm

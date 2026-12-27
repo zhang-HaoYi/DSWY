@@ -17,13 +17,13 @@
 
 ## 1 模块定位
 
-`uid` 模块只负责进程内「UUID 字符串 ↔ 数值 ID」映射与 sk-32 token，全部声明在 `namespace uid`，对外仅一个头文件 `include/id/uid.hpp`。它不关心文件系统与网络；`ui::window_id`（`src/id/window_id.cpp`）是 UI 侧对 `uid::UID` 的封装，声明在 `include/ui/window/window_id.h`，不属于本页接口面。
+`uid` 模块只负责进程内「UUID 字符串 ↔ 数值 ID」映射与 sk-32 token，全部声明在 `namespace uid`，对外仅一个头文件 `include/id/uid.hpp`。它不关心文件系统与网络；`ui::window_id`（`src/id/window_id.cpp`）是 UI 侧对 `uid::UID` 的封装，声明在 `include/UI/Window/window_id.h`，不属于本页接口面。
 
 三条设计要点：
 
 1. 同 UUID 共享同一数值 ID：`uid_manager` 维护 `std::unordered_map<std::string, uid_basic*>`，重复构造同一 UUID 只增引用计数。
 2. 数值 ID 复用：引用计数归零时，数值 ID 归还 `std::set<long long> free_uids`，后续新 UUID 优先取最小空闲值。
-3. 导出宏：`DSWY_API` 定义于 [include/config.hpp](../../../include/config.hpp)（保留 `MYLIB_API` 向后兼容别名）；静态构建由 `DSWY_STATIC` / `MYLIB_STATIC` 判定，导出方向由 `DSWY_EXPORTS` / `MYLIB_EXPORTS` 判定；`DSWY_ID_COMPILE_DEFS` 同时登记两者，未迁移命名空间。
+3. 导出宏：`DSWY_API` 定义于 [include/config.hpp](../../../include/config.hpp)（保留 `MYLIB_API` 向后兼容别名）；静态构建由 `DSWY_STATIC` / `MYLIB_STATIC` 判定，导出方向由 `DSWY_EXPORTS` / `MYLIB_EXPORTS` 判定；`DSWY_ID_COMPILE_DEFS` 登记 `DSWY_EXPORTS`（规范）与 `MYLIB_EXPORTS`（兼容），命名空间保持 `uid::`。
 
 ## 2 引入方式与依赖
 
@@ -39,7 +39,7 @@ include/id/uid.hpp
   └── <string> <cstdint> <cstddef> <set> <unordered_map> <mutex> <ostream>
 ```
 
-实现侧 [src/id/uid.cpp](../../../src/id/uid.cpp) 额外引入 `message/print.hpp`、`<chrono>`、`<random>`，Windows 下引入 `windows.h` 与 `bcrypt.h`（MSVC 以 `#pragma comment(lib, "bcrypt.lib")` 引入链接依赖）。链接目标：`mylib_id`（别名 `dswy_id`），其 `PUBLIC` 链接 `mylib_message` 并导出 `include/` 头路径；构建与兼容口径见 [README.md §6](README.md)。
+实现侧 [src/id/uid.cpp](../../../src/id/uid.cpp) 额外引入 `message/print.hpp`、`<chrono>`、`<random>`，Windows 下引入 `windows.h` 与 `bcrypt.h`（MSVC 以 `#pragma comment(lib, "bcrypt.lib")` 引入链接依赖）。链接目标：`dswy_id`（别名 `mylib_id`），其 `PUBLIC` 链接 `dswy_message` 并导出 `include/` 头路径；构建与兼容口径见 [README.md §6](README.md)。
 
 ## 3 类型与常量
 
@@ -53,12 +53,14 @@ include/id/uid.hpp
 
 ### 3.2 sk-32 规格常量
 
-| 常量 | 值 | 说明 |
+| 常量（规范名） | 值 | 说明 |
 |---|---|---|
-| `sk_token_printable_len` | `32` | `"sk-"` 之后的可打印随机体位数 |
-| `sk_token_total_len` | `35` | token 总长度（`"sk-"` 3 + 随机体 32） |
+| `kSkTokenPrintableLen` | `32` | `"sk-"` 之后的可打印随机体位数 |
+| `kSkTokenTotalLen` | `35` | token 总长度（`"sk-"` 3 + 随机体 32） |
 
-规格定案（父裁定 2026-11-24）：总长 35 = 固定前缀 `sk-`（下标 0..2）+ 下标 3..34 共 32 个 0x21-0x7E 可打印字符（CSPRNG 全区间均匀取样，含大小写与特殊字符），大小写敏感。`src/id/uid.cpp` 含 `static_assert(sk_token_printable_len + 3 == sk_token_total_len)`；回退总长 34 须同时改两个常量（31 与 34），单改一个直接编译失败，生成与校验函数体逻辑零改动。
+兼容别名：`sk_token_printable_len` 与 `sk_token_total_len` 为历史常量名，在头文件内等价转发到上述规范名，新代码一律使用 k 前缀规范名。
+
+规格定案（父裁定 2026-11-24）：总长 35 = 固定前缀 `sk-`（下标 0..2）+ 下标 3..34 共 32 个 0x21-0x7E 可打印字符（CSPRNG 全区间均匀取样，含大小写与特殊字符），大小写敏感。`src/id/uid.cpp` 含 `static_assert(kSkTokenPrintableLen + 3 == kSkTokenTotalLen)`；回退总长 34 须同时改两个常量（31 与 34），单改一个直接编译失败，生成与校验函数体逻辑零改动。
 
 ## 4 接口表
 
@@ -126,11 +128,11 @@ include/id/uid.hpp
 
 ## 6 最小可编译示例与预期输出
 
-CMake（`mylib_id` 已 `PUBLIC` 导出 `include/` 头路径并链接 `mylib_message`）：
+CMake（`dswy_id` 已 `PUBLIC` 导出 `include/` 头路径并链接 `dswy_message`）：
 
 ```cmake
 add_executable(demo main.cpp)
-target_link_libraries(demo PRIVATE mylib_id)
+target_link_libraries(demo PRIVATE dswy_id)
 ```
 
 ```cpp
@@ -170,7 +172,7 @@ constant_time_equal: true
 
 ## 7 验收测试清单
 
-验收测试源文件：[tests/id/test_id.cpp](../../../tests/id/test_id.cpp)（`debug::test` 框架，`main` 以 `debug::test::init(&argc, argv)` + `debug::test::run_all_tests(config)` 驱动）。构建注册见 [tests/id/CMakeLists.txt](../../../tests/id/CMakeLists.txt)：`test_id` 是唯一单测兼 id 模块总编译目标（不存在 `test_uid` / `test_core`），输出 `build/tests/<配置>/id/test_id.exe`，退出码 0 全过、1 失败。
+验收测试源文件：[tests/id/test_id.cpp](../../../tests/id/test_id.cpp)（`debug::test` 框架，`main` 以 `debug::test::init(&argc, argv)` + `debug::test::run_all_tests(config)` 驱动）。构建注册见 [tests/id/CMakeLists.txt](../../../tests/id/CMakeLists.txt)：以 `dswy_add_simple_test(test_id id debug_test)` 注册，`test_id` 是唯一单测兼 id 模块总编译目标（不存在 `test_uid` / `test_core`），输出 `build/tests/<配置>/id/test_id.exe`，退出码 0 全过、1 失败。
 
 | # | 套件.用例 | 覆盖点 |
 |---|---|---|
@@ -196,10 +198,10 @@ constant_time_equal: true
 
 > ⚠️ 线程安全只覆盖 `uid_manager` 内部互斥锁保护的不同 `UID` 对象并发；同一 `UID` 对象的 `set` / `generate` / 赋值 / 析构须调用方串行。
 
-> ⚠️ `DSWY_API` 定义于 `include/config.hpp`，`MYLIB_API` 为其向后兼容别名；静态构建由 `DSWY_STATIC` / `MYLIB_STATIC` 判定，导出方向由 `DSWY_EXPORTS` / `MYLIB_EXPORTS` 判定；命名空间仍为 `uid::`。
+> ⚠️ `DSWY_API` 定义于 `include/config.hpp`，`MYLIB_API` 为其向后兼容别名；静态构建由 `DSWY_STATIC` / `MYLIB_STATIC` 判定，导出方向由 `DSWY_EXPORTS`（规范）/ `MYLIB_EXPORTS`（兼容）判定；命名空间仍为 `uid::`，正文无 `mylib::` 符号。
 
 > ⚠️ sk-32 token 大小写敏感、不做归一化；`is_valid_sk_token` 只做格式判定，验证提交令牌必须用 `sk_token_equal` 恒定时间比较，不要用 `operator==`。
 
 > ⚠️ `generate_sk_token()` 在熵源全失败时返回空串并打印 `MES::_war`；库内不做 token 去重（取值空间 94^32 ≈ 10^63），绝对唯一须业务层台账比对。
 
-> ⚠️ 规格常量受 `src/id/uid.cpp` 的 `static_assert(sk_token_printable_len + 3 == sk_token_total_len)` 守卫：回退总长 34 必须同时改 `sk_token_printable_len = 31` 与 `sk_token_total_len = 34`，单改一个编译失败；生成与校验逻辑零改动。
+> ⚠️ 规格常量受 `src/id/uid.cpp` 的 `static_assert(kSkTokenPrintableLen + 3 == kSkTokenTotalLen)` 守卫：回退总长 34 必须同时改 `kSkTokenPrintableLen = 31` 与 `kSkTokenTotalLen = 34`，单改一个编译失败；生成与校验逻辑零改动。历史名 `sk_token_printable_len` / `sk_token_total_len` 仅为兼容别名。

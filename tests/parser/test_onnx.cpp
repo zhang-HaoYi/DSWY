@@ -182,7 +182,7 @@ DEBUG_TEST(onnx, reject_invalid_buffer) {
 
 DEBUG_TEST(onnx, file_roundtrip) {
     model m = make_demo_model();
-    std::string path = "test_onnx_tmp.onnx";
+    std::string path = "dswy_test_onnx_tmp.onnx";
     auto wr = to_file(m, path);
     DEBUG_EXPECT_TRUE(wr.ok());
 
@@ -713,6 +713,6 @@ DEBUG_TEST(onnx, parse_real_yolov8n) {
 // ═══════════════════════════════════════════════════
 
 int main(int argc, char** argv) {
-    debug::test::runner_config config;
+    auto config = debug::test::init(&argc, argv);
     return debug::test::run_all_tests(config);
 }

@@ -7,7 +7,7 @@
 
 ## 1. 模块定位
 
-`docker_transport` 是 docker_client 的执行内核，承载平台差异与命令安全校验。它本身不通过 `DSWY_API` 导出（detail 层），仅由 `docker_ipc.hpp` 间接使用。
+`docker_transport` 是 docker_client 的执行内核，承载平台差异与命令安全校验。detail 符号跨 TU（含单测）使用，以 `DSWY_API` 导出（非对外承诺 API），仅由 `docker_ipc.hpp` 间接使用。
 
 ## 2. API 参考
 

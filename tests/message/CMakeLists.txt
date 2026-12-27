@@ -3,7 +3,7 @@
 # 可执行程序统一输出至 build/tests/<构建类型>/message
 # 三段结构：CMake 变量声明区 -> 变量别名向后兼容区 -> 正文要求合规区
 # 聚合目标 test_message（STANDARDS §4.6）覆盖本目录全部测试产物；
-# 单测目标 test_message.cpp 更名为 test_message_basic，避免占用聚合目标名。
+# 源 test_message.cpp 的目标命名为 test_message_basic，避免占用聚合目标名。
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -24,7 +24,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/message"
 
 set(_DSWY_MESSAGE_ALL_TEST_TARGETS)
 
-mylib_add_executable(
+dswy_add_executable(
     NAME test_message_basic
     SOURCES test_message.cpp
     DEPENDS message
@@ -32,16 +32,16 @@ mylib_add_executable(
 add_test(NAME test_message_basic COMMAND test_message_basic)
 list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_message_basic)
 
-mylib_add_simple_test(test_message_fmt  message)
+dswy_add_simple_test(test_message_fmt  message)
 list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_message_fmt)
 
 # message 进阶测试（依赖 message_node 时启用；DSWY_NODE_ENABLED 由统合层
 # 依据 TARGET dswy_message_node 派生）
 if(DSWY_NODE_ENABLED)
-    mylib_add_simple_test(test_message_node message_node)
+    dswy_add_simple_test(test_message_node message_node)
     list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_message_node)
 
-    mylib_add_executable(
+    dswy_add_executable(
         NAME test_message_bus
         SOURCES test_message_bus.cpp
         DEPENDS message_node
@@ -50,7 +50,7 @@ if(DSWY_NODE_ENABLED)
     list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_message_bus)
 endif()
 
-mylib_add_executable(
+dswy_add_executable(
     NAME test_message_comprehensive
     SOURCES test_message_comprehensive.cpp
     DEPENDS message
@@ -61,6 +61,8 @@ if(DSWY_NODE_ENABLED)
     target_compile_definitions(test_message_comprehensive PRIVATE DSWY_NODE_ENABLED)
 endif()
 add_test(NAME test_message_comprehensive COMMAND test_message_comprehensive)
+# 按设计含 LOG_TEST_DURATION_SEC(60) + STRESS_TEST_DURATION_SEC(300) 长时用例，单独放宽超时
+set_tests_properties(test_message_comprehensive PROPERTIES TIMEOUT 480 LABELS long)
 list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_message_comprehensive)
 
 # ------------------------------------------------------------------------------
@@ -68,7 +70,7 @@ list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_message_comprehensive)
 # （方案 C1 允许 tests/** 最小增量；不改动上面任何既有目标）
 # ------------------------------------------------------------------------------
 if(DSWY_NODE_ENABLED)
-    mylib_add_executable(
+    dswy_add_executable(
         NAME test_message_fragment
         SOURCES test_message_fragment.cpp
         DEPENDS message_node
@@ -79,7 +81,7 @@ if(DSWY_NODE_ENABLED)
     list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_message_fragment)
 
     # T10 set_multicast_interface 行为钉子单测（debug::test 框架）
-    mylib_add_executable(
+    dswy_add_executable(
         NAME test_udp_mcast_transport
         SOURCES test_udp_mcast_transport.cpp
         DEPENDS message_node debug_test network
@@ -90,7 +92,7 @@ if(DSWY_NODE_ENABLED)
     list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_udp_mcast_transport)
 
     # T1 发送链加固：并发 publish 的 seq 原子安全、SO_SNDTIMEO、shutdown 与发送竞态
-    mylib_add_executable(
+    dswy_add_executable(
         NAME test_udp_mcast_concurrency
         SOURCES test_udp_mcast_concurrency.cpp
         DEPENDS message_node debug_test network
@@ -102,7 +104,7 @@ if(DSWY_NODE_ENABLED)
 endif()
 
 # T2B：Robot Control image_msg codec=0/1 载荷序列化往返单测（示例侧头，仅依赖 message/debug_test）
-mylib_add_executable(
+dswy_add_executable(
     NAME test_robot_image_codec
     SOURCES test_robot_image_codec.cpp
     DEPENDS message debug_test
@@ -114,7 +116,7 @@ add_test(NAME test_robot_image_codec COMMAND test_robot_image_codec)
 list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_robot_image_codec)
 
 # T5：仿 ROS 动态节点绑定、节点发现、format mismatch 弹窗与 codec=0/1 解码单测
-mylib_add_executable(
+dswy_add_executable(
     NAME test_robot_dynamic_binding
     SOURCES test_robot_dynamic_binding.cpp "${CMAKE_SOURCE_DIR}/src/UI/rhi/stb_impl.cpp"
     DEPENDS message_node debug_test network

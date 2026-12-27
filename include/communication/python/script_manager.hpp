@@ -28,7 +28,7 @@
  * 
  * 使用示例：
  * @code
- * #include <mylib/python/script_manager.hpp>
+ * #include <communication/python/script_manager.hpp>
  *
  * python::ScriptManager manager;
  * auto init_result = manager.initialize("scripts");
@@ -49,7 +49,7 @@
  * @endcode
  */
 
-#include "../../mylib/result.hpp"
+#include "../../dswy/result.hpp"
 #include <filesystem>
 #include <string>
 #include <unordered_map>
@@ -122,7 +122,7 @@ public:
      * }
      * @endcode
      */
-    mylib::result<void, script_manager_error> initialize(const std::filesystem::path& directory) {
+    dswy::result<void, script_manager_error> initialize(const std::filesystem::path& directory) {
         base_dir_ = directory;
         script_map_.clear();
 
@@ -131,13 +131,13 @@ public:
             // 尝试创建目录
             std::error_code ec;
             if (!std::filesystem::create_directories(directory, ec)) {
-                return mylib::result<void, script_manager_error>::failure(
+                return dswy::result<void, script_manager_error>::failure(
                     script_manager_error::create_directory_failed,
                     "创建目录失败: " + directory.string() + " (" + ec.message() + ")"
                 );
             }
         } else if (!std::filesystem::is_directory(directory)) {
-            return mylib::result<void, script_manager_error>::failure(
+            return dswy::result<void, script_manager_error>::failure(
                 script_manager_error::not_a_directory,
                 "路径不是目录: " + directory.string()
             );
@@ -149,7 +149,7 @@ public:
             return scan_result;
         }
 
-        return mylib::result<void, script_manager_error>::success();
+        return dswy::result<void, script_manager_error>::success();
     }
 
     /**
@@ -166,14 +166,14 @@ public:
      * }
      * @endcode
      */
-    mylib::result<PathList, script_manager_error> find_script(const std::string& script_name) const {
+    dswy::result<PathList, script_manager_error> find_script(const std::string& script_name) const {
         std::string normalized_name = normalize_script_name(script_name);
         auto it = script_map_.find(normalized_name);
         if (it == script_map_.end()) {
             // 未找到脚本时返回空列表
-            return mylib::result<PathList, script_manager_error>::success(PathList());
+            return dswy::result<PathList, script_manager_error>::success(PathList());
         }
-        return mylib::result<PathList, script_manager_error>::success(it->second);
+        return dswy::result<PathList, script_manager_error>::success(it->second);
     }
 
     /**
@@ -186,11 +186,11 @@ public:
 
 private:
     /// 递归扫描目录
-    mylib::result<void, script_manager_error> scan_directory(const std::filesystem::path& directory) {
+    dswy::result<void, script_manager_error> scan_directory(const std::filesystem::path& directory) {
         std::error_code ec;
         auto it = std::filesystem::recursive_directory_iterator(directory, ec);
         if (ec) {
-            return mylib::result<void, script_manager_error>::failure(
+            return dswy::result<void, script_manager_error>::failure(
                 script_manager_error::scan_failed,
                 "扫描目录失败: " + directory.string() + " (" + ec.message() + ")"
             );
@@ -209,7 +209,7 @@ private:
             }
         }
 
-        return mylib::result<void, script_manager_error>::success();
+        return dswy::result<void, script_manager_error>::success();
     }
 
     /// 规范化脚本名称（去除扩展名，转小写）

@@ -1,7 +1,7 @@
 # communication / adb detail/escape 开发手册
 
 > 模块文件：声明 `include/communication/adb/detail/escape.hpp`，实现 `src/communication/adb/detail/escape.cpp`
-> 命名空间：`comm::adb::detail`（不导出）
+> 命名空间：`comm::adb::detail`（detail 符号跨 TU/单测使用，以 `DSWY_API` 导出，非对外承诺 API）
 > 职责：adb 命令的设备侧 POSIX 单引号转义与 argv token 校验。
 > 交叉：被 [adb_session.md](../adb_session.md)（shell）、[detail/transport.md](./transport.md) 调用。
 

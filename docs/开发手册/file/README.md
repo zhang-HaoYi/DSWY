@@ -10,7 +10,7 @@
 
 `file` 分支提供**跨平台的文件系统基础能力**，向上层所有模块提供统一的文件与路径操作接口。它解决三件事：
 
-1. **文件内容读写**：文本（带编码）与二进制读写，统一以 `mylib::result` 返回成功/失败。
+1. **文件内容读写**：文本（带编码）与二进制读写，统一以 `dswy::result` 返回成功/失败。
 2. **文本编码转换**：UTF-8、UTF-16 LE/BE、GBK、系统 ANSI 之间互转，内部统一以 UTF-8 作为中间表示。
 3. **路径与目录操作**：取当前/可执行文件路径、建目录、列目录、按条件搜索文件。
 
@@ -19,7 +19,7 @@
 | 约定 | 说明 |
 | --- | --- |
 | 命名空间 | 一切对外 API 在 `namespace file` 内；`file::sf` 是 `std::filesystem` 的别名 |
-| 错误处理 | 不抛异常给调用方（内部捕获 `std::filesystem_error`），统一返回 `mylib::result<T, E>`；错误枚举首项必须是 `success = 0` |
+| 错误处理 | 不抛异常给调用方（内部捕获 `std::filesystem_error`），统一返回 `dswy::result<T, E>`；错误枚举首项必须是 `success = 0` |
 | 文本表示 | 文本 API 的内存表示统一为 **UTF-8 `std::string`**；只有旧接口 `file::file::content()` 返回 `std::wstring` |
 
 ---
@@ -41,7 +41,7 @@
 | `src/file/CMakeLists.txt` | file / path | 定义静态库目标 `dswy_file`，引入 `cmake/DSWYDebugConfig.cmake`，公开 `include/`，链接 `dswy_message` |
 | `tests/file/test_file.cpp` | file | 22 个 `debug::test` 用例（路径/目录/读写/编码/BOM/边界）；CMake 目标 `test_file` 既是唯一单测也是模块总编译目标，输出 `build/tests/<配置>/file/test_file.exe` |
 
-> 注意：`path.hpp` 是 **header-only**，没有独立编译单元；但它 `#include` 了 `message/print.hpp`，因此链接时仍需要 `mylib_message`。
+> 注意：`path.hpp` 是 **header-only**，没有独立编译单元；但它 `#include` 了 `message/print.hpp`，因此链接时仍需要 `dswy_message`。
 
 ### 2.3 本手册文件（相对路径导航）
 
@@ -62,12 +62,12 @@
 ```
 include/file/file.hpp
   ├── #include "../config.hpp"          → include/config.hpp      （DSWY_API 导出宏、平台宏）
-  └── #include "mylib/result.hpp"       → include/mylib/result.hpp（result<T,E> 返回值包装）
+  └── #include "dswy/result.hpp"        → include/dswy/result.hpp（dswy::result<T,E> 返回值包装）
 
 include/file/path.hpp
   ├── #include "../message/print.hpp"   → include/message/print.hpp（print(MES::_err, ...) 错误日志）
   ├── #include "../config.hpp"          → include/config.hpp
-  └── #include "mylib/result.hpp"       → include/mylib/result.hpp
+  └── #include "dswy/result.hpp"        → include/dswy/result.hpp
 
 src/file/file.cpp
   ├── #include "file/file.hpp"          → include/file/file.hpp   （自研头统一用 "file/xxx.hpp" 形式）
@@ -76,7 +76,7 @@ src/file/file.cpp
 
 ### 3.2 用户侧引入（你的代码这样写）
 
-`include/` 目录被 `mylib_file` 目标以 `PUBLIC` 方式导出，因此消费方直接按**模块目录 + 文件名**引入：
+`include/` 目录被 `dswy_file` 目标以 `PUBLIC` 方式导出，因此消费方直接按**模块目录 + 文件名**引入：
 
 ```cpp
 #include "file/file.hpp"   // file 模块：读写 / 编码
@@ -89,9 +89,9 @@ src/file/file.cpp
 
 ## 4. 公共约定
 
-### 4.1 返回值：`mylib::result<T, E>`
+### 4.1 返回值：`dswy::result<T, E>`
 
-两个模块的所有可失败 API 都返回 `mylib::result<T, E>`（定义见 `include/mylib/result.hpp`）。常用访问方式：
+两个模块的所有可失败 API 都返回 `dswy::result<T, E>`（定义见 `include/dswy/result.hpp`，旧名 `mylib::result` 由该头别名区兼容转发）。常用访问方式：
 
 | 方法 | 作用 |
 | --- | --- |
@@ -217,14 +217,14 @@ int main() {
 
 ```
 用户代码
-  └── mylib_file (src/file/file.cpp)
+  └── dswy_file (src/file/file.cpp)
         ├── file.hpp / path.hpp
-        ├── mylib::result   （include/mylib/result.hpp，header-only）
-        └── mylib_message   （message/print.hpp，path.hpp 的错误日志依赖）
+        ├── dswy::result    （include/dswy/result.hpp，header-only）
+        └── dswy_message    （message/print.hpp，path.hpp 的错误日志依赖）
 ```
 
 - `file` 模块实现仅依赖标准库 + 平台 API（Windows: `windows.h`；POSIX: `iconv`、`unistd.h` 等）。
-- `path` 模块 header-only，但调用 `print(MES::_err, ...)` 输出错误日志，故链接期依赖 `mylib_message`。
+- `path` 模块 header-only，但调用 `print(MES::_err, ...)` 输出错误日志，故链接期依赖 `dswy_message`。
 - `include/file/` 下的 `README.md` 为历史遗留说明文件，本手册（`docs/开发手册/file/`）为准。
 
 ### 7.2 平台支持

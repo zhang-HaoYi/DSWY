@@ -33,7 +33,7 @@
 #include <thread>
 #include <vector>
 
-using namespace message::node;
+using namespace MES::node;
 
 namespace {
 
@@ -544,7 +544,7 @@ void test_periodic_timer() {
  */
 void test_intra_process_shared_path() {
     std::printf("--- 7b. 同进程 intra_process 共享路径（不经 UDP）---\n");
-    using namespace message::node;
+    using namespace MES::node;
 
     auto node = node_handle::create("t5_intra_sender");
     // 大数据：二进制轨在 intra_process 上不支持（默认空实现），这符合设计——

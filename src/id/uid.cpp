@@ -264,7 +264,7 @@ void UID::operator=(const UID& other) {
 /**
  * @brief 流输出操作符
  */
-std::ostream& operator<<(std::ostream& os, const UID& uid) {
+DSWY_API std::ostream& operator<<(std::ostream& os, const UID& uid) {
     os << "uid:" << uid.basic_uid->uid << " uuid:" << uid.basic_uid->uuid;
     return os;
 }
@@ -272,7 +272,7 @@ std::ostream& operator<<(std::ostream& os, const UID& uid) {
 // ==================== sk-32 安全随机 token 实现 ====================
 
 // 规格自洽断言：总长 = "sk-"（3）+ 随机体位数
-static_assert(sk_token_printable_len + 3 == sk_token_total_len, "sk token 规格常量不自洽");
+static_assert(kSkTokenPrintableLen + 3 == kSkTokenTotalLen, "sk token 规格常量不自洽");
 
 namespace {
 
@@ -331,16 +331,16 @@ bool fill_secure_random(unsigned char* buf, std::size_t len) {
  */
 std::string generate_sk_token() {
     std::string token;
-    token.reserve(sk_token_total_len);
+    token.reserve(kSkTokenTotalLen);
     token.append("sk-");   // 固定前缀，全小写，大小写敏感
 
     unsigned char buf[64];
-    while (token.size() < sk_token_total_len) {
+    while (token.size() < kSkTokenTotalLen) {
         if (!fill_secure_random(buf, sizeof(buf))) {
             print(MES::_war, "<uid>安全随机熵源不可用，sk token 生成失败");
             return std::string();   // 空串必然无法通过 is_valid_sk_token
         }
-        for (std::size_t i = 0; i < sizeof(buf) && token.size() < sk_token_total_len; ++i) {
+        for (std::size_t i = 0; i < sizeof(buf) && token.size() < kSkTokenTotalLen; ++i) {
             if (buf[i] >= kSkRejectFrom) continue;   // 舍弃取模偏差区
             token.push_back(static_cast<char>(0x21 + buf[i] % kSkCharsetSize));
         }
@@ -356,7 +356,7 @@ std::string generate_sk_token() {
  * 仅格式判定，不做台账比对；大小写敏感，前缀必须恰好是 "sk-"。
  */
 bool is_valid_sk_token(const std::string& token) {
-    if (token.size() != sk_token_total_len) return false;
+    if (token.size() != kSkTokenTotalLen) return false;
     if (token[0] != 's' || token[1] != 'k' || token[2] != '-') return false;
     for (std::size_t i = 3; i < token.size(); ++i) {
         // 无符号比较：char 可能有符号，直接比较 0x21 会被负值绕过

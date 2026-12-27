@@ -107,7 +107,7 @@ static constexpr const char* track_name();
 struct odom_msg { double x, y; };   // POD → 二进制轨
 
 int main() {
-    auto node = message::node::node_handle::create("robot");
+    auto node = MES::node::node_handle::create("robot");
     // ① JSON 轨（与 advertise<json> 同路径）
     auto jpub = node->advertise_typed<nlohmann::json>("/battery");
     jpub.publish({{"percent", 86}});

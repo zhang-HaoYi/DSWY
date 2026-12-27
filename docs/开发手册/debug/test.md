@@ -49,7 +49,7 @@ test.hpp
 └── "debug/test/test_runner.h"      → include/debug/test/test_runner.h（运行器）
 ```
 
-传递依赖：`test_assertions.h` 内部又引入 `<debug/assert.hpp>`，所以 `test.hpp` 自带断言钩子声明。标准库合计 `<memory>`、`<string>`、`<vector>`、`<sstream>`、`<stdexcept>`、`<typeinfo>`。链接目标 `mylib_debug_test`（内部依赖 `mylib_debug`）。
+传递依赖：`test_assertions.h` 内部又引入 `<debug/assert.hpp>`，所以 `test.hpp` 自带断言钩子声明。标准库合计 `<memory>`、`<string>`、`<vector>`、`<sstream>`、`<stdexcept>`、`<typeinfo>`。链接目标 `dswy_debug_test`（内部依赖 `dswy_debug`）。
 
 ## 3. 类型定义
 

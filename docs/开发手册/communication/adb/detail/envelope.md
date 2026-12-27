@@ -1,7 +1,7 @@
 # communication / adb detail/envelope 开发手册
 
 > 模块文件：声明 `include/communication/adb/detail/envelope.hpp`，实现 `src/communication/adb/detail/envelope.cpp`
-> 命名空间：`comm::adb::detail`（不导出）；并在 `comm::adb` 提供 `operator<<(ostream&, codec)`
+> 命名空间：`comm::adb::detail`（detail 符号跨 TU/单测使用，以 `DSWY_API` 导出，非对外承诺 API）；并在 `comm::adb` 提供 `operator<<(ostream&, codec)`
 > 职责：中层 envelope 协议——CRC32C、帧编码器 `frame_encoder`、流式帧解码器 `frame_decoder`。
 > 交叉：线格式 [../envelope_view.md](../envelope_view.md)、切分 [nal.md](./nal.md)、引擎 [screenrecord_backend.md](./screenrecord_backend.md)。
 

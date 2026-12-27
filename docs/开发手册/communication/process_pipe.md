@@ -49,7 +49,7 @@ process_pipe.hpp
 └── communication_error.hpp     → comm_result<void>（start 返回类型）
 ```
 
-实现依赖：Windows 用 `Windows.h`（`CreatePipe`/`CreateProcessW`/`WaitForMultipleObjects`/`PeekNamedPipe`），Linux 用 `unistd.h`/`sys/wait.h`/`poll.h`/`fcntl.h`；日志经 `message/print.hpp` 的 `print(MES::_*, ...)`。链接目标 `dswy_communication`（PUBLIC 依赖 `mylib_message`）。
+实现依赖：Windows 用 `Windows.h`（`CreatePipe`/`CreateProcessW`/`WaitForMultipleObjects`/`PeekNamedPipe`），Linux 用 `unistd.h`/`sys/wait.h`/`poll.h`/`fcntl.h`；日志经 `message/print.hpp` 的 `print(MES::_*, ...)`。链接目标 `dswy_communication`（PUBLIC 依赖 `dswy_message`）。
 
 ## 3. 类型定义
 

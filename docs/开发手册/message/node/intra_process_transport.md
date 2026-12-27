@@ -28,7 +28,7 @@
 #include "message/node/intra_process_transport.h"
 ```
 
-内部引入：`transport.h` 与 `<string>/<functional>/<unordered_map>/<vector>/<mutex>/<shared_mutex>/<thread>/<condition_variable>/<queue>/<atomic>`。实现文件 `src/message/node/transport.cpp` 另引入 `intra_router.h`、`message_base.h`。链接 `mylib_message_node`。
+内部引入：`transport.h` 与 `<string>/<functional>/<unordered_map>/<vector>/<mutex>/<shared_mutex>/<thread>/<condition_variable>/<queue>/<atomic>`。实现文件 `src/message/node/transport.cpp` 另引入 `intra_router.h`、`message_base.h`。链接 `dswy_message_node`。
 
 ## 3. 类型定义
 
@@ -89,7 +89,7 @@ size_t get_subscriber_count(const std::string& topic) const;
 #include <iostream>
 
 int main() {
-    message::node::intra_process_transport t;
+    MES::node::intra_process_transport t;
     t.start();                                            // ① 启动
     t.advertise_service("add", [](const std::string& r) { // ② 注册服务
         return "sum";

@@ -124,9 +124,9 @@ public:
 };
 
 /// @brief 通过注入后端采集快照；任一分区抛异常均捕获并置为无效，绝不抛穿
-HwinfoSnapshot collect_hwinfo_snapshot(const HwinfoBackend& backend) noexcept;
+DSWY_API HwinfoSnapshot collect_hwinfo_snapshot(const HwinfoBackend& backend) noexcept;
 
 /// @brief 采集本机快照；非 Windows 直接返回全部无效，Windows 异常同样降级
-HwinfoSnapshot collect_hwinfo_snapshot() noexcept;
+DSWY_API HwinfoSnapshot collect_hwinfo_snapshot() noexcept;
 
 }  // namespace runtime::device

@@ -43,7 +43,7 @@ struct CrashReport {
     std::string scenario_;
 
     /// 格式化为多段可读文本，供崩溃安全输出与单测断言复用
-    std::string to_string() const;
+    DSWY_API std::string to_string() const;
 };
 
 /// 访问违例类别转稳定可读名，供报告与断言共用
@@ -51,14 +51,14 @@ DSWY_API const char* access_kind_name(AccessKind kind);
 
 /// 由现场原始字段构建报告。VEH 与单元测试共用同一入口，保证字段口径一致。
 /// exception_address 用于解析故障模块与 RVA；栈证据复用 debug::stack_trace。
-CrashReport build_crash_report(std::uint32_t exception_code,
-                               int av_kind_code,
-                               std::uint64_t fault_address,
-                               std::uint64_t rip,
-                               std::uint64_t rsp,
-                               std::uint64_t rbp,
-                               const void* exception_address,
-                               const char* scenario);
+DSWY_API CrashReport build_crash_report(std::uint32_t exception_code,
+                                        int av_kind_code,
+                                        std::uint64_t fault_address,
+                                        std::uint64_t rip,
+                                        std::uint64_t rsp,
+                                        std::uint64_t rbp,
+                                        const void* exception_address,
+                                        const char* scenario);
 
 /// 查询故障地址所在页状态。Windows 走 VirtualQueryEx，POSIX 无等价接口返回 false。
 DSWY_API bool query_fault_page(const void* address, CrashReport& report);
@@ -99,8 +99,8 @@ private:
 namespace detail {
 
 /// 平台处理器安装与卸载，仅供 CrashContextMonitor 调用
-bool install_crash_handler(CrashContextMonitor* monitor) noexcept;
-void uninstall_crash_handler() noexcept;
+DSWY_API bool install_crash_handler(CrashContextMonitor* monitor) noexcept;
+DSWY_API void uninstall_crash_handler() noexcept;
 
 } // namespace detail
 

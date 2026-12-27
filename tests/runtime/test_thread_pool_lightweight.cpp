@@ -9,7 +9,8 @@
  * - 性能对比：与submit()对比开销
  */
 
-#include <thread/pool.hpp>
+#include "runtime/thread_pool.hpp"
+#include "thread/thread.hpp"  // 旧转发头组合包含：同时含 pool.hpp 与 task_token.hpp，兼作编译覆盖
 #include <debug/test.hpp>
 #include <atomic>
 #include <vector>
@@ -23,7 +24,7 @@
 class thread_pool_lightweight_fixture : public debug::test::test_fixture {
 protected:
     void set_up() override {
-        pool_ = &thread::thread_pool::get_instance();
+        pool_ = &runtime::thread_pool::get_instance();
         if (!pool_->is_initialized()) {
             pool_->init(4, true, 8);
         }
@@ -34,7 +35,7 @@ protected:
         // 不关闭线程池，其他测试可能还需要使用
     }
 
-    thread::thread_pool* pool_;
+    runtime::thread_pool* pool_;
     std::atomic<int> counter_{ 0 };
 };
 
@@ -149,7 +150,7 @@ DEBUG_TEST_F(thread_pool_lightweight_fixture, submission_overhead) {
 
     // 测试submit()提交开销（不等待完成）
     auto start1 = std::chrono::high_resolution_clock::now();
-    std::vector<thread::task_token<void>> tokens;
+    std::vector<runtime::task_token<void>> tokens;
     for (int i = 0; i < task_count; ++i) {
         tokens.push_back(pool_->submit([]() {
             // 空任务
@@ -222,7 +223,7 @@ int main(int argc, char** argv) {
     std::cout << "\n=== 测试完成 ===" << std::endl;
     
     // 关闭线程池
-    auto& pool = thread::thread_pool::get_instance();
+    auto& pool = runtime::thread_pool::get_instance();
     pool.shut_down();
     
     return result;

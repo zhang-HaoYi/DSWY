@@ -3,7 +3,7 @@
 #include "debug/test.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/memory/buffer_pool.hpp"
-#include "thread/pool.hpp"
+#include "runtime/thread_pool.hpp"
 #include <atomic>
 #include <vector>
 
@@ -21,14 +21,14 @@ protected:
 
         // Runtime::init 不接线 RuntimeConfig::core_threads（方案 §3：死配置不接线），
         // 因此这里显式初始化线程池，供 concurrent_allocation 使用。
-        auto& pool = thread::thread_pool::get_instance();
+        auto& pool = runtime::thread_pool::get_instance();
         if (!pool.is_initialized()) {
             pool.init(4, true, 8);
         }
     }
     void tear_down() override {
         // 先关线程池（等待任务完成），再关 Runtime 的内存分配器
-        thread::thread_pool::get_instance().shut_down();
+        runtime::thread_pool::get_instance().shut_down();
         runtime::Runtime::shutdown();
     }
 };
@@ -49,8 +49,8 @@ DEBUG_TEST_F(runtime_integration_fixture, concurrent_allocation) {
     auto& ai_token = runtime::Runtime::token("ai_network");
     std::atomic<int> success_count{0};
 
-    auto& pool = thread::thread_pool::get_instance();
-    std::vector<thread::task_token<void>> futures;
+    auto& pool = runtime::thread_pool::get_instance();
+    std::vector<runtime::task_token<void>> futures;
 
     for (int i = 0; i < 10; ++i) {
         futures.push_back(pool.submit([&ai_token, &success_count] {
@@ -91,6 +91,6 @@ DEBUG_TEST_F(runtime_integration_fixture, buffer_pool_with_runtime) {
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
     int result = debug::test::run_all_tests();
-    thread::thread_pool::get_instance().shut_down();
+    runtime::thread_pool::get_instance().shut_down();
     return result;
 }

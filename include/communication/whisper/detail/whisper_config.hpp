@@ -25,7 +25,7 @@
 
 namespace whisper::detail {
 
-class whisper_config {
+class DSWY_API whisper_config {
 public:
     static std::string exe_dir();
     static std::string worker_path();

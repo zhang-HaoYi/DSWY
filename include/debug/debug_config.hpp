@@ -6,7 +6,7 @@
 /// 三段结构：头文件声明区 -> 变量别名向后兼容区 -> 正文要求合规区。
 /// 本头仅含预处理器逻辑与宏，不包含任何头、类型或函数，可被任意模块直接引入。
 /// 编译期开关使用 0/1 取值，存在性宏（-DXXX 无值）统一定义为 1；
-/// 环境变量名以字符串字面量登记，运行期读取经 mylib::debug::env_on /
+/// 环境变量名以字符串字面量登记，运行期读取经 dswy::debug::env_on /
 /// env_canonical 优先取 DSWY_ 键并自动回退 MYLIB_ 键，保证旧脚本逐位兼容。
 
 // ==============================================================================
@@ -199,6 +199,70 @@
 #    define DSWY_BENCH_GIT_HEAD "DSWY_BENCH_GIT_HEAD"
 #  endif
 #endif
+// 通信/管道诊断环境键（收尾统合登记：读取点见各模块 CMake 说明）
+#ifndef DSWY_PIPE_TRACE
+#  define DSWY_PIPE_TRACE "DSWY_PIPE_TRACE"
+#endif
+#ifndef DSWY_ADB_PATH
+#  define DSWY_ADB_PATH "DSWY_ADB_PATH"
+#endif
+#ifndef DSWY_GIT_PATH
+#  define DSWY_GIT_PATH "DSWY_GIT_PATH"
+#endif
+#ifndef DSWY_FFMPEG_PATH
+#  define DSWY_FFMPEG_PATH "DSWY_FFMPEG_PATH"
+#endif
+#ifndef DSWY_WHISPER_WORKER_EXE
+#  define DSWY_WHISPER_WORKER_EXE "DSWY_WHISPER_WORKER_EXE"
+#endif
+#ifndef DSWY_WHISPER_RUNTIME_PATH
+#  define DSWY_WHISPER_RUNTIME_PATH "DSWY_WHISPER_RUNTIME_PATH"
+#endif
+#ifndef DSWY_ADB_FAKE
+#  define DSWY_ADB_FAKE "DSWY_ADB_FAKE"
+#endif
+#ifndef DSWY_ADB_TEST_DEVICE
+#  define DSWY_ADB_TEST_DEVICE "DSWY_ADB_TEST_DEVICE"
+#endif
+#ifndef DSWY_ADB_TEST_REAL_DEVICE
+#  define DSWY_ADB_TEST_REAL_DEVICE "DSWY_ADB_TEST_REAL_DEVICE"
+#endif
+#ifndef DSWY_ADB_FAKE_STATE
+#  define DSWY_ADB_FAKE_STATE "DSWY_ADB_FAKE_STATE"
+#endif
+#ifndef DSWY_ADB_FAKE_DEVICES
+#  define DSWY_ADB_FAKE_DEVICES "DSWY_ADB_FAKE_DEVICES"
+#endif
+#ifndef DSWY_ADB_FAKE_CONNECT_FAIL
+#  define DSWY_ADB_FAKE_CONNECT_FAIL "DSWY_ADB_FAKE_CONNECT_FAIL"
+#endif
+#ifndef DSWY_ADB_FAKE_INSTALL_FAIL
+#  define DSWY_ADB_FAKE_INSTALL_FAIL "DSWY_ADB_FAKE_INSTALL_FAIL"
+#endif
+#ifndef DSWY_ADB_FAKE_PULL_FAIL
+#  define DSWY_ADB_FAKE_PULL_FAIL "DSWY_ADB_FAKE_PULL_FAIL"
+#endif
+#ifndef DSWY_ADB_FAKE_PULL_WRITE
+#  define DSWY_ADB_FAKE_PULL_WRITE "DSWY_ADB_FAKE_PULL_WRITE"
+#endif
+#ifndef DSWY_ADB_FAKE_PUSH_FAIL
+#  define DSWY_ADB_FAKE_PUSH_FAIL "DSWY_ADB_FAKE_PUSH_FAIL"
+#endif
+#ifndef DSWY_ADB_FAKE_SHELL_PID
+#  define DSWY_ADB_FAKE_SHELL_PID "DSWY_ADB_FAKE_SHELL_PID"
+#endif
+#ifndef DSWY_ADB_FAKE_STATE_FAIL
+#  define DSWY_ADB_FAKE_STATE_FAIL "DSWY_ADB_FAKE_STATE_FAIL"
+#endif
+#ifndef DSWY_ADB_FAKE_DEVICES_FAIL
+#  define DSWY_ADB_FAKE_DEVICES_FAIL "DSWY_ADB_FAKE_DEVICES_FAIL"
+#endif
+#ifndef DSWY_ADB_FAKE_ARGV_DUMP
+#  define DSWY_ADB_FAKE_ARGV_DUMP "DSWY_ADB_FAKE_ARGV_DUMP"
+#endif
+#ifndef DSWY_ADB_FAKE_CONNECT_MARKER
+#  define DSWY_ADB_FAKE_CONNECT_MARKER "DSWY_ADB_FAKE_CONNECT_MARKER"
+#endif
 
 // ==============================================================================
 // 变量别名向后兼容区（旧名 MYLIB_* / DEBUG_BUILD_TESTING 双向兼容）
@@ -285,6 +349,74 @@
 #ifndef MYLIB_BENCH_GIT_HEAD
 #  define MYLIB_BENCH_GIT_HEAD "MYLIB_BENCH_GIT_HEAD"
 #endif
+#ifndef MYLIB_PIPE_TRACE
+#  define MYLIB_PIPE_TRACE "MYLIB_PIPE_TRACE"
+#endif
+#ifndef MYLIB_ADB_PATH
+#  define MYLIB_ADB_PATH "MYLIB_ADB_PATH"
+#endif
+#ifndef MYLIB_GIT_PATH
+#  define MYLIB_GIT_PATH "MYLIB_GIT_PATH"
+#endif
+#ifndef MYLIB_FFMPEG_PATH
+#  define MYLIB_FFMPEG_PATH "MYLIB_FFMPEG_PATH"
+#endif
+#ifndef MYLIB_WHISPER_WORKER_EXE
+#  define MYLIB_WHISPER_WORKER_EXE "WHISPER_WORKER_EXE"
+#endif
+#ifndef MYLIB_WHISPER_RUNTIME_PATH
+#  define MYLIB_WHISPER_RUNTIME_PATH "WHISPER_RUNTIME_PATH"
+#endif
+#ifndef MYLIB_ADB_FAKE
+#  define MYLIB_ADB_FAKE "MYLIB_ADB_FAKE"
+#endif
+#ifndef MYLIB_ADB_TEST_DEVICE
+#  define MYLIB_ADB_TEST_DEVICE "MYLIB_ADB_TEST_DEVICE"
+#endif
+#ifndef MYLIB_ADB_TEST_REAL_DEVICE
+#  define MYLIB_ADB_TEST_REAL_DEVICE "MYLIB_ADB_TEST_REAL_DEVICE"
+#endif
+#ifndef MYLIB_ADB_FAKE_STATE
+#  define MYLIB_ADB_FAKE_STATE "MYLIB_ADB_FAKE_STATE"
+#endif
+#ifndef MYLIB_ADB_FAKE_DEVICES
+#  define MYLIB_ADB_FAKE_DEVICES "MYLIB_ADB_FAKE_DEVICES"
+#endif
+#ifndef MYLIB_ADB_FAKE_CONNECT_FAIL
+#  define MYLIB_ADB_FAKE_CONNECT_FAIL "MYLIB_ADB_FAKE_CONNECT_FAIL"
+#endif
+#ifndef MYLIB_ADB_FAKE_INSTALL_FAIL
+#  define MYLIB_ADB_FAKE_INSTALL_FAIL "MYLIB_ADB_FAKE_INSTALL_FAIL"
+#endif
+#ifndef MYLIB_ADB_FAKE_PULL_FAIL
+#  define MYLIB_ADB_FAKE_PULL_FAIL "MYLIB_ADB_FAKE_PULL_FAIL"
+#endif
+#ifndef MYLIB_ADB_FAKE_PULL_WRITE
+#  define MYLIB_ADB_FAKE_PULL_WRITE "MYLIB_ADB_FAKE_PULL_WRITE"
+#endif
+#ifndef MYLIB_ADB_FAKE_PUSH_FAIL
+#  define MYLIB_ADB_FAKE_PUSH_FAIL "MYLIB_ADB_FAKE_PUSH_FAIL"
+#endif
+#ifndef MYLIB_ADB_FAKE_SHELL_PID
+#  define MYLIB_ADB_FAKE_SHELL_PID "MYLIB_ADB_FAKE_SHELL_PID"
+#endif
+#ifndef MYLIB_ADB_FAKE_STATE_FAIL
+#  define MYLIB_ADB_FAKE_STATE_FAIL "MYLIB_ADB_FAKE_STATE_FAIL"
+#endif
+#ifndef MYLIB_ADB_FAKE_DEVICES_FAIL
+#  define MYLIB_ADB_FAKE_DEVICES_FAIL "MYLIB_ADB_FAKE_DEVICES_FAIL"
+#endif
+#ifndef MYLIB_ADB_FAKE_ARGV_DUMP
+#  define MYLIB_ADB_FAKE_ARGV_DUMP "MYLIB_ADB_FAKE_ARGV_DUMP"
+#endif
+#ifndef MYLIB_ADB_FAKE_CONNECT_MARKER
+#  define MYLIB_ADB_FAKE_CONNECT_MARKER "MYLIB_ADB_FAKE_CONNECT_MARKER"
+#endif
+
+// 旧名单独覆盖保护：外部手写 MYLIB_DEBUG_PROFILE 时必须与规范名同值
+#if defined(MYLIB_DEBUG_PROFILE) && MYLIB_DEBUG_PROFILE != DSWY_DEBUG_PROFILE
+#  error "MYLIB_DEBUG_PROFILE 禁止单独覆盖，必须与 DSWY_DEBUG_PROFILE 同值"
+#endif
 
 // ==============================================================================
 // 正文要求合规区（仅使用 DSWY_* 规范名）
@@ -302,10 +434,6 @@
 
 #if DSWY_DEBUG_PROFILE != DSWY_V3_PROFILE
 #  error "DSWY_DEBUG_PROFILE 必须由 DSWY_V3_PROFILE 派生，禁止单独覆盖"
-#endif
-
-#if defined(MYLIB_DEBUG_PROFILE) && MYLIB_DEBUG_PROFILE != DSWY_DEBUG_PROFILE
-#  error "MYLIB_DEBUG_PROFILE 禁止单独覆盖，必须与 DSWY_DEBUG_PROFILE 同值"
 #endif
 
 #if DSWY_V3_E2E_PROFILE != 0 && DSWY_V3_E2E_PROFILE != 1

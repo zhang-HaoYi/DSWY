@@ -3,7 +3,7 @@
 > 模块文件：`include/communication/python/script_manager.hpp`（header-only，全部实现内联，无对应 `.cpp`）
 > 命名空间：`python`
 > 职责：递归扫描目录中的 `.py` 脚本，建立"规范化名称→路径列表"索引并提供查找。
-> 交叉：返回类型用 `mylib::result<T, script_manager_error>`（自带错误枚举，非 `comm_result`）；分支总览 [../README.md](../README.md)。
+> 交叉：返回类型用 `dswy::result<T, script_manager_error>`（自带错误枚举，非 `comm_result`）；分支总览 [../README.md](../README.md)。
 
 ## 目录
 1. [模块定位](#1-模块定位)
@@ -15,7 +15,7 @@
 
 ## 1. 模块定位
 
-`ScriptManager` 是独立的小工具，与 python 环境管理解耦：只做"扫描 + 按名查找"。注意它定义了自己的错误枚举 `script_manager_error`，返回 `mylib::result<T, script_manager_error>`，不复用 `comm::communication_error`。
+`ScriptManager` 是独立的小工具，与 python 环境管理解耦：只做"扫描 + 按名查找"。注意它定义了自己的错误枚举 `script_manager_error`，返回 `dswy::result<T, script_manager_error>`，不复用 `comm::communication_error`。
 
 ## 2. 类型定义
 
@@ -41,8 +41,8 @@
 ## 3. API 参考
 
 ```cpp
-mylib::result<void, script_manager_error> initialize(const std::filesystem::path& directory);
-mylib::result<PathList, script_manager_error> find_script(const std::string& script_name) const;   // PathList=vector<path>
+dswy::result<void, script_manager_error> initialize(const std::filesystem::path& directory);
+dswy::result<PathList, script_manager_error> find_script(const std::string& script_name) const;   // PathList=vector<path>
 const std::unordered_map<std::string, PathList>& get_all_scripts() const noexcept;
 ```
 

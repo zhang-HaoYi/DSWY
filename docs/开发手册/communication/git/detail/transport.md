@@ -2,7 +2,7 @@
 
 > **定位**：git 三层结构的最底层——`CommandRunner` 执行器抽象（依赖注入点）、`ProcessRunner`（comm::ProcessPipe argv 化执行）、`make_*_argv` 参数构造与校验、`normalize` 结果归一。
 > 模块文件：声明 `include/communication/git/detail/transport.hpp`（实现 `src/communication/git/detail/transport.cpp`，T1 已落地）
-> 命名空间：`comm::git::detail`（不导出 DSWY_API）
+> 命名空间：`comm::git::detail`（detail 符号跨 TU/单测使用，以 `DSWY_API` 导出，非对外承诺 API）
 > 交叉：上层 [git_client.md](../git_client.md)、路径文本 [path_text.md](./path_text.md)、底座 [../../process_pipe.md](../../process_pipe.md)。
 
 ## 目录
@@ -16,7 +16,7 @@
 
 ## 1. 模块定位
 
-公共头不暴露进程管道细节：本头不引入 communication 的进程管道头，`ProcessRunner` 的实现只在 src 侧 transport.cpp 出现。环境变量与路径均 UTF-8。本目录符号不导出（不加 DSWY_API），仅 git 子模块内部与单测使用。
+公共头不暴露进程管道细节：本头不引入 communication 的进程管道头，`ProcessRunner` 的实现只在 src 侧 transport.cpp 出现。环境变量与路径均 UTF-8。本目录符号跨 TU（含单测）使用，以 `DSWY_API` 导出（非对外承诺 API），仅 git 子模块内部与单测使用。
 
 ## 2. 类型定义
 

@@ -74,7 +74,7 @@ operator bool() const;
 #include "message/node/node_handle.h"
 
 int main() {
-    auto node = message::node::node_handle::create("srv");
+    auto node = MES::node::node_handle::create("srv");
     // ① 注册服务（ReqT/RespT 都用 json）
     auto svc = node->advertise_service<nlohmann::json, nlohmann::json>(
         "/get_detection", [](const nlohmann::json& req) -> nlohmann::json {

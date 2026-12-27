@@ -47,8 +47,9 @@
 #include <vector>
 
 #include "../../config.hpp"
+#include "../message_compat.h"
 
-namespace message::node {
+namespace MES::node {
 
 // ============================================================
 // 常量（§4.4）
@@ -92,7 +93,7 @@ DSWY_API std::uint32_t crc32(const std::uint8_t* data, std::size_t len) noexcept
 /**
  * @brief topic 名哈希（FNV-1a 32 位）
  *
- * 先按 message::node 的口径归一化（去掉前导 '/'），保证 "/a/b" 与 "a/b"
+ * 先按 MES::node 的口径归一化（去掉前导 '/'），保证 "/a/b" 与 "a/b"
  * 得到同一哈希（与 http_transport 的 normalize 一致）。
  */
 DSWY_API std::uint32_t topic_hash(const std::string& topic) noexcept;
@@ -179,7 +180,7 @@ DSWY_API std::size_t fragment_message(const std::string& topic, std::uint32_t ms
 // ============================================================
 
 /// 单 topic 的分片/重组统计
-struct topic_fragment_stats {
+struct DSWY_API topic_fragment_stats {
     std::string topic;
     std::uint64_t tx_messages = 0;        ///< 发送的整消息数
     std::uint64_t tx_fragments = 0;       ///< 发送的片数
@@ -420,4 +421,4 @@ private:
     fragment_stats stats_;
 };
 
-} // namespace message::node
+} // namespace MES::node

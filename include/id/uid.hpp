@@ -1,5 +1,15 @@
 #pragma once
 
+/**
+ * @file uid.hpp
+ * @brief UID 分配管理、UID 封装与 sk-32 安全随机 token 声明
+ *
+ * 三段结构：头文件声明区 -> 变量别名向后兼容区 -> 正文要求合规区。
+ */
+
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
 #include "../config.hpp"
 #include <string>
 #include <cstdint>
@@ -9,8 +19,20 @@
 #include <mutex>
 #include <ostream>
 
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 namespace uid {
 
+// 纯数据聚合：无 .cpp 实现的成员函数，无需 DSWY_API 修饰
 struct uid_basic {
     long long uid;
     std::string uuid;
@@ -59,7 +81,7 @@ public:
     void operator=(const std::string uuid);
     void operator=(const UID& other);
     
-    friend std::ostream& operator<<(std::ostream& os, const UID& uid);
+    friend DSWY_API std::ostream& operator<<(std::ostream& os, const UID& uid);
 
 private:
     uid_basic* basic_uid = nullptr;
@@ -72,9 +94,13 @@ private:
 // 可打印字符的 CSPRNG 随机体（含大小写与特殊字符，全区间均匀取样）。
 // 历史歧义（一行备查）：原稿「总长 34」为父会话算术笔误（3+32=35），初版按 34 落地
 //     为 31 位随机体，父裁定后更正为总长 35、恰好 32 位随机体；
-//     如需回退，仅改 sk_token_total_len=34 即可（校验逻辑零改动）。
-constexpr std::size_t sk_token_printable_len = 32;  // "sk-" 之后的可打印随机体位数
-constexpr std::size_t sk_token_total_len = 35;      // 总长度（"sk-" 3 + 随机体 32）
+//     如需回退，仅改 kSkTokenTotalLen=34 即可（校验逻辑零改动）。
+constexpr std::size_t kSkTokenPrintableLen = 32;  // "sk-" 之后的可打印随机体位数
+constexpr std::size_t kSkTokenTotalLen = 35;      // 总长度（"sk-" 3 + 随机体 32）
+
+// 兼容别名：历史常量名转发到 k 前缀规范名（新代码一律使用规范名）
+constexpr std::size_t sk_token_printable_len = kSkTokenPrintableLen;
+constexpr std::size_t sk_token_total_len = kSkTokenTotalLen;
 
 /**
  * @brief 生成一个 sk-32 安全随机 token

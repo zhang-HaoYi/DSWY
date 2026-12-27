@@ -1,13 +1,13 @@
 # communication / adb detail/ui_xml 开发手册
 
 > 模块文件：声明 `include/communication/adb/detail/ui_xml.hpp`，实现 `src/communication/adb/detail/ui_xml.cpp`
-> 命名空间：`comm::adb::detail`（不导出）
+> 命名空间：`comm::adb::detail`（detail 符号跨 TU/单测使用，以 `DSWY_API` 导出，非对外承诺 API）
 > 职责：UI 布局树采集与自包含最小 XML 解析（仅 `comm::adb` 内部与 tests 使用）。
 > 交叉：公共门面 [../ui_inspector.md](../ui_inspector.md)、rotation 口径 [touch_device.md](./touch_device.md)。
 
 ## 1. 模块定位
 
-T5 的采集/解析层，分三块：最小 XML 解析器（`parse_xml`）、元素树→公共节点树（`build_ui_tree`）、采集层（`capture_ui_xml`）。设备访问经可注入的函数式接口，采集/解析可完全离线单测。detail 头不加 DSWY_API、不 include process_pipe/thread_pool/memory_token。
+T5 的采集/解析层，分三块：最小 XML 解析器（`parse_xml`）、元素树→公共节点树（`build_ui_tree`）、采集层（`capture_ui_xml`）。设备访问经可注入的函数式接口，采集/解析可完全离线单测。detail 符号跨 TU（含单测）使用，以 `DSWY_API` 导出（非对外承诺 API）；不 include process_pipe/thread_pool/memory_token。
 
 ## 2. 类型定义
 

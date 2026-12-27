@@ -27,7 +27,7 @@
 #include <utility>
 #include <vector>
 
-namespace message::node {
+namespace MES::node {
 
 /**
  * @brief 类型化发布者（JSON / 二进制双轨自动选路）
@@ -245,4 +245,4 @@ private:
     std::string error_;
 };
 
-} // namespace message::node
+} // namespace MES::node

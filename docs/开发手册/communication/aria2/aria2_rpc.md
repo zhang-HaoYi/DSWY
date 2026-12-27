@@ -28,7 +28,7 @@
 
 设计要点（与实现一致）：
 1. **进程生命周期由客户端托管**：构造时若服务已运行则复用；否则（`auto_start=true`）自动 `detect_and_start()`。析构时由 `daemon_` 析构停止"由库启动"的进程（`auto_started_`）。
-2. **错误经异常而非 result**：本模块不使用 `mylib::result`，所有失败路径调 `comm::detail::throw_error`（→ `std::runtime_error`）。调用方必须 `try/catch`。
+2. **错误经异常而非 result**：本模块不使用 `dswy::result`，所有失败路径调 `comm::detail::throw_error`（→ `std::runtime_error`）。调用方必须 `try/catch`。
 3. **不解析 result 字段之外的内容**：GID 等直接取 `response.result`，aria2 端错误码原样透传到 `task_status.error_code/error_message`。
 
 ## 2. 引入方式与依赖

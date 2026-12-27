@@ -12,7 +12,7 @@
 #include <memory>
 #include <atomic>
 
-namespace message::node {
+namespace MES::node {
 
 /**
  * @brief 订阅者模板类
@@ -143,4 +143,4 @@ private:
     }
 };
 
-} // namespace message::node
+} // namespace MES::node

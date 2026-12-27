@@ -1,13 +1,13 @@
 # communication / adb detail/transport 开发手册
 
 > 模块文件：声明 `include/communication/adb/detail/transport.hpp`，实现 `src/communication/adb/detail/transport.cpp`
-> 命名空间：`comm::adb::detail`（不导出）
+> 命名空间：`comm::adb::detail`（detail 符号跨 TU/单测使用，以 `DSWY_API` 导出，非对外承诺 API）
 > 职责：adb 下层传输——只经 `comm::ProcessPipe` + adb CLI，提供一次性 argv 执行（exec/exec-out/exec-in）与持久 shell 会话（ack 哨兵）。
 > 交叉：被 [adb_session.md](../adb_session.md) 使用；转义 [escape.md](./escape.md)；分支总览 [../../README.md](../../README.md)。
 
 ## 1. 模块定位
 
-公共头不得暴露进程管道/线程池细节：本头只前置声明 Impl。环境变量与路径均 UTF-8。detail 符号不导出。
+公共头不得暴露进程管道/线程池细节：本头只前置声明 Impl。环境变量与路径均 UTF-8。detail 符号跨 TU（含单测）使用，以 `DSWY_API` 导出（非对外承诺 API）。
 
 ## 2. 类型定义
 

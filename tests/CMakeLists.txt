@@ -1,5 +1,5 @@
 # ==============================================================================
-# Mylib 测试目录
+# DSWY 测试目录
 # 按功能模块分目录组织测试程序，使用 debug::test 框架统一运行
 #
 # 目录结构：
@@ -48,14 +48,20 @@ endfunction()
 # ------------------------------------------------------------------------------
 # 通用辅助：为简单模块测试创建目标并注册 CTest
 # 源文件约定：${TARGET_NAME}.cpp 位于调用方所在子目录
+# 规范名 dswy_add_simple_test；mylib_add_simple_test 在别名区保留转发。
 # ------------------------------------------------------------------------------
-function(mylib_add_simple_test TARGET_NAME)
-    mylib_add_executable(
+function(dswy_add_simple_test TARGET_NAME)
+    dswy_add_executable(
         NAME ${TARGET_NAME}
         SOURCES ${TARGET_NAME}.cpp
         DEPENDS ${ARGN}
     )
     add_test(NAME ${TARGET_NAME} COMMAND ${TARGET_NAME})
+endfunction()
+
+# 变量别名向后兼容区（mylib_add_simple_test 旧函数名转发到 dswy_add_simple_test）
+function(mylib_add_simple_test TARGET_NAME)
+    dswy_add_simple_test(${TARGET_NAME} ${ARGN})
 endfunction()
 
 # ------------------------------------------------------------------------------
@@ -210,6 +216,7 @@ add_subdirectory(core)
 add_subdirectory(id)
 add_subdirectory(file)
 add_subdirectory(config)
+add_subdirectory(mylib)   # mylib 基础结果类型测试（tests/mylib/，聚合目标 test_mylib）
 add_subdirectory(misc)
 add_subdirectory(debug)   # debug 分支测试（tests/debug/，聚合目标 test_debug）
 add_subdirectory(engine)
@@ -223,7 +230,7 @@ add_subdirectory(engine)
 # 与 cv/ 测试同目录输出（探针源码放 tests/manual/，运行产物与既有 cv 测试并列，
 # 便于真机联调时在同一路径取用）。
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/cv")
-mylib_add_executable(
+dswy_add_executable(
     NAME realsense_probe
     SOURCES manual/realsense_probe.cpp
     DEPENDS CV debug_test

@@ -57,7 +57,7 @@ DEBUG_TEST(asan_pipeline, injected_fault_detection) {
 #if DSWY_ASAN_ACTIVE
     // 由 CTest 的 test_asan_pipeline_injected 用例打开门控，避免普通运行递归自拉起。
     std::string gate;
-    if (!mylib::debug::env_on(DSWY_ASAN_PIPELINE_TEST_LIVE, gate) || gate != "1") {
+    if (!dswy::debug::env_on(DSWY_ASAN_PIPELINE_TEST_LIVE, gate) || gate != "1") {
         return;
     }
     set_test_env(DSWY_ASAN_PIPELINE_TEST_LIVE, "0");

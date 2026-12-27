@@ -30,10 +30,10 @@ DSWY_API void install_default_assert_handler();
 /// @param file       源文件名（通常 __FILE__）
 /// @param line       行号（通常 __LINE__）
 /// @param message    可选的描述消息
-void debug_assertion_failed(const char* expression,
-                            const char* file,
-                            int         line,
-                            const char* message = nullptr);
+DSWY_API void debug_assertion_failed(const char* expression,
+                                     const char* file,
+                                     int         line,
+                                     const char* message = nullptr);
 
 /// 断言的便捷宏
 #ifndef NDEBUG

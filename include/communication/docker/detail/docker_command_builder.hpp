@@ -32,7 +32,7 @@ namespace docker_ipc::detail {
  * @brief 命令构造器
  * @details 负责把结构化请求转换为安全转义后的命令行字符串。
  */
-class command_builder {
+class DSWY_API command_builder {
 public:
     /**
      * @brief 从通用 command_request 构造命令字符串

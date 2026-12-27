@@ -68,6 +68,7 @@ include/network/
 ├── network.hpp              # 模块主入口（初始化 + 作用域连接管理）
 ├── types.hpp                # 基础类型定义
 ├── platform.hpp             # 平台抽象层
+├── platform_error.hpp       # 平台层领域错误枚举 platform_error 与 to_dswy_error 映射
 ├── socket.hpp               # 套接字基类
 ├── tcp_client.hpp           # TCP 客户端（支持 DNS 解析）
 ├── tcp_server.hpp           # TCP 服务器
@@ -122,11 +123,16 @@ src/network/
 
 ```cmake
 # src/network/CMakeLists.txt（规范名 DSWY_*，旧名 MYLIB_* 在兼容区回写）
-# dswy_network 为真实构建目标，mylib_network 为其 ALIAS 兼容别名；
-# 正文直接使用 dswy_network 设属性与链接。
+# dswy_add_library 创建真实目标 dswy_network，并在其别名区建立 mylib_network（ALIAS）；
+# 正文直接使用 dswy_network 设属性与链接，SSL 条件使用 DSWY_SSL_ENABLED。
+dswy_add_library(
+    NAME network
+    SOURCES ${DSWY_NETWORK_SOURCES}
+    DEPENDS message runtime communication
+)
 set(_DSWY_NETWORK_REAL_TARGET dswy_network)
 
-if(DSWY_NETWORK_SSL_ENABLED)
+if(DSWY_SSL_ENABLED)
     target_link_libraries(${_DSWY_NETWORK_REAL_TARGET} PUBLIC OpenSSL::SSL OpenSSL::Crypto)
     target_compile_definitions(${_DSWY_NETWORK_REAL_TARGET}
         PUBLIC DSWY_SSL_ENABLED=1 MYLIB_SSL_ENABLED)
@@ -141,7 +147,7 @@ endif()
 |---|---|
 | dswy_network | 真实构建目标名（mylib_network 为其 ALIAS） |
 | DSWY_API | 导出宏（MYLIB_API 为兼容别名） |
-| DSWY_SSL_ENABLED | HTTPS/OpenSSL 条件宏（MYLIB_SSL_ENABLED 兼容别名） |
+| DSWY_SSL_ENABLED | HTTPS/OpenSSL 条件变量与条件宏（MYLIB_SSL_ENABLED 兼容别名） |
 | DSWY_STATIC / DSWY_EXPORTS | 导出条件宏（MYLIB_STATIC / MYLIB_EXPORTS 兼容别名） |
 | test_network | 模块级总编译目标，聚合 tests/network 下全部测试产物 |
 

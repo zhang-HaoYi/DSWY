@@ -3,7 +3,8 @@
  * @brief llama-server 子进程封装与 argv 构建（实现细节）
  * @details 对 comm::ProcessPipe 的薄包装（PIMPL，不在此头引入进程管道头），
  *          外加 ServerConfig 到 argv 数组的纯函数构建，便于单测钉住参数口径。
- *          约束：detail 头不加 DSWY_API，公共头不得包含。
+ *          约束：detail 符号跨 TU（含单测）使用，以 DSWY_API 导出（非对外承诺 API）；
+ *          公共头不得包含。
  */
 
 #pragma once
@@ -41,14 +42,14 @@ namespace comm::llama::detail {
  * @details 顺序：--model（可选）--host --port --ctx-size（可选）--threads（可选）
  *          再原样追加 extra_args；空 host 回退 127.0.0.1。
  */
-std::vector<std::string> build_server_argv(const ServerConfig& config);
+DSWY_API std::vector<std::string> build_server_argv(const ServerConfig& config);
 
 /**
  * @brief 子进程句柄封装：spawn / 探活 / 退出码 / 强停 / 原生句柄
  * @details 单个实例只承载一轮进程；再次 spawn 会先回收上一轮。
  *          强停（terminate）幂等，内部走 ProcessPipe::stop（先等待后强制终止）。
  */
-class ServerProcess {
+class DSWY_API ServerProcess {
 public:
     ServerProcess();
     ~ServerProcess();

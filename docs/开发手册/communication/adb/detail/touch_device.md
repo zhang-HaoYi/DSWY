@@ -1,7 +1,7 @@
 # communication / adb detail/touch_device 开发手册
 
 > 模块文件：声明 `include/communication/adb/detail/touch_device.hpp`，实现 `src/communication/adb/detail/touch_device.cpp`
-> 命名空间：`comm::adb::detail`（不导出）
+> 命名空间：`comm::adb::detail`（detail 符号跨 TU/单测使用，以 `DSWY_API` 导出，非对外承诺 API）
 > 职责：触摸设备与屏幕几何的发现/解析/坐标映射（纯解析函数 + 可注入命令执行，便于离线单测）。
 > 交叉：调用方 [../touch_input.md](../touch_input.md)、事件编码 [touch_encoder.md](./touch_encoder.md)、rotation 复用 [ui_xml.md](./ui_xml.md)。
 

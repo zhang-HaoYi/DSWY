@@ -804,7 +804,7 @@ private:
         
         try {
             // 创建同进程节点
-            auto node = message::node::node_handle::create("test_node");
+            auto node = MES::node::node_handle::create("test_node");
             TestAssert::assertTrue(node != nullptr, "节点创建应成功");
             TestAssert::assertFalse(node->is_remote(), "同进程节点is_remote应为false");
             
@@ -856,7 +856,7 @@ private:
         
         try {
             // 创建服务节点（跨进程模式，启动HTTP服务器）
-            auto server_node = message::node::node_handle::create("server_node", "127.0.0.1", 0);
+            auto server_node = MES::node::node_handle::create("server_node", "127.0.0.1", 0);
             TestAssert::assertTrue(server_node != nullptr, "服务节点创建应成功");
             TestAssert::assertTrue(server_node->is_remote(), "服务节点应为跨进程模式");
             
@@ -892,7 +892,7 @@ private:
             
             // 使用共享的客户端节点（跨进程模式），避免创建过多HTTP服务器
             // 每个线程共享同一个客户端节点来调用服务
-            auto shared_client_node = message::node::node_handle::create("shared_client", "127.0.0.1", 0);
+            auto shared_client_node = MES::node::node_handle::create("shared_client", "127.0.0.1", 0);
             auto shared_client = shared_client_node->create_service_client<nlohmann::json, nlohmann::json>(
                 "/test_service",
                 server_host,
@@ -972,7 +972,7 @@ private:
         
         try {
             // 创建节点
-            auto node = message::node::node_handle::create("stress_test_node");
+            auto node = MES::node::node_handle::create("stress_test_node");
             
             auto pub = node->advertise<nlohmann::json>("/stress_topic", 1000);
             
@@ -1057,7 +1057,7 @@ private:
         reporter_.start_test("性能指标测试");
         
         try {
-            auto node = message::node::node_handle::create("perf_test_node");
+            auto node = MES::node::node_handle::create("perf_test_node");
             
             auto pub = node->advertise<nlohmann::json>("/perf_topic", 10);
             
@@ -1133,7 +1133,7 @@ private:
         reporter_.start_test("消息完整性测试");
         
         try {
-            auto node = message::node::node_handle::create("integrity_test_node");
+            auto node = MES::node::node_handle::create("integrity_test_node");
             
             auto pub = node->advertise<nlohmann::json>("/integrity_topic", 10);
             

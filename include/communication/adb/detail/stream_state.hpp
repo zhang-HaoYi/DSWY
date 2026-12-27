@@ -21,7 +21,8 @@
  * - stopping 只能由调用方 stop() 触发，落到 stopped；
  * - failed 只能由 start()/stop() 离开（允许显式重启或收尾到 stopped）。
  *
- * 本头属于 detail 层：不加 DSWY_API，不 include process_pipe/thread_pool/memory_token，
+ * 本头属于 detail 层：符号跨 TU（含单测）使用，以 DSWY_API 导出（非对外承诺 API）；
+ * 不 include process_pipe/thread_pool/memory_token，
  * 非线程安全（由 screen_stream/stream_engine 在互斥锁内调用）。
  */
 
@@ -52,7 +53,7 @@ namespace comm::adb::detail {
  * @brief 屏幕流状态机
  * @details 只保存当前状态；转移规则由静态转移表给出，供实现与测试共用。
  */
-class state_machine {
+class DSWY_API state_machine {
 public:
     /// 以 idle 为初始状态
     state_machine() = default;

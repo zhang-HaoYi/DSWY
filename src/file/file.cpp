@@ -75,11 +75,11 @@ io_error map_filesystem_error(const sf::filesystem_error& e) {
  * @brief 构造带详细信息的失败结果
  */
 template<typename T>
-mylib::result<T, io_error> make_failure(io_error err, std::string_view context, const sf::path& p) {
+dswy::result<T, io_error> make_failure(io_error err, std::string_view context, const sf::path& p) {
     std::string msg = std::string(context);
     msg += ": ";
     msg += p.string();
-    return mylib::result<T, io_error>::failure(err, std::move(msg));
+    return dswy::result<T, io_error>::failure(err, std::move(msg));
 }
 
 /**
@@ -96,7 +96,7 @@ bool path_is_directory(const sf::path& p) {
 // 二进制读写
 // =============================================================================
 
-mylib::result<std::vector<uint8_t>, io_error> read_bytes(const sf::path& p) {
+dswy::result<std::vector<uint8_t>, io_error> read_bytes(const sf::path& p) {
     if (p.empty()) {
         return make_failure<std::vector<uint8_t>>(
             io_error::not_found, "路径为空", p);
@@ -127,7 +127,7 @@ mylib::result<std::vector<uint8_t>, io_error> read_bytes(const sf::path& p) {
 
     const auto file_size = static_cast<std::streamoff>(end);
     if (file_size == 0) {
-        return mylib::result<std::vector<uint8_t>, io_error>::success(std::vector<uint8_t>{});
+        return dswy::result<std::vector<uint8_t>, io_error>::success(std::vector<uint8_t>{});
     }
 
     file.seekg(0, std::ios::beg);
@@ -143,10 +143,10 @@ mylib::result<std::vector<uint8_t>, io_error> read_bytes(const sf::path& p) {
             io_error::system_error, "读取文件失败", p);
     }
 
-    return mylib::result<std::vector<uint8_t>, io_error>::success(std::move(buffer));
+    return dswy::result<std::vector<uint8_t>, io_error>::success(std::move(buffer));
 }
 
-mylib::result<void, io_error> write_bytes(
+dswy::result<void, io_error> write_bytes(
     const sf::path& p, std::span<const uint8_t> data, const write_options& opts) {
     if (p.empty()) {
         return make_failure<void>(io_error::not_found, "路径为空", p);
@@ -182,7 +182,7 @@ mylib::result<void, io_error> write_bytes(
         if (!file.good()) {
             return make_failure<void>(io_error::system_error, "写入文件失败", p);
         }
-        return mylib::result<void, io_error>::success();
+        return dswy::result<void, io_error>::success();
     }
 
     // 原子写入：先写入临时文件，再通过 rename 覆盖
@@ -230,7 +230,7 @@ mylib::result<void, io_error> write_bytes(
         return make_failure<void>(io_error::system_error, "重命名临时文件失败", p);
     }
 
-    return mylib::result<void, io_error>::success();
+    return dswy::result<void, io_error>::success();
 }
 
 // =============================================================================
@@ -651,10 +651,10 @@ bool is_multi_byte(encoding enc) noexcept {
 // 对外编码转换
 // =============================================================================
 
-mylib::result<std::string, io_error> convert_encoding(
+dswy::result<std::string, io_error> convert_encoding(
     std::string_view input, encoding from, encoding to) {
     if (from == to || input.empty()) {
-        return mylib::result<std::string, io_error>::success(std::string(input));
+        return dswy::result<std::string, io_error>::success(std::string(input));
     }
 
     std::string output;
@@ -680,27 +680,27 @@ mylib::result<std::string, io_error> convert_encoding(
     }
 
     if (output.empty() && !input.empty()) {
-        return mylib::result<std::string, io_error>::failure(
+        return dswy::result<std::string, io_error>::failure(
             io_error::encoding_failed, "编码转换失败");
     }
 
-    return mylib::result<std::string, io_error>::success(std::move(output));
+    return dswy::result<std::string, io_error>::success(std::move(output));
 }
 
 // =============================================================================
 // 文本读写
 // =============================================================================
 
-mylib::result<std::string, io_error> read_text(const sf::path& p, encoding enc) {
+dswy::result<std::string, io_error> read_text(const sf::path& p, encoding enc) {
     auto bytes_result = read_bytes(p);
     if (!bytes_result.ok()) {
-        return mylib::result<std::string, io_error>::failure(
+        return dswy::result<std::string, io_error>::failure(
             bytes_result.error(), bytes_result.message());
     }
 
     const auto& bytes = bytes_result.value();
     if (bytes.empty()) {
-        return mylib::result<std::string, io_error>::success(std::string{});
+        return dswy::result<std::string, io_error>::success(std::string{});
     }
 
     // 自动检测 BOM
@@ -714,13 +714,13 @@ mylib::result<std::string, io_error> read_text(const sf::path& p, encoding enc) 
 
     // 目标为 UTF-8，从 actual_enc 转换
     if (actual_enc == encoding::utf8) {
-        return mylib::result<std::string, io_error>::success(std::string(raw));
+        return dswy::result<std::string, io_error>::success(std::string(raw));
     }
 
     return convert_encoding(raw, actual_enc, encoding::utf8);
 }
 
-mylib::result<void, io_error> write_text(
+dswy::result<void, io_error> write_text(
     const sf::path& p, std::string_view content, const write_options& opts) {
     std::string output;
 
@@ -730,7 +730,7 @@ mylib::result<void, io_error> write_text(
     } else {
         auto conv = convert_encoding(content, encoding::utf8, opts.enc);
         if (!conv.ok()) {
-            return mylib::result<void, io_error>::failure(
+            return dswy::result<void, io_error>::failure(
                 conv.error(), conv.message());
         }
         output = std::move(conv.value());

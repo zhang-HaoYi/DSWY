@@ -1,6 +1,6 @@
 #include "message/core/message_bus.h"
 
-namespace message::core {
+namespace MES::core {
 
 message_bus::message_bus()
     : message_bus(config{})
@@ -117,4 +117,4 @@ void message_bus::shutdown() {
     }
 }
 
-} // namespace message::core
+} // namespace MES::core

@@ -24,7 +24,7 @@ add_subdirectory(device)
 # 通用注册表子模块
 add_subdirectory(registry)
 
-mylib_add_library(
+dswy_add_library(
     NAME runtime
     SOURCES ${DSWY_RUNTIME_SOURCES}
     HEADERS

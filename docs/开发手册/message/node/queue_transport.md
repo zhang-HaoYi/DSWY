@@ -28,7 +28,7 @@
 #include "message/node/queue_transport.h"
 ```
 
-内部引入：`transport.h`、`../core/message_bus.h`（连带 message_queue/message_tree）与 `<string>/<functional>/<memory>/<unordered_map>/<mutex>`。实现另引 `intra_router.h`。链接 `mylib_message_node`。
+内部引入：`transport.h`、`../core/message_bus.h`（连带 message_queue/message_tree）与 `<string>/<functional>/<memory>/<unordered_map>/<mutex>`。实现另引 `intra_router.h`。链接 `dswy_message_node`。
 
 ## 3. 类型定义
 
@@ -39,7 +39,7 @@
 | 字段 | 类型 | 默认值 |
 |---|---|---|
 | `queue_capacity` | `size_t` | `100` |
-| `overflow` | `message::core::overflow_policy` | `drop_oldest` |
+| `overflow` | `MES::core::overflow_policy` | `drop_oldest` |
 
 构造时转成 `message_bus::config`（`consumer_mode` 固定 `single`）。
 
@@ -67,8 +67,8 @@ const char* get_type() const override;            // "queue_transport"
 
 // 专有
 void spin_once();
-message::core::message_bus& get_bus();
-std::shared_ptr<message::core::message_queue<std::string>> get_queue(const std::string& topic);
+MES::core::message_bus& get_bus();
+std::shared_ptr<MES::core::message_queue<std::string>> get_queue(const std::string& topic);
 size_t get_subscriber_count(const std::string& topic) const;
 ```
 
@@ -98,7 +98,7 @@ size_t get_subscriber_count(const std::string& topic) const;
 #include <iostream>
 
 int main() {
-    message::node::queue_transport t;                  // ① 默认 config
+    MES::node::queue_transport t;                  // ① 默认 config
     t.start();
     t.subscribe("q", [](const std::string& d) {
         std::cout << "async: " << d << "\n";           // ② 回调在 spin_once 时执行

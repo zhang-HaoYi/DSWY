@@ -25,7 +25,7 @@
 #include <vector>
 #include <functional>
 
-namespace message::node {
+namespace MES::node {
 
 /// 节点模式
 enum class node_mode {
@@ -329,4 +329,4 @@ private:
 
 #pragma warning(pop)
 
-} // namespace message::node
+} // namespace MES::node

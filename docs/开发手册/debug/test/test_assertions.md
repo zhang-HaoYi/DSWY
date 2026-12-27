@@ -48,7 +48,7 @@ test_assertions.h
 ├── <string> / <typeinfo> / <vector> → 字符串、异常类型名、failures 列表
 ```
 
-实现文件 `src/debug/test/test_macros.cpp` 另引入 `<debug/stacktrace.hpp>`、`<cmath>`、`<cstdlib>`、`<cstring>`、`<iostream>`、`<regex>`、`<sstream>`、`<typeinfo>`。链接目标 `mylib_debug_test`。
+实现文件 `src/debug/test/test_macros.cpp` 另引入 `<debug/stacktrace.hpp>`、`<cmath>`、`<cstdlib>`、`<cstring>`、`<iostream>`、`<regex>`、`<sstream>`、`<typeinfo>`。链接目标 `dswy_debug_test`。
 
 ## 3. 类型定义
 

@@ -13,7 +13,8 @@
  * - touch_sender：批级 ack 可靠性（重发 max_retries 次；手势中途失败强制抬起）、
  *   延迟采样（submit→ack 的 steady 采样，有界 vector）与计数。
  *
- * 约束：detail 头不加 DSWY_API、不 include process_pipe/thread_pool/memory_token；
+ * 约束：detail 符号跨 TU（含单测）使用，以 DSWY_API 导出（非对外承诺 API）；
+ *       不 include process_pipe/thread_pool/memory_token；
  *       真实 shell 只在 .cpp 里注入（touch_sender 用函数式 batch_runner，不新增虚基类）。
  */
 
@@ -111,20 +112,22 @@ using point_mapper = std::function<void(double logical_x, double logical_y, int&
 // ============================================================================
 
 /// 生成 sendevent <node> <type> <code> <value> 命令
-touch_command make_sendevent(const sendevent_geometry& geometry, int type, int code, int value);
+DSWY_API touch_command make_sendevent(const sendevent_geometry& geometry, int type, int code,
+                                      int value);
 
 /// DOWN 批次：SLOT=0、TRACKING_ID、POSITION_X、POSITION_Y、BTN_TOUCH=1、SYN_REPORT
-std::vector<touch_command> encode_down(const sendevent_geometry& geometry, int slot,
-                                       int tracking_id, int raw_x, int raw_y);
+DSWY_API std::vector<touch_command> encode_down(const sendevent_geometry& geometry, int slot,
+                                                int tracking_id, int raw_x, int raw_y);
 
 /// MOVE 批次：POSITION_X、POSITION_Y、SYN_REPORT
-std::vector<touch_command> encode_move(const sendevent_geometry& geometry, int raw_x, int raw_y);
+DSWY_API std::vector<touch_command> encode_move(const sendevent_geometry& geometry, int raw_x,
+                                                int raw_y);
 
 /// UP 批次：BTN_TOUCH=0、TRACKING_ID=-1、SYN_REPORT（强制抬起复用同一序列）
-std::vector<touch_command> encode_up(const sendevent_geometry& geometry);
+DSWY_API std::vector<touch_command> encode_up(const sendevent_geometry& geometry);
 
 /// 仅一条 SYN_REPORT（探针/无副作用写）
-std::vector<touch_command> encode_syn(const sendevent_geometry& geometry);
+DSWY_API std::vector<touch_command> encode_syn(const sendevent_geometry& geometry);
 
 /**
  * @brief MOVE 点合并
@@ -137,8 +140,8 @@ std::vector<touch_command> encode_syn(const sendevent_geometry& geometry);
  *          fill_missing_timestamps() 会把缺省时间戳补齐成单调序列，因此走公共 API
  *          （tap/swipe/perform）时总能得到可用的合并判定。
  */
-std::vector<touch_point> merge_move_points(const std::vector<touch_point>& moves, int window_ms,
-                                           std::size_t* dropped = nullptr);
+DSWY_API std::vector<touch_point> merge_move_points(const std::vector<touch_point>& moves,
+                                                    int window_ms, std::size_t* dropped = nullptr);
 
 /**
  * @brief 补齐手势缺省时间戳（down / moves / up_ts_us）
@@ -148,8 +151,8 @@ std::vector<touch_point> merge_move_points(const std::vector<touch_point>& moves
  *        保证不因缺省时间戳把轨迹点静默合并掉（窗口 <= 0 时用 1ms）
  * @details 只补齐 0 值；已有时间戳保持不变。
  */
-void fill_missing_timestamps(touch_input::gesture& gesture, std::uint64_t origin_us,
-                             int merge_window_ms);
+DSWY_API void fill_missing_timestamps(touch_input::gesture& gesture, std::uint64_t origin_us,
+                                      int merge_window_ms);
 
 /**
  * @brief 规划一个 sendevent 手势的批次序列
@@ -160,42 +163,44 @@ void fill_missing_timestamps(touch_input::gesture& gesture, std::uint64_t origin
  * @param mapper 逻辑→raw 映射（nullptr = 直接取整，供纯编码单测）
  * @return 批次序列（DOWN 批 + MOVE 批（≤ batch_max_points 点）+ UP 批）
  */
-encoded_gesture plan_sendevent_gesture(const sendevent_geometry& geometry, const touch_config& config,
-                                       int tracking_id, const touch_input::gesture& gesture,
-                                       const point_mapper& mapper);
+DSWY_API encoded_gesture plan_sendevent_gesture(const sendevent_geometry& geometry,
+                                                const touch_config& config, int tracking_id,
+                                                const touch_input::gesture& gesture,
+                                                const point_mapper& mapper);
 
 /**
  * @brief 把一批 sendevent 命令行折成一条 shell 命令（sh -c "<cmd1>; <cmd2>; ..."）
  * @details 设备侧仍是逐个 sendevent 进程，但只有一次 shell ack；命令行只由常量与整数
  *          组成（节点路径由 parse 得到并做白名单校验），不含调用方输入。
  */
-touch_command pack_sendevent_batch(const gesture_batch& batch);
+DSWY_API touch_command pack_sendevent_batch(const gesture_batch& batch);
 
 // ============================================================================
 // input 兜底编码（每次调用一个 Java 进程）
 // ============================================================================
 
 /// input tap x y（逻辑坐标）
-touch_command make_input_tap(int x, int y);
+DSWY_API touch_command make_input_tap(int x, int y);
 
 /// input swipe x1 y1 x2 y2 duration_ms（逻辑坐标）
-touch_command make_input_swipe(int x1, int y1, int x2, int y2, int duration_ms);
+DSWY_API touch_command make_input_swipe(int x1, int y1, int x2, int y2, int duration_ms);
 
 /// input motionevent <DOWN|MOVE|UP> x y（逻辑坐标）
-touch_command make_input_motionevent(const std::string& action, int x, int y);
+DSWY_API touch_command make_input_motionevent(const std::string& action, int x, int y);
 
 /// input 兜底的 tap 计划：一条 input tap（= 1 个 Java 进程）
-encoded_gesture plan_input_tap(int x, int y);
+DSWY_API encoded_gesture plan_input_tap(int x, int y);
 
 /// input 兜底的 swipe 计划：一条 input swipe（= 1 个 Java 进程）
-encoded_gesture plan_input_swipe(int x1, int y1, int x2, int y2, int duration_ms);
+DSWY_API encoded_gesture plan_input_swipe(int x1, int y1, int x2, int y2, int duration_ms);
 
 /**
  * @brief 规划一个 input 兜底自由手势（每批一条 input motionevent = 一次进程调用）
  * @details 仅用于 perform() 的自由轨迹（tap/swipe 各有单进程专线，见 plan_input_tap/swipe）；
  *          MOVE 点同样按合并窗口合并，减少 Java 进程启动次数；每批 point_count = 1。
  */
-encoded_gesture plan_input_gesture(const touch_config& config, const touch_input::gesture& gesture);
+DSWY_API encoded_gesture plan_input_gesture(const touch_config& config,
+                                            const touch_input::gesture& gesture);
 
 // ============================================================================
 // 探针与模式判定
@@ -236,7 +241,8 @@ struct adaptive_limits {
  * @return 生效参数：批大小使「批耗时 ≈ 0.6 × 超时」留 40% 余量；超时保证 ≥ 2 × 批耗时 + 200ms；
  *         强制抬起超时始终 ≥ 2000ms（安全动作不能因为激进超时而失败）。
  */
-adaptive_limits compute_adaptive_limits(const touch_config& config, std::uint64_t per_event_us);
+DSWY_API adaptive_limits compute_adaptive_limits(const touch_config& config,
+                                                 std::uint64_t per_event_us);
 
 /**
  * @brief 根据探针事实判定模式
@@ -244,8 +250,8 @@ adaptive_limits compute_adaptive_limits(const touch_config& config, std::uint64_
  * @param reason 输出降级原因（可为 nullptr）
  * @return 达标的全部条件是 sendevent，否则 input_events
  */
-touch_mode decide_touch_mode(const probe_facts& facts, const touch_config& config,
-                             std::string* reason);
+DSWY_API touch_mode decide_touch_mode(const probe_facts& facts, const touch_config& config,
+                                      std::string* reason);
 
 /// 探针依赖（全部可注入，离线单测无需设备）
 struct probe_deps {
@@ -265,16 +271,16 @@ struct probe_deps {
  * @param config 触控配置
  * @return 探针结果（mode = 判定结果）
  */
-probe_result run_probe(const probe_deps& deps, const touch_config& config);
+DSWY_API probe_result run_probe(const probe_deps& deps, const touch_config& config);
 
 /// 查询缓存的探针结果（按 serial；未缓存返回 false）
-bool lookup_probe_cache(const std::string& serial, probe_result& out);
+DSWY_API bool lookup_probe_cache(const std::string& serial, probe_result& out);
 
 /// 写入探针缓存（按 serial；serial 为空时不缓存）
-void store_probe_cache(const std::string& serial, const probe_result& result);
+DSWY_API void store_probe_cache(const std::string& serial, const probe_result& result);
 
 /// 清空探针缓存（serial 为空 = 全部）
-void clear_probe_cache(const std::string& serial = "");
+DSWY_API void clear_probe_cache(const std::string& serial = "");
 
 // ============================================================================
 // 统计与可靠发送
@@ -286,7 +292,7 @@ void clear_probe_cache(const std::string& serial = "");
  *          k_max_latency_samples 个样本；snapshot() 排序副本算 P50/P95/max。
  *          连续失败计数（成功一批即清零）用于运行时自动降级判据。
  */
-struct touch_metrics {
+struct DSWY_API touch_metrics {
     static constexpr std::size_t k_max_latency_samples = 4096; ///< 延迟样本上限
 
     mutable std::mutex mutex;              ///< 保护全部字段
@@ -336,16 +342,16 @@ struct touch_backend {
 using touch_backend_factory = std::function<adb_result<touch_backend>(const adb_config& adb)>;
 
 /// 真实后端（adb_transport + 持久 shell；shell 退出时自动重开一次）
-adb_result<touch_backend> make_real_touch_backend(const adb_config& adb);
+DSWY_API adb_result<touch_backend> make_real_touch_backend(const adb_config& adb);
 
 /// 设置测试用后端工厂（空 = 恢复真实实现；仅测试使用）
-void set_touch_backend_factory_for_testing(touch_backend_factory factory);
+DSWY_API void set_touch_backend_factory_for_testing(touch_backend_factory factory);
 
 /// 当前是否安装了测试后端工厂
-bool has_touch_backend_factory();
+DSWY_API bool has_touch_backend_factory();
 
 /// 取出当前测试后端工厂（未安装时返回空 function）
-touch_backend_factory get_touch_backend_factory();
+DSWY_API touch_backend_factory get_touch_backend_factory();
 
 /**
  * @brief 可靠发送器：按批下发 + ack 重试 + 手势中途失败强制抬起 + 延迟采样
@@ -358,7 +364,7 @@ touch_backend_factory get_touch_backend_factory();
  *            往往已经写入内核，只是 ack 没回来；
  *          - 成功批次的 submit→ack 时间写入 metrics（失败批不采样，避免把超时算进分布）。
  */
-class touch_sender {
+class DSWY_API touch_sender {
 public:
     struct options {
         touch_config config;                        ///< 触控配置（max_retries/ack_timeout_ms）

@@ -1,6 +1,6 @@
 /**
  * @file test_message_node.cpp
- * @brief message::node 单元测试 + 功能演示
+ * @brief MES::node 单元测试 + 功能演示
  * 
  * 测试覆盖：
  * 1. message_base 序列化/反序列化
@@ -27,7 +27,7 @@
 #include <vector>
 #include <string>
 
-using namespace message::node;
+using namespace MES::node;
 using json = nlohmann::json;
 
 static int g_passed = 0;
@@ -237,7 +237,7 @@ void test_queue_transport_overflow() {
     TEST("queue_transport 溢出策略") {
         queue_transport::config cfg;
         cfg.queue_capacity = 3;
-        cfg.overflow = message::core::overflow_policy::drop_oldest;
+        cfg.overflow = MES::core::overflow_policy::drop_oldest;
         auto transport = std::make_shared<queue_transport>(cfg);
         transport->start();
 
@@ -820,7 +820,7 @@ void test_publish_to_nodes() {
 
 void run_slave(const std::string& master_host, int master_port) {
     std::cout << "========================================" << std::endl;
-    std::cout << "  message::node 跨进程 Slave 模式" << std::endl;
+    std::cout << "  MES::node 跨进程 Slave 模式" << std::endl;
     std::cout << "  Master: " << master_host << ":" << master_port << std::endl;
     std::cout << "========================================" << std::endl;
 
@@ -984,7 +984,7 @@ int main(int argc, char* argv[]) {
     }
 
     std::cout << "========================================" << std::endl;
-    std::cout << "  message::node 单元测试" << std::endl;
+    std::cout << "  MES::node 单元测试" << std::endl;
     std::cout << "========================================" << std::endl;
 
     // 基础测试
@@ -1046,7 +1046,7 @@ int main(int argc, char* argv[]) {
 #include <iostream>
 
 int main() {
-    std::cout << "[SKIP] message::node 未启用（需要 httplib + nlohmann_json）" << std::endl;
+    std::cout << "[SKIP] MES::node 未启用（需要 httplib + nlohmann_json）" << std::endl;
     return 0;
 }
 

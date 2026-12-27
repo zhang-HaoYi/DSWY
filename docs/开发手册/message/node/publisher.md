@@ -76,7 +76,7 @@ operator bool() const;
 #include "message/node/node_handle.h"
 
 int main() {
-    auto node = message::node::node_handle::create("cam");   // ① 节点
+    auto node = MES::node::node_handle::create("cam");   // ① 节点
     auto pub = node->advertise<nlohmann::json>("/camera/image", 10);  // ② 创建
     if (pub) {                                                // ③ 有效性检查
         pub.publish({{"frame", 42}});

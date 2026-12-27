@@ -64,7 +64,7 @@ void clear();
 #include <iostream>
 
 int main() {
-    auto& r = message::node::intra_router::instance();   // ① 单例
+    auto& r = MES::node::intra_router::instance();   // ① 单例
     auto id = r.subscribe("a/+", [](const std::string& d) {
         std::cout << d << "\n";                          // ② 只拿 data
     });

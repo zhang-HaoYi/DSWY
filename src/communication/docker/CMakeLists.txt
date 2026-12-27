@@ -13,7 +13,7 @@ find_package(nlohmann_json QUIET)
 
 if(nlohmann_json_FOUND)
     set(DSWY_DOCKER_AVAILABLE TRUE)
-    mylib_add_library(
+    dswy_add_library(
         NAME docker
         SOURCES
             docker_ipc.cpp
@@ -25,7 +25,7 @@ if(nlohmann_json_FOUND)
 else()
     set(DSWY_DOCKER_AVAILABLE FALSE)
     message(STATUS "docker: 未找到 nlohmann_json，创建空目标保持构建兼容")
-    mylib_add_library(
+    dswy_add_library(
         NAME docker
         TYPE INTERFACE
         DEPENDS communication message

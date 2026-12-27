@@ -57,7 +57,7 @@ src/debug/stacktrace_win.cpp   → <windows.h>、CaptureStackBackTrace
 src/debug/stacktrace_posix.cpp → <execinfo.h>（backtrace）、<cstring>
 ```
 
-标准库依赖：`<vector>`、`<string>`、`<cstddef>`、`<cstdio>`、`<cstdarg>`、`<cstring>`。平台依赖：Windows 用 `kernel32` 的 `CaptureStackBackTrace` 与 `WriteFile`；Linux、macOS 用 `backtrace()`（`<execinfo.h>`，随 libc 提供）。链接目标 `mylib_debug`，POSIX 侧的 `dl` 由 `symbol_posix.cpp` 使用、CMake 统一链接。
+标准库依赖：`<vector>`、`<string>`、`<cstddef>`、`<cstdio>`、`<cstdarg>`、`<cstring>`。平台依赖：Windows 用 `kernel32` 的 `CaptureStackBackTrace` 与 `WriteFile`；Linux、macOS 用 `backtrace()`（`<execinfo.h>`，随 libc 提供）。链接目标 `dswy_debug`，POSIX 侧的 `dl` 由 `symbol_posix.cpp` 使用、CMake 统一链接。
 
 ## 3. 类型定义
 

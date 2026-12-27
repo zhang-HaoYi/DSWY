@@ -32,7 +32,7 @@
  * 
  * 使用示例：
  * @code
- * #include <mylib/python/uv.hpp>
+ * #include <communication/python/uv.hpp>
  * 
  * // 设置 uv 路径
  * python::set_uv_path("uv");  // 或 "uv.exe"

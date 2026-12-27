@@ -1,6 +1,6 @@
 # env 统一环境变量解析
 
-> 适用范围：`include/debug/env.hpp`（header-only，零链接依赖）。职责：收编 rhi 侧四份布尔解析、vk 原始值读取、runtime 归一化读取六份平行实现，向全仓提供唯一 env 解析入口 `mylib::debug::env_on`。交叉链接：[README.md](./README.md)、[debug.md](./debug.md)、[rhi/debug 统一映射表](../rhi/debug/README.md)。路径自仓库根相对。
+> 适用范围：`include/debug/env.hpp`（header-only，零链接依赖）。职责：收编 rhi 侧四份布尔解析、vk 原始值读取、runtime 归一化读取六份平行实现，向全仓提供唯一 env 解析入口 `dswy::debug::env_on`（`mylib::debug` 旧命名空间由别名区转发）。交叉链接：[README.md](./README.md)、[debug.md](./debug.md)、[rhi/debug 统一映射表](../rhi/debug/README.md)。路径自仓库根相对。
 
 目录
 
@@ -18,9 +18,9 @@
 
 | 旧实现（已移除） | 所在位置 | 收敛后调用 |
 |---|---|---|
-| rhi 侧四份布尔解析 | compute_shader.h / dx12_command.h / gl_command.h / fp16_env.h | `mylib::debug::env_on(name)` |
-| vk 原始值读取 | vulkan/vk_utils.h | `mylib::debug::env_on(name, out)` |
-| runtime 归一化读取 | src/runtime/thread_pool.cpp | `mylib::debug::env_canonical(name)` |
+| rhi 侧四份布尔解析 | compute_shader.h / dx12_command.h / gl_command.h / fp16_env.h | `dswy::debug::env_on(name)` |
+| vk 原始值读取 | vulkan/vk_utils.h | `dswy::debug::env_on(name, out)` |
+| runtime 归一化读取 | src/runtime/thread_pool.cpp | `dswy::debug::env_canonical(name)` |
 
 ## 2 引入方式与依赖
 
@@ -73,9 +73,9 @@
 #include <debug/env.hpp>
 #include <string>
 
-bool legacy = mylib::debug::env_on("RHI_FP16_LEGACY_FP32");
+bool legacy = dswy::debug::env_on("RHI_FP16_LEGACY_FP32");
 std::string layer_path;
-if (mylib::debug::env_on("VK_LAYER_PATH", layer_path)) {
+if (dswy::debug::env_on("VK_LAYER_PATH", layer_path)) {
     // 使用原始路径值
 }
 ```

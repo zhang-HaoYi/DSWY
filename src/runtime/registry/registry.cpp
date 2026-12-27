@@ -1,7 +1,7 @@
 // registry.cpp - runtime/registry 翻译单元实现占位
 //
 // registry 以 header-only 形式提供（inline 函数/变量），本源文件仅为
-// 保证编译库目标存在（mylib_add_library 对纯 INTERFACE 库的链接兼容性），
+// 保证编译库目标存在（dswy_add_library 对纯 INTERFACE 库的链接兼容性），
 // 不引入任何运行时符号。
 
 #include "runtime/registry/registry.hpp"

@@ -1,7 +1,7 @@
 # communication / adb detail/nal 开发手册
 
 > 模块文件：声明 `include/communication/adb/detail/nal.hpp`，实现 `src/communication/adb/detail/nal.cpp`
-> 命名空间：`comm::adb::detail`（不导出）
+> 命名空间：`comm::adb::detail`（detail 符号跨 TU/单测使用，以 `DSWY_API` 导出，非对外承诺 API）
 > 职责：H.264/H.265 Annex-B 起始码切分与 NAL 类型判定（只切分分类，不解码）。
 > 交叉：被 [screenrecord_backend.md](./screenrecord_backend.md)/[envelope.md](./envelope.md) 用于 H.26x 码流成帧；编解码 [envelope.md](./envelope.md)。
 

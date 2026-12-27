@@ -26,12 +26,7 @@
   #include <unistd.h>
 #endif
 
-// STANDARDS §1.4/§7：message::node 视为笔误，本 TU 统一以 MES::node 称呼。
-// 头文件仍声明历史命名空间 message::node，用嵌套命名空间别名映射到同一实体，
-// 不改变未触碰头文件与其他 TU 的符号（§0 渐进整改，不扩大违规面）。
-namespace MES { namespace node = message::node; }
-
-namespace message::node {
+namespace MES::node {
 
 namespace {
 
@@ -720,4 +715,4 @@ void udp_mcast_transport::set_tx_fault(double drop_rate, bool reorder) {
     impl_->fault_reorder = reorder;
 }
 
-} // namespace message::node (MES::node alias in this TU)
+} // namespace MES::node

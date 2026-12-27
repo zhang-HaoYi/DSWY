@@ -7,6 +7,35 @@
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
 
+## [Unreleased] - 2026-12-27（DSWY专项 基础组件收尾：12 模块对齐复核、中央 CMake 入口翻转、全库构建与审查闭环）
+
+> 用户原话：「DSWY专项 基础组件 收尾」「背景：库从My_lib改名为DSWY，正在逐步迁移变量名称。任务范围：debug、runtime、id、file、message、network、mylib、parser、config、module_loader、thread、communication 模块与散落在 include 目录的 hpp 与 h 文件。注意：上述模块已完成迁移，任务是在做一次检查与后续对齐」「每个模块一个子代理完成工作，完成后派子代理针对性审查」；口径裁定三项：CMake 辅助函数 `dswy_*` 为主名（`mylib_*` 转发兼容）、C++ 命名空间正文迁 `dswy::`（别名区保留 `mylib::` 转发）、根 CMake 选项 `DSWY_*` 为主入口（未给时回退 `MYLIB_*`）。版本未升号（仍 1.14.35）。
+
+### ➕ Added
+- **根头规范迁址**：新建 `include/dswy/result.hpp`（`dswy::result` / `dswy::error_code` 规范定义，含 `success==0` 静态断言），`include/mylib/result.hpp` 改为相对路径转发头；`include/version.hpp` 修正 `using` 顺序并加版本一致性断言；`include/config/config_error.hpp` 新增 `to_dswy_error`（`to_mylib_error` 别名区转发）。
+- **message 命名空间规范**：`message::node/message::core` → `MES::node/MES::core`，新建 `include/message/message_compat.h` 再导出；`typed_payload.h` 保留 `message::node` 特化定义并在文末再导出 7 个公开名。
+- **mylib 模块测试**：新建 `tests/mylib/test_mylib.cpp` + `CMakeLists.txt`（`test_mylib` 兼聚合目标，输出 `build/tests/<配置>/mylib`），覆盖 `dswy::result` 与 `mylib::` 兼容别名；`tests/CMakeLists.txt` 登记 `add_subdirectory(mylib)`。
+- **调试/诊断键补齐**：`debug_config.hpp` 与 `DSWYDebugConfig.cmake` 补登记 `DSWY_PIPE_TRACE`、`DSWY_ADB_PATH`、`DSWY_GIT_PATH`、`DSWY_FFMPEG_PATH`、`DSWY_WHISPER_*`、`DSWY_ADB_FAKE_*`（含 `CONNECT_MARKER`）、`DSWY_ADB_TEST_DEVICE` 等 20+ 键及 `MYLIB_*` 别名区回写；`dswy::debug::env_on` / `env_canonical` 为全部模块统一入口。
+
+### 🔧 Changed
+- **中央 CMake 翻转（用户裁定）**：`cmake/Variables.cmake`、`ModuleHelpers.cmake`、`Logging.cmake`、`Platform.cmake`、`DependencyManager.cmake`、`DSWYDebugConfig.cmake`、根 `CMakeLists.txt`、`src/CMakeLists.txt`、`CMakePresets.json` 以 `DSWY_*`/`dswy_*` 为规范主入口；未给 `DSWY_*` 时回退同名 `MYLIB_*`，别名区回写全部 `MYLIB_*` 与 `mylib_*` 函数转发；`dswy_find_quickjs_ng` 防重入改用 GLOBAL 属性并 PARENT_SCOPE 回传结果；`DSWY_ASAN_ACTIVE` 恒真缺陷修复；`DSWY_CONFIGURED_MODULES_COUNT` 与 `MYLIB_CONFIGURED_MODULES_COUNT` 同步更新；`DSWY_PARSER_JS_ENABLED` 求值移至归一化之后；`VCPKG_ROOT` 别名优先级纠正为 DSWY 优先。
+- **12 模块逐项对齐**：debug/runtime/id/file/message/network/parser/config/communication 各由独立子代理复核整改（CMake 变量、文件编排三段结构、正文 `dswy::`/`MES::`、`DSWY_API` 补齐、环境键统一 `DSWY_*`、手册与 README 目标名订正）；thread 3 转发头确认合规；module_loader 确认已彻底删除（同步清除 office 残留引用）；`DSWY_PLATFORM_*` 编译定义与 `config.hpp` 平台宏加 `#ifndef` 防重定义；parser 命名空间遮蔽隐患（`parser::dswy` 下未限定 `dswy::`）统一改 `::dswy::`；`include/UI/Window/window_id.h` 补 `DSWY_API`；id/file/message 等模块文档与 README 目标名、库类型描述统一；ADB 设备侧临时文件名 `mylib_ui.xml` → `dswy_ui.xml`（同步测试与手册）。
+- **测试与手册**：`tests/CMakeLists.txt` 增 `dswy_add_simple_test` 规范名（`mylib_add_simple_test` 别名转发）；`test_message_comprehensive` 单独设 `TIMEOUT 480`（含设计内 60+300s 长时用例，LABELS long）；parser 测试聚合列表别名回写位置收口；腐化/无断言测试清理（runtime `test_thread`/`test_thread_pool`、communication `test_python`/`test_ffmpeg`/`test_ffmpeg_error`/`test_whisper`）；`tests/runtime/test_thread_pool_lightweight.cpp` 增含 `thread/thread.hpp` 以覆盖旧转发头组合；README 与全部受影响开发手册目标/变量/环境键改 `DSWY_*`/`dswy_*` 主名。
+
+### 🗑️ Removed
+- **死文件与残留**：删除未使用的 `cmake/MylibUtils.cmake`；清除 `cmake/Variables.cmake`/根 `CMakeLists.txt`/`cmake/InstallRules.cmake`/`cmake/mylib-config.cmake.in` 中对已不存在的 `office` 模块的引用（`DSWY_MODULES_BUSINESS` 清空）。
+
+### 📊 验证
+- 12 组实现子代理 + 9 组针对性子代理审查：7 组 PASS（config/mylib/communication/thread/module_loader 及前序 debug/runtime/id/file/message/network/parser 建议项择优闭合），中央审查 FAIL 项（ASAN 恒真、quickjs TARGETS 遮蔽、PROBED 缓存持久化）全部修复。
+- `cmake -B build -S .` exit 0；`cmake --build build --config Release --parallel 4 --target test_parser test_communication test_debug test_runtime test_id test_mylib test_config test_message dswy` exit 0（0 error）；全库伞状目标 `dswy`（含 AI/CV/rhi/UI/engine 等范围外模块）构建成功产出 `build/Release/dswy.lib`。
+- 范围内 CTest：42/42 通过（网络/配置/解析/通信/消息/调试/运行时/标识/文件/mylib 聚合与单测）；`test_message_comprehensive` 属设计内长时用例（手动 `--timeout 90` 下超时，已配 TIMEOUT 480 不阻断）。范围外 4 项 `Not Run`（`test_network_minimal`、`test_config_parser`、`test_network_builder`、`test_network_integration` 属 AI 模块，非本轮目标未构建）。
+
+### 📌 挂账 / 注意
+- parser `dswy_find_quickjs_ng` 链接仍依赖既有 `qjs` 目标手工链接路径（历史逻辑未改）；本次构建 `DSWY_PARSER_ENABLE_JS=OFF`，JS 路径仅静态核验未实编译。
+- 历史文档残留（`STANDARDS.md:83` module_loader 行、`examples/云杼` 旧文、`include/message/README` 旧死链、network 手册存量接口条目）属范围外/历史记录，未改。
+
+---
+
 ## [Unreleased] - 2026-12-27（DSWY专项 基础组件二期：七模块 + 根头迁移、一期目标方向返工）
 
 > 用户原话：「DSWY专项 基础组件二期」「背景：库从My_lib改名为DSWY，正在在逐步迁移变量名称。任务范围：network模块，mylib模块 parser模块，config模块，module_loader模块，thread模块，communication模块与散落在include目录的hpp与h文件」「每个模块一个子代理完成工作，完成后派子代理针对性审查」「注意事项：这些模块中部分为原兼容映射文档，本次迁移删除，有几个模块无人使用，同样删除即可」「mylib_network？这些应该改为dswy_network啊。」「那是与第一阶段相反的方向？行吧，你顺手做一下第一阶段的返工，dswy/DSWY为主名，mylib/MYLIB为别名。」「我允许并行啊，这次任务不属于长程任务。」版本未升号（仍 1.14.35）。

@@ -48,6 +48,7 @@ dswy 子分支负责把协议 §5 的各张表落地为 C++ 结构，并提供�
 | src/parser/dswy/dswy_flags.cpp | 翻转工具实现 |
 | src/parser/CMakeLists.txt | 源文件与头文件列表已登记 |
 | tests/parser/test_dswy.cpp | 单元测试，CTest 目标 test_dswy |
+| tests/parser/test_dswy_chili_dataset.cpp（由 tests/parser/CMakeLists.txt 登记） | 辣椒苗数据集协议校验回归（V5-V8），CTest 目标 test_dswy_chili_dataset（缺数据集时 SKIP_RETURN_CODE 77） |
 
 ## 3. 最小开始
 
@@ -88,7 +89,7 @@ int main() {
 |---|---|
 | 命名空间 | parser::dswy（parser 主分支下的 dswy 子分支） |
 | 命名 | 类型大驼峰，成员与函数蛇形，成员带尾下划线，常量 k 前缀 |
-| 错误 | 读写使用 mylib::result<T, dswy_error>；校验使用 validation_report |
+| 错误 | 读写使用 dswy::result<T, dswy_error>；校验使用 validation_report |
 | 协议标识 | info.protocol 恒为 DSWY_data_json，info.protocol_version 当前为 1.0 |
 | v 口径 | 0=不存在、1=遮挡、2=准确，与官方 COCO 可见性一致 |
 | 注释 | 不含反引号、加粗标记、代码围栏与表情符号 |

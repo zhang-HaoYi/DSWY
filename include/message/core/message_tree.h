@@ -14,8 +14,9 @@
 #include <shared_mutex>
 #include <cstdint>
 #include "../../config.hpp"
+#include "../message_compat.h"
 
-namespace message::core {
+namespace MES::core {
 
 /**
  * @brief 层级 topic 路由树
@@ -104,4 +105,4 @@ private:
     bool remove_id(trie_node* node, uint64_t id);
 };
 
-} // namespace message::core
+} // namespace MES::core

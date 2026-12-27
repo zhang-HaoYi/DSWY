@@ -54,7 +54,7 @@
 namespace runtime {
 
 /// 定时器统计快照
-struct periodic_timer_stats {
+struct DSWY_API periodic_timer_stats {
     std::uint64_t trigger_count = 0;   ///< 已执行回调次数
     std::uint64_t skipped_ticks = 0;   ///< 因回调超时被跳过的节拍
     std::uint64_t late_ticks = 0;      ///< 落后目标时刻超过半周期的次数

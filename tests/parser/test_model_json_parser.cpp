@@ -19,7 +19,7 @@ protected:
     std::filesystem::path test_dir_;
 
     void set_up() override {
-        test_dir_ = std::filesystem::temp_directory_path() / "model_json_parser_test";
+        test_dir_ = std::filesystem::temp_directory_path() / "dswy_model_json_parser_test";
         std::error_code ec;
         std::filesystem::create_directories(test_dir_, ec);
     }

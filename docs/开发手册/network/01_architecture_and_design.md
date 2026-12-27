@@ -174,18 +174,20 @@ http_connection_pool
 # src/network/CMakeLists.txt（三段结构：声明区 -> 兼容区 -> 合规区）
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/DSWYDebugConfig.cmake")
 
-mylib_add_library(
+dswy_add_library(
     NAME network
     SOURCES ${DSWY_NETWORK_SOURCES}
     DEPENDS message runtime communication
 )
 
-# 兼容区：mylib_network 为 dswy_network 的 ALIAS，回写 MYLIB_* 旧入口
-add_library(mylib_network ALIAS dswy_network)
+# 兼容区：dswy_add_library 内部建立 mylib_network（dswy_network 的 ALIAS），
+# 并在此回写 MYLIB_* 旧入口
+set(MYLIB_NETWORK_SSL_ENABLED "${DSWY_SSL_ENABLED}")
+set(MYLIB_SSL_ENABLED "${DSWY_SSL_ENABLED}")
 
-# 合规区：真实目标名即 dswy_network
+# 合规区：真实目标名即 dswy_network，SSL 条件使用规范变量 DSWY_SSL_ENABLED
 set(_DSWY_NETWORK_REAL_TARGET dswy_network)
-if(DSWY_NETWORK_SSL_ENABLED)
+if(DSWY_SSL_ENABLED)
     target_link_libraries(${_DSWY_NETWORK_REAL_TARGET}
         PUBLIC OpenSSL::SSL OpenSSL::Crypto)
     target_compile_definitions(${_DSWY_NETWORK_REAL_TARGET}
@@ -196,4 +198,4 @@ if(WIN32)
 endif()
 ```
 
-实际构建目标为 dswy_network，mylib_network 为其 ALIAS；调试与条件变量由 cmake/DSWYDebugConfig.cmake 统一调控。测试总编译目标 test_network 聚合 tests/network 下全部 5 个单测，输出至 build/tests/<Release|Debug>/network/<目标名>.exe。
+实际构建目标为 dswy_network，mylib_network 为其 ALIAS；SSL 条件与调试变量由 cmake/DSWYDebugConfig.cmake 统一调控。测试总编译目标 test_network 聚合 tests/network 下全部 5 个单测，输出至 build/tests/<Release|Debug>/network/<目标名>.exe。

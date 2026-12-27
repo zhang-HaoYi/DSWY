@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <mutex>
 
-namespace message::node {
+namespace MES::node {
 
 /**
  * @brief 队列传输层实现
@@ -32,8 +32,8 @@ class DSWY_API queue_transport : public transport {
 public:
     struct config {
         size_t queue_capacity = 100;
-        message::core::overflow_policy overflow =
-            message::core::overflow_policy::drop_oldest;
+        MES::core::overflow_policy overflow =
+            MES::core::overflow_policy::drop_oldest;
     };
 
     explicit queue_transport(config cfg = {});
@@ -73,12 +73,12 @@ public:
     /**
      * @brief 获取内部 message_bus（供高级用法）
      */
-    message::core::message_bus& get_bus();
+    MES::core::message_bus& get_bus();
 
     /**
      * @brief 获取指定 topic 的队列（拉取模式）
      */
-    std::shared_ptr<message::core::message_queue<std::string>> get_queue(
+    std::shared_ptr<MES::core::message_queue<std::string>> get_queue(
         const std::string& topic);
 
     /**
@@ -87,7 +87,7 @@ public:
     size_t get_subscriber_count(const std::string& topic) const;
 
 private:
-    std::unique_ptr<message::core::message_bus> bus_;
+    std::unique_ptr<MES::core::message_bus> bus_;
     std::atomic<bool> running_{false};
 
     mutable std::mutex sub_mtx_;
@@ -101,4 +101,4 @@ private:
         std::function<std::string(const std::string&)>> services_;
 };
 
-} // namespace message::node
+} // namespace MES::node

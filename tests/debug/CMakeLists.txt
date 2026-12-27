@@ -23,20 +23,20 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/debug")
 # ------------------------------------------------------------------------------
 # 测试目标（每个 test_*.cpp 一个目标并注册 CTest，STANDARDS §4.5）
 # 框架自身样例：断言 / 夹具 / 异常 / 死亡测试（迁移自 tests/misc/）
-mylib_add_simple_test(test_debug_test_sample debug_test)
+dswy_add_simple_test(test_debug_test_sample debug_test)
 
 # debug 核心设施行为测试：断言钩子 / 调用栈捕获 / 符号解析
-mylib_add_simple_test(test_assert debug_test)
-mylib_add_simple_test(test_stacktrace debug_test)
-mylib_add_simple_test(test_symbol debug_test)
-mylib_add_simple_test(test_env_primitives debug_test)
-mylib_add_simple_test(test_crash_context debug_test)
+dswy_add_simple_test(test_assert debug_test)
+dswy_add_simple_test(test_stacktrace debug_test)
+dswy_add_simple_test(test_symbol debug_test)
+dswy_add_simple_test(test_env_primitives debug_test)
+dswy_add_simple_test(test_crash_context debug_test)
 
 # T4 两层同开不变量：三宏相等 + 分配点/发生点栈证据 + profile 产出（rhi 与 NN 双侧）
-mylib_add_simple_test(test_joint_debug_layer rhi debug_test ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network)
+dswy_add_simple_test(test_joint_debug_layer rhi debug_test ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network)
 
 # T6 ASAN 自拉起管道：指令解析与报告检测两态可执行，ProcessPipe 自拉起仅开态运行
-mylib_add_simple_test(test_asan_pipeline debug_test)
+dswy_add_simple_test(test_asan_pipeline debug_test)
 if(TARGET dswy_debug_test_asan)
     add_test(NAME test_asan_pipeline_injected
              COMMAND test_asan_pipeline --debug_filter=asan_pipeline.injected_fault_detection)

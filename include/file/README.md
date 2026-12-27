@@ -7,7 +7,7 @@ file 模块提供跨平台的文件与路径操作功能，包括多编码文件
 ### 主要功能
 
 - **文件读取**：支持 GBK、UTF-8、UTF-16 LE 编码自动转换（仅 Windows 平台）
-- **目录创建**：支持递归创建父目录，返回 `mylib::result` 错误处理
+- **目录创建**：支持递归创建父目录，返回 `dswy::result` 错误处理
 - **目录遍历**：单层/递归遍历，返回 `dir_entry` 结构体列表（含大小、时间戳等元信息）
 - **文件搜索**：按文件名模式、扩展名、大小范围等条件搜索，支持通配符与大小写忽略
 - **路径工具**：获取当前工作路径、可执行文件路径
@@ -103,9 +103,9 @@ file::where_options::make("*", {"h","cpp"}, 0, 10000, true, false);  // 完整�
 
 | 函数 | 返回类型 | 说明 |
 |------|----------|------|
-| `mkdir(path, create_parents)` | `mylib::result<void, mkdir_error>` | 创建目录，`create_parents` 默认 `false` |
+| `mkdir(path, create_parents)` | `dswy::result<void, mkdir_error>` | 创建目录，`create_parents` 默认 `false` |
 | `dir(dir_path, recursive)` | `std::vector<dir_entry>` | 遍历目录，`recursive` 默认 `false` |
-| `where(name_pattern, search_path, options)` | `mylib::result<std::vector<sf::path>, where_error>` | 文件搜索 |
+| `where(name_pattern, search_path, options)` | `dswy::result<std::vector<sf::path>, where_error>` | 文件搜索 |
 | `get_current_path()` | `sf::path` | 获取当前工作目录 |
 | `get_executable_path()` | `sf::path` | 获取可执行文件路径 |
 
@@ -260,7 +260,7 @@ int main() {
 file 模块
 ├── config.hpp             # DSWY_API 宏
 ├── message/print.hpp      # 日志输出（print()）
-├── mylib/result.hpp       # mylib::result<T, E> 统一错误处理
+├── dswy/result.hpp        # dswy::result<T, E> 统一错误处理
 └── 标准库
     ├── <filesystem>       # 文件系统操作
     ├── <string>           # 字符串处理
@@ -289,7 +289,7 @@ target_link_libraries(your_target PRIVATE dswy_file)
 
 ## 错误处理
 
-file 模块使用项目统一错误处理机制 `mylib::result<T, E>`。
+file 模块使用项目统一错误处理机制 `dswy::result<T, E>`。
 
 | 函数 | 返回类型 | 成功时 | 失败时 |
 |------|----------|--------|--------|
@@ -319,7 +319,7 @@ file 模块使用项目统一错误处理机制 `mylib::result<T, E>`。
 
 ### ADL 错误描述
 
-`mkdir_error` 和 `where_error` 均提供 `error_message()` 自由函数（通过 ADL 发现），供 `mylib::result::error_string()` 内部调用。同时保留 `mkdir_error_to_string` / `where_error_to_string` 旧函数供兼容，建议新代码统一使用 `result.error_string()`。
+`mkdir_error` 和 `where_error` 均提供 `error_message()` 自由函数（通过 ADL 发现），供 `dswy::result::error_string()` 内部调用。同时保留 `mkdir_error_to_string` / `where_error_to_string` 旧函数供兼容，建议新代码统一使用 `result.error_string()`。
 
 ---
 

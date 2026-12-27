@@ -28,9 +28,9 @@
 #include "message/node/node_handle.h"
 ```
 
-内部引入：`message_base.h`、`transport.h`、`publisher.h`、`subscriber.h`、`typed_payload.h`、`typed_endpoint.h`、`service_server.h`、`service_client.h`；`DSWY_NODE_ENABLED` 时先引 `network/core/multicast_discovery.hpp`（**必须在 windows.h 之前**）。实现另引 `intra_process_transport.h`、`queue_transport.h`，条件引 `http_transport.h`、`udp_mcast_transport.h`。链接 `mylib_message_node`。
+内部引入：`message_base.h`、`transport.h`、`publisher.h`、`subscriber.h`、`typed_payload.h`、`typed_endpoint.h`、`service_server.h`、`service_client.h`；`DSWY_NODE_ENABLED` 时先引 `network/core/multicast_discovery.hpp`（**必须在 windows.h 之前**）。实现另引 `intra_process_transport.h`、`queue_transport.h`，条件引 `http_transport.h`、`udp_mcast_transport.h`。链接 `dswy_message_node`。
 
-条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范别名为 dswy_message_node。
+条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范名为 dswy_message_node（mylib_message_node 为兼容别名）。
 
 ## 3. 类型定义
 
@@ -158,7 +158,7 @@ std::shared_ptr<transport> get_mcast_transport() const;
 
 int main() {
     // ① 同进程 sync 节点 + 命名空间
-    auto node = message::node::node_handle::create("demo");
+    auto node = MES::node::node_handle::create("demo");
     node->set_namespace("/robot1");
 
     // ② 订阅与发布（名称自动加前缀 → /robot1/cmd）
@@ -179,4 +179,4 @@ int main() {
 ## 7. 常见问题
 
 **`create(name, host, port)` 没有跨进程能力？**
-结论：检查是否链接 `mylib_message_node`（定义 `DSWY_NODE_ENABLED`）；该宏缺失时工厂方法会走 `#else` 分支退化为同进程模式，host/port 被 `(void)` 忽略（见 §4.1 表）。
+结论：检查是否链接 `dswy_message_node`（定义 `DSWY_NODE_ENABLED`）；该宏缺失时工厂方法会走 `#else` 分支退化为同进程模式，host/port 被 `(void)` 忽略（见 §4.1 表）。

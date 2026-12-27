@@ -25,7 +25,7 @@
 | `command_builder` | `detail/docker_command_builder.hpp` | 命令字符串构造 + 转义 |
 
 设计要点（与实现一致）：
-1. **统一返回 `docker_result<T>`**：所有公共方法返回 `mylib::result<T, docker_error>`。
+1. **统一返回 `docker_result<T>`**：所有公共方法返回 `dswy::result<T, docker_error>`。
 2. **平台分野**：Linux 下 `popen` 真实执行；**Windows 下 `transport_->execute/execute_raw/execute_request` 全部返回 `unsupported_platform`**（空桩），即 Windows 调任何执行类 API 都会失败。
 3. **命令安全前置**：透传/构造命令在 `execute_raw` 内做"单 docker 字段 + 危险字符 + sudo 白名单"校验。
 

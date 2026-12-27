@@ -46,7 +46,7 @@ test_case.h
 └── <vector>  → std::vector<test_info>
 ```
 
-实现文件 `src/debug/test/test_registry.cpp` 只引入 `<debug/test/test_case.h>`。链接目标 `mylib_debug_test`。
+实现文件 `src/debug/test/test_registry.cpp` 只引入 `<debug/test/test_case.h>`。链接目标 `dswy_debug_test`。
 
 ## 3. 类型定义
 

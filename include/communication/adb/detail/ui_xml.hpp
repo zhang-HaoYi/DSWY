@@ -22,7 +22,8 @@
  * SurfaceOrientation，退路 wm size + dumpsys window displays 的 cur=WxH），
  * 因此 UI 层的 rotation 与触控层口径一致。
  *
- * 约束：detail 头不加 DSWY_API、不 include process_pipe/thread_pool/memory_token；
+ * 约束：detail 符号跨 TU（含单测）使用，以 DSWY_API 导出（非对外承诺 API）；
+ *       不 include process_pipe/thread_pool/memory_token；
  *       设备访问经可注入的 ui_device_io（函数式），采集/解析可完全离线单测。
  */
 
@@ -84,7 +85,7 @@ struct xml_parse_options {
 /**
  * @brief 解析错误（带定位）
  */
-struct xml_parse_error {
+struct DSWY_API xml_parse_error {
     std::string message;   ///< 中文原因（不含定位前缀）
     int line = 0;          ///< 1 基行号（0 = 未知）
     int column = 0;        ///< 1 基列号（0 = 未知）
@@ -106,8 +107,8 @@ struct xml_parse_error {
  * 输入为空/超限、找不到根元素、根未闭合、标签不匹配、注释/CDATA 未闭合、
  * 属性缺 '=' 或缺引号、非法/未知实体、节点数或深度超限。
  */
-bool parse_xml(std::string_view xml, const xml_parse_options& options, xml_element& root,
-               xml_parse_error& error);
+DSWY_API bool parse_xml(std::string_view xml, const xml_parse_options& options,
+                        xml_element& root, xml_parse_error& error);
 
 /**
  * @brief 节点树统计
@@ -123,7 +124,7 @@ struct ui_tree_stat {
  * @param stat 输出统计（节点数含根、最大深度；失败时也写入已处理部分）
  * @return 节点树；bounds 属性非法时返回 parse_error（message 含节点与原始值）
  */
-adb_result<ui_node> build_ui_tree(const xml_element& root, ui_tree_stat& stat);
+DSWY_API adb_result<ui_node> build_ui_tree(const xml_element& root, ui_tree_stat& stat);
 
 /**
  * @brief 解析 bounds 文本（严格：[x1,y1][x2,y2]，允许空白与负号）
@@ -131,7 +132,7 @@ adb_result<ui_node> build_ui_tree(const xml_element& root, ui_tree_stat& stat);
  * @param left,top,right,bottom 输出
  * @return 完全匹配时 true；多余字符/缺括号/非整数返回 false
  */
-bool decode_bounds(std::string_view text, int& left, int& top, int& right, int& bottom);
+DSWY_API bool decode_bounds(std::string_view text, int& left, int& top, int& right, int& bottom);
 
 /**
  * @brief 归一 <hierarchy rotation="N"> 的 N
@@ -140,13 +141,13 @@ bool decode_bounds(std::string_view text, int& left, int& top, int& right, int& 
  * @param value 属性原文（可含空白）
  * @return 0/90/180/270 或 -1（缺失/非法）
  */
-int rotation_from_hierarchy_value(std::string_view value);
+DSWY_API int rotation_from_hierarchy_value(std::string_view value);
 
 /**
  * @brief 从元素树取 rotation（读根元素的 rotation 属性）
  * @return 0/90/180/270 或 -1（缺失/非法）
  */
-int rotation_from_hierarchy(const xml_element& root);
+DSWY_API int rotation_from_hierarchy(const xml_element& root);
 
 // ============================================================================
 // 采集层（可注入设备执行面）
@@ -184,22 +185,22 @@ struct ui_device_io {
 using ui_device_factory = std::function<adb_result<ui_device_io>(const adb_config& adb)>;
 
 /// 真实执行面（adb_transport；adb 路径/serial 解析失败返回对应 adb_error）
-adb_result<ui_device_io> make_real_ui_device(const adb_config& adb);
+DSWY_API adb_result<ui_device_io> make_real_ui_device(const adb_config& adb);
 
 /// 设置测试用执行面工厂（空 = 恢复真实实现；仅测试使用）
-void set_ui_device_factory_for_testing(ui_device_factory factory);
+DSWY_API void set_ui_device_factory_for_testing(ui_device_factory factory);
 
 /// 当前是否安装了测试执行面工厂
-bool has_ui_device_factory();
+DSWY_API bool has_ui_device_factory();
 
 /// 取出当前执行面工厂（未安装时返回空 function）
-ui_device_factory get_ui_device_factory();
+DSWY_API ui_device_factory get_ui_device_factory();
 
 /**
  * @brief 采集选项
  */
 struct ui_capture_options {
-    std::string device_tmp_path = "/data/local/tmp/mylib_ui.xml"; ///< 设备侧临时文件
+    std::string device_tmp_path = "/data/local/tmp/dswy_ui.xml"; ///< 设备侧临时文件
     int timeout_ms = 8000;        ///< 每条设备命令预算（毫秒）
     int retries = 1;              ///< 失败后的重试次数（0 = 不重试）
     int retry_delay_ms = 200;     ///< 重试间隔（毫秒；测试可设 0）
@@ -239,8 +240,9 @@ struct ui_capture_report {
  * 关键行为：uiautomator dump 非零退出（参考模拟器 segfault = 139）不直接判失败，
  * 仍 cat 设备文件；只有内容不可用才失败。设备临时文件在每次尝试后都会尝试清理。
  */
-adb_result<std::string> capture_ui_xml(const ui_device_io& io, const ui_capture_options& options,
-                                       ui_capture_report& report);
+DSWY_API adb_result<std::string> capture_ui_xml(const ui_device_io& io,
+                                                const ui_capture_options& options,
+                                                ui_capture_report& report);
 
 // ============================================================================
 // rotation 探测（与 T4 touch_device 同口径）
@@ -253,6 +255,6 @@ adb_result<std::string> capture_ui_xml(const ui_device_io& io, const ui_capture_
  * @param source 输出来源（dumpsys input / dumpsys window displays；失败时为空）
  * @return 0/90/180/270；取不到返回 -1（调用方退到 hierarchy/0）
  */
-int probe_device_rotation(const ui_device_io& io, int timeout_ms, std::string& source);
+DSWY_API int probe_device_rotation(const ui_device_io& io, int timeout_ms, std::string& source);
 
 } // namespace comm::adb::detail

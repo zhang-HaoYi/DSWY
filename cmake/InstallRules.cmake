@@ -28,7 +28,6 @@ set(MYLIB_ALL_TARGETS
     dswy_communication
     dswy_python
     dswy_communication_adb
-    dswy_office
     dswy_aria2
     dswy_ffmpeg
     dswy_docker

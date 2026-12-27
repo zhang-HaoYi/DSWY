@@ -11,8 +11,8 @@
  *          - 公共头不得暴露进程管道细节：本头不引入 communication 的进程管道头，
  *            ProcessRunner 的实现只在 src 侧 transport.cpp 中出现；
  *          - 环境变量与路径均为 UTF-8；
- *          - 本目录（detail/）的符号不导出（不加 DSWY_API），仅 git 子模块内部与
- *            单测使用。
+ *          - 本目录（detail/）的符号跨 TU（含单测）使用，以 DSWY_API 导出
+ *            （非对外承诺 API），仅 git 子模块内部与单测使用。
  */
 
 #pragma once
@@ -57,7 +57,7 @@ struct ExecResult {
  * @details 生产路径用 ProcessRunner；单测可注入 fake_runner 记录 argv 并返回
  *          脚本化结果，从而在无 git 环境下覆盖参数构造与错误归一化。
  */
-class CommandRunner {
+class DSWY_API CommandRunner {
 public:
     CommandRunner() = default;
     virtual ~CommandRunner() = default;
@@ -97,7 +97,7 @@ public:
  * @details 不引入文本 shell，不拼接命令行；stdout/stderr 由进程管道后台读线程
  *          同步排空，避免子进程写满管道缓冲导致死锁。
  */
-class ProcessRunner final : public CommandRunner {
+class DSWY_API ProcessRunner final : public CommandRunner {
 public:
     GitResult<ExecResult> run(const std::string& executable,
                                 const std::vector<std::string>& argv,
@@ -112,16 +112,16 @@ public:
 };
 
 /// 构造 git clone 参数（校验 url/destination 非空且无控制字符；位置参数前插 --）
-GitResult<std::vector<std::string>> make_clone_argv(const std::string& url,
-                                                     const std::string& destination,
-                                                     const CloneOptions& options);
+DSWY_API GitResult<std::vector<std::string>> make_clone_argv(const std::string& url,
+                                                             const std::string& destination,
+                                                             const CloneOptions& options);
 
 /// 构造 git -C <dir> pull 参数（校验 repo_dir 非空且无控制字符）
-GitResult<std::vector<std::string>> make_pull_argv(const std::string& repo_dir,
-                                                    const PullOptions& options);
+DSWY_API GitResult<std::vector<std::string>> make_pull_argv(const std::string& repo_dir,
+                                                            const PullOptions& options);
 
 /// 构造 git --version 参数
-GitResult<std::vector<std::string>> make_version_argv();
+DSWY_API GitResult<std::vector<std::string>> make_version_argv();
 
 /**
  * @brief 执行结果归一化（超时/非零退出 → 对应 GitError）
@@ -129,6 +129,6 @@ GitResult<std::vector<std::string>> make_version_argv();
  * @return 成功返回 success；超时返回 timeout；退出码非 0 返回 nonzero_exit
  *         （message 含 stderr 摘要，截断到 1 KiB）
  */
-GitResult<void> normalize(const std::string& operation, const ExecResult& value);
+DSWY_API GitResult<void> normalize(const std::string& operation, const ExecResult& value);
 
 } // namespace comm::git::detail

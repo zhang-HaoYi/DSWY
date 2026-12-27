@@ -27,7 +27,7 @@ namespace {
 bool pipe_trace_enabled() {
     static const bool enabled = [] {
         std::string value;
-        if (!mylib::debug::env_on("DSWY_PIPE_TRACE", value)) return false;
+        if (!dswy::debug::env_on("DSWY_PIPE_TRACE", value)) return false;
         return value != "0";
     }();
     return enabled;

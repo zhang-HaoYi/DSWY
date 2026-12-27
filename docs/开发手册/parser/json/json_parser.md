@@ -23,7 +23,7 @@
 
 设计要点：
 
-- 纯虚接口，解析返回 `mylib::result<std::shared_ptr<json_value>, parser::error>`，失败以错误码传递。
+- 纯虚接口，解析返回 `dswy::result<std::shared_ptr<json_value>, parser::error>`，失败以错误码传递。
 - 接口注释说明当前实现可委托给 nlohmann-json，后续可替换为自研实现。
 - 本头文件与 [json_value.h](json_value.md) 在同一命名空间里定义了同名的 `value_type` 与 `json_value`。
 
@@ -43,7 +43,7 @@ json_parser.h
 └── #include "../parser_error.hpp"   → include/parser/parser_error.hpp（parser::error）
 ```
 
-`mylib::result` 由 `parser_error.hpp` 间接引入（`include/mylib/result.hpp`）。
+`dswy::result` 由 `parser_error.hpp` 间接引入（`include/dswy/result.hpp`，旧路径 `include/mylib/result.hpp` 为兼容转发头）。
 
 ## 3. 类型定义
 
@@ -84,7 +84,7 @@ json_parser.h
 ### 4.1 `json_parser::parse`
 
 ```cpp
-virtual mylib::result<std::shared_ptr<json_value>, parser::error>
+virtual dswy::result<std::shared_ptr<json_value>, parser::error>
 parse(std::string_view json) = 0;
 ```
 
@@ -92,12 +92,12 @@ parse(std::string_view json) = 0;
 |---|---|---|
 | `json` | `std::string_view` | JSON 文本 |
 
-返回 `mylib::result`，成功持有 `std::shared_ptr<json_value>`，失败持有 `parser::error`。纯虚函数无实现，具体错误码由派生类决定。
+返回 `dswy::result`，成功持有 `std::shared_ptr<json_value>`，失败持有 `parser::error`。纯虚函数无实现，具体错误码由派生类决定。
 
 ### 4.2 `json_parser::parse_file`
 
 ```cpp
-virtual mylib::result<std::shared_ptr<json_value>, parser::error>
+virtual dswy::result<std::shared_ptr<json_value>, parser::error>
 parse_file(const std::string& file_path) = 0;
 ```
 
@@ -113,7 +113,7 @@ parse_file(const std::string& file_path) = 0;
 |---|---|
 | 直接实例化 `json_parser` | 编译失败（纯虚类） |
 | 派生类未实现两个纯虚函数 | 编译失败 |
-| 派生类返回 `mylib::result` 的失败 | 错误码取值由实现定义，接口不约束 |
+| 派生类返回 `dswy::result` 的失败 | 错误码取值由实现定义，接口不约束 |
 
 > ⚠️ 本头文件只定义接口，`include/parser` 与 `src/parser` 内没有实现类。若项目别处有派生实现，需在集成时确认其错误码与本接口约定一致；本次手册只覆盖授权目录内可见的源码。
 
@@ -126,21 +126,21 @@ parse_file(const std::string& file_path) = 0;
 // 派生类自行决定错误码与解析实现
 class my_json_parser : public parser::json::json_parser {
 public:
-    mylib::result<std::shared_ptr<parser::json::json_value>, parser::error>
+    dswy::result<std::shared_ptr<parser::json::json_value>, parser::error>
     parse(std::string_view) override {
-        return mylib::result<std::shared_ptr<parser::json::json_value>, parser::error>::failure(
+        return dswy::result<std::shared_ptr<parser::json::json_value>, parser::error>::failure(
             parser::error::unsupported_operation, "未实现");
     }
 
-    mylib::result<std::shared_ptr<parser::json::json_value>, parser::error>
+    dswy::result<std::shared_ptr<parser::json::json_value>, parser::error>
     parse_file(const std::string&) override {
-        return mylib::result<std::shared_ptr<parser::json::json_value>, parser::error>::failure(
+        return dswy::result<std::shared_ptr<parser::json::json_value>, parser::error>::failure(
             parser::error::unsupported_operation, "未实现");
     }
 };
 ```
 
-> 示例未在本次任务环境中编译运行。`mylib::result` 的构造接口以 `include/mylib/result.hpp` 为准，本模块源码中只出现 `mylib::result<...>` 的返回类型写法。
+> 示例未在本次任务环境中编译运行。`dswy::result` 的构造接口以 `include/dswy/result.hpp` 为准，本模块源码中只出现 `dswy::result<...>` 的返回类型写法。
 
 ## 7. 常见问题
 

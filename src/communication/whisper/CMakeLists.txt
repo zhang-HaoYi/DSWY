@@ -10,7 +10,7 @@
 # ------------------------------------------------------------------------------
 include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/DSWYDebugConfig.cmake")
 
-set(DSWY_WHISPER_COMPILE_DEFS MYLIB_EXPORTS DSWY_EXPORTS)
+set(DSWY_WHISPER_COMPILE_DEFS DSWY_EXPORTS)
 
 find_program(DSWY_WHISPER_WORKER_PATH
     NAMES whisper_worker.exe whisper_worker

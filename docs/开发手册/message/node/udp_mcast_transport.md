@@ -28,9 +28,9 @@
 #include "message/node/udp_mcast_transport.h"   // 建议经 DSWY_NODE_ENABLED 构建
 ```
 
-内部引入：`transport.h`、`fragment_codec.h`（fragment_stats）与 `<atomic>/<cstdint>/<functional>/<memory>/<string>/<vector>`。实现另引 `network/platform.hpp`（winsock2/netinet，**在 windows.h 之前**）、`message/print.hpp`、`message_base.h`；平台 socket 头 `ws2tcpip.h` 或 `<netinet/in.h>/<arpa/inet.h>/<unistd.h>`。链接 `mylib_message_node`。
+内部引入：`transport.h`、`fragment_codec.h`（fragment_stats）与 `<atomic>/<cstdint>/<functional>/<memory>/<string>/<vector>`。实现另引 `network/platform.hpp`（winsock2/netinet，**在 windows.h 之前**）、`message/print.hpp`、`message_base.h`；平台 socket 头 `ws2tcpip.h` 或 `<netinet/in.h>/<arpa/inet.h>/<unistd.h>`。链接 `dswy_message_node`。
 
-条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范别名为 dswy_message_node。
+条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范名为 dswy_message_node（mylib_message_node 为兼容别名）。
 
 ## 3. 类型定义
 
@@ -40,7 +40,7 @@
 
 内部常量：接收轮询 100 ms、收/发缓冲各 4 MB、单次 recv 缓冲 2048 B、单片发送超时 `kSendTimeoutMs=1000ms`、整帧发送预算 `kSendBatchBudgetMs=3000ms`。
 
-命名空间：本实现 TU 以嵌套别名 `namespace MES::node = message::node` 对齐 STANDARDS §1.4/§7 的 `MES::node` 口径，头文件声明的历史命名空间 `message::node` 保持不变，不扩大其他 TU 的违规面（§0 渐进整改）。
+命名空间：头文件与实现 TU 统一为规范名 `MES::node`（STANDARDS §1.4/§7）；旧写法 `message::node` 由 `include/message/message_compat.h` 以 using-directive 再导出，仍可编译。
 
 ## 4. API 参考
 
@@ -119,7 +119,7 @@ void set_tx_fault(double drop_rate, bool reorder);
 #include <iostream>
 
 int main() {
-    message::node::udp_mcast_transport t("239.255.42.97", 11312);  // ① 组 + 端口
+    MES::node::udp_mcast_transport t("239.255.42.97", 11312);  // ① 组 + 端口
     t.set_multicast_interface("127.0.0.1");                        // ② 限本机（须在 start 前）
     t.start();
     if (!t.is_running()) { std::cout << t.last_error() << "\n"; return 1; }

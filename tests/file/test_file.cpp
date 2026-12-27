@@ -35,7 +35,7 @@ namespace sf = std::filesystem;
  * @brief 获取用于测试的临时目录
  */
 static sf::path test_temp_dir() {
-    return sf::temp_directory_path() / "mylib_file_test";
+    return sf::temp_directory_path() / "dswy_file_test";
 }
 
 /**

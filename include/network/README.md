@@ -56,6 +56,7 @@ Network 模块提供跨平台的网络通信功能，支持 Windows 和 Linux �
 | `network_compat.hpp` | DSWY_* 规范宏与 MYLIB_* 向后兼容层（三段结构） |
 | `types.hpp` | 基础类型定义（协议类型、地址族、套接字状态、配置） |
 | `platform.hpp` | 平台抽象层，封装跨平台网络 API |
+| `platform_error.hpp` | 平台层领域错误枚举 `platform_error`、`platform_result<T>` 与 `to_dswy_error`（旧名 `to_mylib_error` 内联转发） |
 | `socket.hpp` | 套接字基类，提供基础套接字操作 |
 | `tcp_client.hpp` | TCP 客户端实现 |
 | `tcp_server.hpp` | TCP 服务器实现，支持多客户端管理 |

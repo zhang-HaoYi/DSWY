@@ -2,18 +2,18 @@
 
 > 模块文件：`include/communication/adb/adb_error.hpp`（header-only，无对应 `.cpp`）
 > 命名空间：`comm::adb`
-> 职责：定义 adb 子模块领域错误枚举 `adb_error`、结果别名 `adb_result<T>`、ADL 中文描述、`operator<<` 与 `to_mylib_error`。
+> 职责：定义 adb 子模块领域错误枚举 `adb_error`、结果别名 `adb_result<T>`、ADL 中文描述、`operator<<` 与 `to_dswy_error`（旧名 `to_mylib_error` 别名转发）。
 > 交叉：adb 全模块公共返回类型；分支总览 [../README.md](../README.md)。
 
 ## 1. 模块定位
 
-adb 子模块所有公共 API 统一返回 `adb_result<T> = mylib::result<T, adb_error>`。第一项必须 `success = 0`（源码注释明确）。T5/T6 枚举值均为尾部追加，既有取值不变。
+adb 子模块所有公共 API 统一返回 `adb_result<T> = dswy::result<T, adb_error>`。第一项必须 `success = 0`（源码注释明确）。T5/T6 枚举值均为尾部追加，既有取值不变。
 
 ## 2. 类型定义
 
 ### 2.1 adb_error 枚举（全 24 项）
 
-| 枚举值 | 中文描述（`error_message`） | `to_mylib_error` | 典型触发 |
+| 枚举值 | 中文描述（`error_message`） | `to_dswy_error` | 典型触发 |
 |---|---|---|---|
 | `success` | 成功 | `success` | 正常 |
 | `adb_not_found` | 未找到 adb 可执行文件 | `not_found` | 路径解析全失败 |
@@ -43,7 +43,7 @@ adb 子模块所有公共 API 统一返回 `adb_result<T> = mylib::result<T, adb
 
 ## 3. adb_result<T>
 
-`mylib::result<T, adb_error>`，方法 `ok/value/error/message/error_string`（`error_string` 经 ADL 调本文件 `error_message`）。
+`dswy::result<T, adb_error>`，方法 `ok/value/error/message/error_string`（`error_string` 经 ADL 调本文件 `error_message`）。
 
 ## 4. 常见问题
 

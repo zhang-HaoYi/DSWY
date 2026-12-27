@@ -11,7 +11,7 @@
 # ------------------------------------------------------------------------------
 include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/DSWYDebugConfig.cmake")
 
-set(DSWY_FFMPEG_COMPILE_DEFS MYLIB_EXPORTS DSWY_EXPORTS)
+set(DSWY_FFMPEG_COMPILE_DEFS DSWY_EXPORTS)
 
 # DSWY_ENABLE_FFMPEG 与 DSWY_FFMPEG_AVAILABLE 由 cmake/DSWYDebugConfig.cmake 统合定义
 if(DSWY_ENABLE_FFMPEG)

@@ -68,7 +68,7 @@ auto stopped = server.stop();                           // 优雅停机，失败
 设计要点：
 
 - **生命周期与传输分离**：LlamaServer 只管进程与状态机，HTTP 全部经 LlamaApi；LlamaApi 只依赖抽象 HttpTransport。
-- **错误模型**：`llama_result<T> = mylib::result<T, LlamaError>` + ADL `error_message`；HTTP 状态码不是传输错误（health 对 503 返回 ready=false 的成功），高层方法才把非 2xx 映射为 http_error。
+- **错误模型**：`llama_result<T> = dswy::result<T, LlamaError>` + ADL `error_message`；HTTP 状态码不是传输错误（health 对 503 返回 ready=false 的成功），高层方法才把非 2xx 映射为 http_error。
 - **就绪语义**：每轮先查进程存活再打 /health——进程死亡立刻返回 process_not_running（状态置 failed），传输错误按未就绪重试，总超时返回 timeout。
 - **停机语义**：stop() 先 POST shutdown_path（默认 /admin/shutdown，可配置、置空则跳过），在 stop_grace_ms 内等进程自行退出；否则强制兜底（ProcessPipe::stop，先等 1s 再强杀）。析构只做强制兜底、不发 HTTP。
 
@@ -95,4 +95,4 @@ auto stopped = server.stop();                           // 优雅停机，失败
 - **线程约束**：LlamaServer / LlamaApi 非线程安全，单线程使用；每线程各自构造 LlamaApi 实例。
 - **默认传输定位**：收齐式传输面向本机小 JSON 报文，Connection: close 每请求一连；流式响应（stream=true）走并列的 StreamTransport（`make_stream_socket_transport`），大文件下载仍不在能力范围。
 - **就绪 ≠ 存活**：process_alive() 只说明进程在，health().ready 才说明模型加载完成。
-- **公共头约束**：公共头不得 include `communication/process_pipe.hpp` 或 detail 头；detail 头不加 DSWY_API。
+- **公共头约束**：公共头不得 include `communication/process_pipe.hpp` 或 detail 头；detail 头符号跨 TU（含单测）使用，以 `DSWY_API` 导出（非对外承诺 API）。

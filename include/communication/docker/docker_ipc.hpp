@@ -57,7 +57,7 @@ namespace docker_ipc {
 /**
  * @brief Docker IPC 客户端外观类
  * @details 提供 Docker 命令的透传执行与常用命令的高层封装。
- *          所有公共方法均返回 mylib::result<T, docker_error>。
+ *          所有公共方法均返回 dswy::result<T, docker_error>。
  */
 class DSWY_API docker_client {
 public:

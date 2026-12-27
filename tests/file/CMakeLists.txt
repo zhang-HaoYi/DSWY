@@ -11,7 +11,8 @@
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/DSWYDebugConfig.cmake")
 
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区
+# 变量别名向后兼容区（本文件无变量回写；mylib_add_simple_test 旧名转发由
+# tests/CMakeLists.txt 别名区提供）
 # ------------------------------------------------------------------------------
 
 # ------------------------------------------------------------------------------
@@ -19,4 +20,4 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/DSWYDebugConfig.cmake")
 # ------------------------------------------------------------------------------
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/file")
 
-mylib_add_simple_test(test_file file debug_test)
+dswy_add_simple_test(test_file file debug_test)

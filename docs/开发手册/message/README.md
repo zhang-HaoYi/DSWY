@@ -27,9 +27,9 @@ message 分支承担两件事：
 
 | 约定 | 说明 |
 |---|---|
-| 命名空间 | 输出侧在 `MES`（格式化在 `MES::fmt`，ANSI 常量在 `ansi`）；通信侧在 `message::core` / `message::node`；`print` / `print_at` / `input` 在全局命名空间 |
+| 命名空间 | 输出侧在 `MES`（格式化在 `MES::fmt`，ANSI 常量在 `ansi`）；通信侧规范名为 `MES::core` / `MES::node`（STANDARDS §1.4；旧写法 `message::core` / `message::node` 由 `include/message/message_compat.h` 以 using-directive 再导出，仍可编译）；`print` / `print_at` / `input` 在全局命名空间 |
 | 导出宏 | 对外类与函数用 `DSWY_API` 标注（定义于 `include/config.hpp`，本分支外部头） |
-| topic / 服务名归一化 | `message::node::normalize_name()` 去掉全部前导 `/`；`"a/b"` 与 `"/a/b"` 等价（见 [node/message_base.md §3](./node/message_base.md)） |
+| topic / 服务名归一化 | `MES::node::normalize_name()` 去掉全部前导 `/`；`"a/b"` 与 `"/a/b"` 等价（见 [node/message_base.md §3](./node/message_base.md)） |
 | 通配符 | topic 通配只在订阅 pattern 显式包含时生效：`+` 匹配单级，`*` 匹配多级（见 [core/message_tree.md §5](./core/message_tree.md)） |
 | 错误口径 | 失败默认返回空字符串 / `0` / `false` / `std::nullopt`，不抛异常；**唯一例外** `message_base::deserialize*` 用 `nlohmann::json::parse`，非法 JSON 会抛异常，调用方必须自行捕获 |
 | 线程安全 | `console_manager`、`message_queue`、`message_tree`、`fragment_stats`、`LogFileManager` 内部加锁；回调一律在锁外执行 |
@@ -44,6 +44,7 @@ message 分支承担两件事：
 | `include/message/console.hpp` | [console.md](./console.md) | `console_manager` 单例：UTF-8、TTY 检测、颜色/光标控制 |
 | `include/message/log_archive_config.hpp` | [log_archive_config.md](./log_archive_config.md) | 日志归档配置结构与预设（header-only） |
 | `include/message/message.h` | [message.md](./message.md) | 兼容转发头，一行引入 core/fmt/api 三层（header-only） |
+| `include/message/message_compat.h` | — | 命名空间兼容再导出头：`message::node` / `message::core` 以 using-directive 再导出 `MES::node` / `MES::core`（header-only） |
 | `include/message/notification.hpp` | [notification.md](./notification.md) | 跨平台桌面通知 |
 | `include/message/print.hpp` | [print.md](./print.md) | `print`/`print_at`/`input`、`print_type`、`LogFileManager`、输出回调 |
 | `include/message/progress_bar.hpp` | [progress_bar.md](./progress_bar.md) | 进度条组件（ETA/速度，header-only） |
@@ -55,7 +56,7 @@ message 分支承担两件事：
 | `include/message/core/message_tree.h` | [core/message_tree.md](./core/message_tree.md) | 层级 topic 路由 Trie（通配符匹配） |
 | `include/message/fmt/message_fmt.h` | [fmt/message_fmt.md](./fmt/message_fmt.md) | `{}` 格式化引擎与内置占位符注册（声明；实现见 `src/message/format_engine.cpp`，另成 [format_engine.md](./format_engine.md)） |
 | `include/message/node/message_base.h` | [node/message_base.md](./node/message_base.md) | 消息 JSON 封装与序列化（header-only） |
-| `include/message/node/network_module.h` | [node/network_module.md](./node/network_module.md) | `message::node` 统一入口聚合头（header-only） |
+| `include/message/node/network_module.h` | [node/network_module.md](./node/network_module.md) | `MES::node` 统一入口聚合头（header-only） |
 | `include/message/node/transport.h` | [node/transport.md](./node/transport.md) | 传输层抽象接口（header-only） |
 | `include/message/node/intra_process_transport.h` | [node/intra_process_transport.md](./node/intra_process_transport.md) | 同进程同步传输（实现文件为 `src/message/node/transport.cpp`） |
 | `include/message/node/intra_router.h` | [node/intra_router.md](./node/intra_router.md) | 进程级共享路由单例（header-only） |
@@ -89,8 +90,8 @@ message 分支承担两件事：
 | `src/message/node/udp_mcast_transport.cpp` | [node/udp_mcast_transport.md](./node/udp_mcast_transport.md) | 组播载荷实现 |
 | `src/message/node/node_handle.cpp` | [node/node_handle.md](./node/node_handle.md) | 节点句柄实现 |
 | `src/message/node/node_master.cpp` | [node/node_master.md](./node/node_master.md) | Master 实现（`#ifdef DSWY_NODE_ENABLED`） |
-| `src/message/CMakeLists.txt` | — | 三段结构（CMake 变量声明区 → 变量别名向后兼容区 → 正文要求合规区）；`mylib_add_library(NAME message …)`、别名 `dswy_message`，并 `add_subdirectory(node)` |
-| `src/message/node/CMakeLists.txt` | — | 三段结构；`mylib_message_node` 静态库（规范别名 `dswy_message_node`，公开定义 `DSWY_NODE_ENABLED`，可选 `DSWY_HAS_HTTPLIB`；链接 `mylib_message`/`mylib_network`/`nlohmann_json`，`httplib` 可选），目标创建后于别名区同步重设 `DSWY_NODE_ENABLED`/`DSWY_HAS_HTTPLIB` 并回写 `MYLIB_*` 别名 |
+| `src/message/CMakeLists.txt` | — | 三段结构（CMake 变量声明区 → 变量别名向后兼容区 → 正文要求合规区）；`dswy_add_library(NAME message …)` 生成 `dswy_message`（`mylib_message` 为别名区兼容 ALIAS），并 `add_subdirectory(node)` |
+| `src/message/node/CMakeLists.txt` | — | 三段结构；`dswy_message_node` 静态库（`mylib_message_node` 为别名区兼容 ALIAS，公开定义 `DSWY_NODE_ENABLED`，可选 `DSWY_HAS_HTTPLIB`；链接 `dswy_message`/`dswy_network`/`nlohmann_json`，`httplib` 可选），声明区按 `nlohmann_json_FOUND`/`httplib_FOUND` 重设 `DSWY_NODE_ENABLED`/`DSWY_HAS_HTTPLIB`，别名区回写 `MYLIB_*` 别名 |
 | `tests/message/CMakeLists.txt` | — | 三段结构；模块级聚合目标 `test_message` 覆盖本目录全部测试产物，基础单测目标为 `test_message_basic`，`test_robot_dual_rgb` 由 CTest 注册 |
 | `include/message/README.md` | — | 源码内历史遗留说明文档，**不生成手册**；其中引用的“开发手册 07/08/09/10”编号为旧文档体系，与本手册无关，内容与实现冲突处以本手册为准 |
 
@@ -192,8 +193,8 @@ node/node_handle.h
 | 输出/日志/通知 | `MES` | `MES::print_type`、`MES::LogFileManager`、`MES::notification_manager` |
 | 格式化引擎 | `MES::fmt` | `MES::fmt::format`、`MES::fmt::register_placeholder` |
 | 打印/输入自由函数 | **全局**（非 `MES`） | `::print`、`::print_at`、`::input` |
-| 通信核心 | `message::core` | `message::core::message_bus`、`message_queue` |
-| 节点通信 | `message::node` | `message::node::node_handle`、`transport` |
+| 通信核心 | `MES::core` | `MES::core::message_bus`、`message_queue` |
+| 节点通信 | `MES::node` | `MES::node::node_handle`、`transport`（`payload_traits` 等由 `typed_payload.h` 的 `message::node` 定义再导出到 `MES::node`） |
 
 ### 4.2 print_type 枚举（定义：`include/message/print.hpp`）
 
@@ -233,7 +234,7 @@ node/node_handle.h
 输出/日志（基础库，无第三方依赖；目标 `dswy_message`）：
 
 ```cmake
-# 库目标由 src/message/CMakeLists.txt 的 mylib_add_library(NAME message …) 生成
+# 库目标由 src/message/CMakeLists.txt 的 dswy_add_library(NAME message …) 生成
 target_link_libraries(your_target PRIVATE dswy_message)
 ```
 
@@ -241,7 +242,7 @@ target_link_libraries(your_target PRIVATE dswy_message)
 
 ```cmake
 target_link_libraries(your_target PRIVATE dswy_message_node)
-# 依赖链：mylib_message_node → mylib_message + mylib_network + nlohmann_json::nlohmann_json
+# 依赖链：dswy_message_node → dswy_message + dswy_network + nlohmann_json::nlohmann_json
 ```
 
 回归构建与测试：
@@ -264,7 +265,7 @@ int main() {
     print(MES::_inf, "hello {}，今天 {DATE}", "world");
 
     // ④ 同进程发布/订阅
-    auto node = message::node::node_handle::create("demo");
+    auto node = MES::node::node_handle::create("demo");
     auto sub = node->subscribe("/echo",
         [](const nlohmann::json& msg) {
             print(MES::_inf, "recv: {}", msg.dump());
@@ -328,9 +329,9 @@ message（基础库，src/message/CMakeLists.txt）
 ├── include/config.hpp          — DSWY_API 导出宏（本分支外部头）
 └── 标准库（filesystem/thread/atomic/condition_variable …）
 
-mylib_message_node（src/message/node/CMakeLists.txt，nlohmann_json 存在时才生成）
-├── mylib_message               — 上面的基础库
-├── mylib_network               — http_server/http_client、multicast_discovery、platform socket
+dswy_message_node（src/message/node/CMakeLists.txt，nlohmann_json 存在时才生成；mylib_message_node 为兼容别名）
+├── dswy_message                — 上面的基础库
+├── dswy_network                — http_server/http_client、multicast_discovery、platform socket
 ├── nlohmann_json::nlohmann_json — 消息封装/REST 报文
 └── httplib::httplib（可选，定义 DSWY_HAS_HTTPLIB）— 兜底，非必需
 
@@ -367,11 +368,11 @@ message_base.h / typed_payload.h   — nlohmann/json.hpp
 
 | 规范名 | 兼容别名 | 本分支落点 |
 |---|---|---|
-| DSWY_NODE_ENABLED | MYLIB_NODE_ENABLED | [src/message/node/CMakeLists.txt](../../../src/message/node/CMakeLists.txt) 在 TARGET mylib_message_node 创建后重设 ON/OFF 并回写别名；[tests/message/CMakeLists.txt](../../../tests/message/CMakeLists.txt) 以该变量控制 node 相关测试 |
+| DSWY_NODE_ENABLED | MYLIB_NODE_ENABLED | [src/message/node/CMakeLists.txt](../../../src/message/node/CMakeLists.txt) 声明区按 nlohmann_json_FOUND 重设 ON/OFF，别名区回写 MYLIB_NODE_ENABLED（TARGET dswy_message_node）；[tests/message/CMakeLists.txt](../../../tests/message/CMakeLists.txt) 以该变量控制 node 相关测试 |
 | DSWY_HAS_HTTPLIB | MYLIB_HAS_HTTPLIB | src/message/node/CMakeLists.txt 依据 httplib_FOUND 重设 ON/OFF 并回写别名，正文区以 DSWY_HAS_HTTPLIB 控制 httplib 链接与编译定义 |
 | DSWY_BUILD_TESTS / DSWY_BUILD_TESTING | MYLIB_BUILD_TESTS / DEBUG_BUILD_TESTING / MYLIB_BUILD_TESTING | 统合入口统一声明；tests/message/CMakeLists.txt 顶部 include |
 | DSWY_ENABLE_ASAN / DSWY_ASAN_ACTIVE / DSWY_DEBUG_LAYER / DSWY_V3_PROFILE / DSWY_DEBUG_PROFILE / DSWY_PERF_FENCE_STATS / DSWY_V3_E2E_PROFILE | 同名 MYLIB_* | 统合入口统一声明与派生，本分支 CMake 不重复定义 |
-| DSWY_DEBUG_LOG_LEVEL 等运行期诊断键 | 同名 MYLIB_* | 运行期由 include/debug/debug_config.hpp 与 mylib::debug::env_on 优先取 DSWY_ 键并回退 MYLIB_ 键；本分支 CTest 未设置环境变量 |
+| DSWY_DEBUG_LOG_LEVEL 等运行期诊断键 | 同名 MYLIB_* | 运行期由 include/debug/debug_config.hpp 与 dswy::debug::env_on（旧名 mylib::debug::env_on 兼容）优先取 DSWY_ 键并回退 MYLIB_ 键；本分支源码无环境变量直读，CTest 未设置环境变量 |
 
 ### 9.2 C++ 侧条件变量落点
 
@@ -389,8 +390,8 @@ message_base.h / typed_payload.h   — nlohmann/json.hpp
 
 | 文件 | 三区落点 |
 |---|---|
-| src/message/CMakeLists.txt | 声明区 include 统合入口并定义 DSWY_MESSAGE_SOURCES；别名区设 MYLIB_MESSAGE_SOURCES 与 dswy_message ALIAS；正文区 add_subdirectory(node) |
-| src/message/node/CMakeLists.txt | 声明区 include 统合入口、find_package、定义 DSWY_MESSAGE_NODE_SOURCES；别名区创建目标后重设 DSWY_NODE_ENABLED / DSWY_HAS_HTTPLIB 与 MYLIB_* 别名，并追加 dswy_message_node ALIAS；正文区以 DSWY_* 控制 target_compile_definitions 与链接 |
+| src/message/CMakeLists.txt | 声明区 include 统合入口并定义 DSWY_MESSAGE_SOURCES；别名区回写 MYLIB_MESSAGE_SOURCES（dswy_message 由 dswy_add_library 创建，mylib_message ALIAS 由该函数在别名区建立）；正文区 add_subdirectory(node) |
+| src/message/node/CMakeLists.txt | 声明区 include 统合入口、find_package、定义 DSWY_MESSAGE_NODE_SOURCES 并按 nlohmann_json_FOUND / httplib_FOUND 重设 DSWY_NODE_ENABLED / DSWY_HAS_HTTPLIB；别名区回写 MYLIB_MESSAGE_NODE_SOURCES / MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB，并创建 dswy_message_node 与 mylib_message_node ALIAS；正文区以 DSWY_* 控制 target_compile_definitions 与链接 |
 | tests/message/CMakeLists.txt | 声明区 include 统合入口；别名区保留 CTest 环境变量兼容说明；正文区注册全部测试与聚合目标 test_message |
 
 测试目标口径：模块级总编译目标为 test_message（STANDARDS §4.6），原基础单测目标已更名为 test_message_basic（源仍为 [tests/message/test_message.cpp](../../../tests/message/test_message.cpp)），其余 C++ 目标保持 test_message_fmt、test_message_node、test_message_bus、test_message_comprehensive、test_message_fragment、test_udp_mcast_transport、test_udp_mcast_concurrency、test_robot_image_codec、test_robot_dynamic_binding；Python 用例 [tests/message/test_robot_dual_rgb.py](../../../tests/message/test_robot_dual_rgb.py) 仅经 CTest 注册为 test_robot_dual_rgb，无构建产物。

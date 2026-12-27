@@ -13,7 +13,7 @@
 # ------------------------------------------------------------------------------
 include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/DSWYDebugConfig.cmake")
 
-mylib_add_library(
+dswy_add_library(
     NAME communication_git
     SOURCES
         git_config.cpp

@@ -34,7 +34,7 @@
  * 
  * 使用示例：
  * @code
- * #include <mylib/aria2/aria2_rpc.hpp>
+ * #include <communication/aria2/aria2_rpc.hpp>
  * 
  * // 创建客户端（自动启动 aria2c）
  * aria2_rpc::aria2_client client("http://localhost:6800/jsonrpc");
@@ -243,15 +243,15 @@ private:
 namespace detail {
 
 /// 生成随机 ID
-std::string generate_id();
+DSWY_API std::string generate_id();
 /// 在 PATH 中查找 aria2c
-std::string find_aria2c_in_path();
+DSWY_API std::string find_aria2c_in_path();
 /// 获取文件分隔符
-char get_file_separator();
+DSWY_API char get_file_separator();
 /// 检查端口是否监听
-bool is_port_listening(const std::string& host, int port, int timeout_sec = 2);
+DSWY_API bool is_port_listening(const std::string& host, int port, int timeout_sec = 2);
 /// 读取文件内容
-std::string read_file_content(const std::string& file_path);
+DSWY_API std::string read_file_content(const std::string& file_path);
 
 // 公共工具函数委托到 comm::detail（保持向后兼容）
 using comm::detail::throw_error;

@@ -80,7 +80,7 @@ operator bool() const;
 #include <iostream>
 
 int main() {
-    auto node = message::node::node_handle::create("cli");
+    auto node = MES::node::node_handle::create("cli");
     // ① 同进程：host 留空、port 传 0
     auto client = node->create_service_client<nlohmann::json, nlohmann::json>(
         "/get_detection", "", 0);

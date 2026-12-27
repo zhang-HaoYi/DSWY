@@ -1,5 +1,5 @@
 # ==============================================================================
-# message::node 子模块构建配置
+# MES::node 子模块构建配置
 # 跨进程/线程节点通信，仿 ROS 架构
 # 三段结构：CMake 变量声明区 -> 变量别名向后兼容区 -> 正文要求合规区
 # ==============================================================================
@@ -26,32 +26,35 @@ set(DSWY_MESSAGE_NODE_SOURCES
     udp_mcast_transport.cpp
 )
 
+# 条件变量规范名：cmake/DSWYDebugConfig.cmake 在 include 时按 TARGET dswy_message_node
+# 派生 DSWY_NODE_ENABLED，目标创建前必为 OFF；此处按本模块实际条件重设规范名。
+if(nlohmann_json_FOUND)
+    set(DSWY_NODE_ENABLED ON)
+else()
+    set(DSWY_NODE_ENABLED OFF)
+endif()
+if(httplib_FOUND)
+    set(DSWY_HAS_HTTPLIB ON)
+else()
+    set(DSWY_HAS_HTTPLIB OFF)
+endif()
+
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（保留 dswy_message_node 目标名与 MYLIB_* 条件别名）
+# 变量别名向后兼容区（保留 mylib_message_node 别名与 MYLIB_* 旧名回写）
 # ------------------------------------------------------------------------------
 set(MYLIB_MESSAGE_NODE_SOURCES "${DSWY_MESSAGE_NODE_SOURCES}")
+set(MYLIB_NODE_ENABLED "${DSWY_NODE_ENABLED}")
+set(MYLIB_HAS_HTTPLIB "${DSWY_HAS_HTTPLIB}")
 
 if(nlohmann_json_FOUND)
     add_library(dswy_message_node STATIC ${DSWY_MESSAGE_NODE_SOURCES})
-
-add_library(mylib_message_node ALIAS dswy_message_node)
-    # cmake/DSWYDebugConfig.cmake 在 include 时按 TARGET dswy_message_node 派生
-    # DSWY_NODE_ENABLED，目标创建前必为 OFF；此处按实际条件重设规范名并回写旧别名。
-    set(DSWY_NODE_ENABLED ON)
-    set(MYLIB_NODE_ENABLED "${DSWY_NODE_ENABLED}")
-    if(httplib_FOUND)
-        set(DSWY_HAS_HTTPLIB ON)
-    else()
-        set(DSWY_HAS_HTTPLIB OFF)
-    endif()
-    set(MYLIB_HAS_HTTPLIB "${DSWY_HAS_HTTPLIB}")
-
-
-    # 根 CMakeLists.txt 在 WIN32 下包装了 target_link_libraries，内部 _target_link_libraries
-    # 不接受 ALIAS 名；此处解析真实目标名，正文仍以 dswy_* 表达。
-    set(_DSWY_MESSAGE_NODE_REAL_TARGET dswy_message_node)
-    set(_DSWY_MESSAGE_REAL_TARGET dswy_message)
+    add_library(mylib_message_node ALIAS dswy_message_node)
 endif()
+
+# 根 CMakeLists.txt 在 WIN32 下包装了 target_link_libraries，内部 _target_link_libraries
+# 不接受 ALIAS 名；此处解析真实目标名，正文仍以 dswy_* 表达。
+set(_DSWY_MESSAGE_NODE_REAL_TARGET dswy_message_node)
+set(_DSWY_MESSAGE_REAL_TARGET dswy_message)
 
 # ------------------------------------------------------------------------------
 # 正文要求合规区（仅使用 DSWY_* 变量与 dswy_* 目标名）
@@ -82,12 +85,10 @@ if(nlohmann_json_FOUND)
     if(DSWY_HAS_HTTPLIB)
         target_link_libraries(${_DSWY_MESSAGE_NODE_REAL_TARGET} PRIVATE httplib::httplib)
         target_compile_definitions(${_DSWY_MESSAGE_NODE_REAL_TARGET} PRIVATE DSWY_HAS_HTTPLIB)
-        message(STATUS "[message::node] nlohmann_json + network found, httplib fallback enabled")
+        message(STATUS "[MES::node] nlohmann_json + network found, httplib fallback enabled")
     else()
-        message(STATUS "[message::node] nlohmann_json + network found, httplib not available")
+        message(STATUS "[MES::node] nlohmann_json + network found, httplib not available")
     endif()
 else()
-    set(DSWY_NODE_ENABLED OFF)
-    set(MYLIB_NODE_ENABLED "${DSWY_NODE_ENABLED}")
-    message(STATUS "[message::node] nlohmann_json not found, skipping")
+    message(STATUS "[MES::node] nlohmann_json not found, skipping")
 endif()

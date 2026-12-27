@@ -1,7 +1,7 @@
 # communication / adb detail/stream_state 开发手册
 
 > 模块文件：声明 `include/communication/adb/detail/stream_state.hpp`，实现 `src/communication/adb/detail/stream_state.cpp`
-> 命名空间：`comm::adb::detail`（detail 层，不导出 DSWY_API）
+> 命名空间：`comm::adb::detail`（detail 层，符号跨 TU/单测使用，以 `DSWY_API` 导出，非对外承诺 API）
 > 职责：屏幕流生命周期的显式状态机，非法转移返回 `adb_error::invalid_state`。
 > 交叉：使用方 [../screen_stream.md](../screen_stream.md)、状态枚举 [../screen_stream.md](../screen_stream.md)。
 

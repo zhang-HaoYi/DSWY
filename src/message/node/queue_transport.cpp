@@ -1,14 +1,14 @@
 #include "message/node/queue_transport.h"
 #include "message/node/intra_router.h"
 
-namespace message::node {
+namespace MES::node {
 
 queue_transport::queue_transport(config cfg)
-    : bus_(std::make_unique<message::core::message_bus>(
-        message::core::message_bus::config{
+    : bus_(std::make_unique<MES::core::message_bus>(
+        MES::core::message_bus::config{
             cfg.queue_capacity,
             cfg.overflow,
-            message::core::consumer_mode::single
+            MES::core::consumer_mode::single
         }))
 {}
 
@@ -123,11 +123,11 @@ void queue_transport::spin_once() {
     bus_->spin_once();
 }
 
-message::core::message_bus& queue_transport::get_bus() {
+MES::core::message_bus& queue_transport::get_bus() {
     return *bus_;
 }
 
-std::shared_ptr<message::core::message_queue<std::string>> queue_transport::get_queue(
+std::shared_ptr<MES::core::message_queue<std::string>> queue_transport::get_queue(
     const std::string& topic) {
     return bus_->get_queue(topic);
 }
@@ -136,4 +136,4 @@ size_t queue_transport::get_subscriber_count(const std::string& topic) const {
     return bus_->subscriber_count(topic);
 }
 
-} // namespace message::node
+} // namespace MES::node

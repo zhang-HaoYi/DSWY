@@ -28,14 +28,14 @@ static std::string resolve_model(const std::string& name);
 |---|---|
 | 1 | `exe_dir()/res/bin/whisper-runtime/whisper_worker.exe` 存在 → 返回 |
 | 2 | `file::where("whisper_worker.exe", exe_dir()+"/res", where_options(...))` 命中 → 返回首个 |
-| 3 | 环境变量 `WHISPER_RUNTIME_PATH` 含 `whisper_worker` → 返回 |
+| 3 | 环境变量 `DSWY_WHISPER_RUNTIME_PATH`（经 `dswy::debug::env_on` 读取，自动回退旧键 `MYLIB_WHISPER_RUNTIME_PATH`；另显式回退无前缀旧键 `WHISPER_RUNTIME_PATH`）含 `whisper_worker` → 返回 |
 | 4 | 全部失败 → 返回 `""` |
 
 ### 2.2 resolve_model
 
 `models_dir() + "/" + name + ".pt"` 存在则返回该路径，否则返回 `""`。
 
-> ⚠️ **路径基于 `exe_dir()`（程序所在目录），与当前工作目录无关**：运行时/模型/临时目录均相对可执行文件位置。部署时 `res/bin/whisper-runtime/`、`res/models/whisper/`、`res/tmp/` 需随 exe 同级放置，或用 `WHISPER_RUNTIME_PATH` 兜底。
+> ⚠️ **路径基于 `exe_dir()`（程序所在目录），与当前工作目录无关**：运行时/模型/临时目录均相对可执行文件位置。部署时 `res/bin/whisper-runtime/`、`res/models/whisper/`、`res/tmp/` 需随 exe 同级放置，或用 `DSWY_WHISPER_RUNTIME_PATH`（兼容旧键 `WHISPER_RUNTIME_PATH`）兜底。
 >
 > ⚠️ **`is_model_downloaded`/`model_path` 依赖 `.pt` 命名**：`resolve_model` 固定 `name + ".pt"`；whisper_worker 若以别的文件名/目录落盘，会判为"未下载"。
 

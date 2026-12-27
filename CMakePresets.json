@@ -5,7 +5,7 @@
       "name": "vcpkg-base",
       "hidden": true,
       "cacheVariables": {
-        "MYLIB_VCPKG_ROOT": "E:/Environment/c++/vcpkg",
+        "DSWY_VCPKG_ROOT": "E:/Environment/c++/vcpkg",
         "CMAKE_TOOLCHAIN_FILE": "E:/Environment/c++/vcpkg/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_MANIFEST_MODE": "OFF"
       }
@@ -15,7 +15,7 @@
       "hidden": true,
       "inherits": "vcpkg-base",
       "cacheVariables": {
-        "MYLIB_VCPKG_MANIFEST_MODE": "ON"
+        "DSWY_VCPKG_MANIFEST_MODE": "ON"
       }
     },
     {
@@ -25,8 +25,8 @@
       "generator": "Visual Studio 18 2026",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
-        "MYLIB_BUILD_EXAMPLES": "ON",
-        "MYLIB_BUILD_TESTS": "OFF"
+        "DSWY_BUILD_EXAMPLES": "ON",
+        "DSWY_BUILD_TESTS": "OFF"
       }
     },
     {
@@ -44,7 +44,7 @@
       },
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "MYLIB_PARSER_ENABLE_JS": "ON"
+        "DSWY_PARSER_ENABLE_JS": "ON"
       }
     },
     {

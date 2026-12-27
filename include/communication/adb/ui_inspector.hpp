@@ -213,7 +213,7 @@ struct ui_stats {
  */
 struct ui_options {
     /// 设备侧临时文件（dump 落盘 + cat + 清理都围绕它；须为设备绝对路径）
-    std::string device_tmp_path = "/data/local/tmp/mylib_ui.xml";
+    std::string device_tmp_path = "/data/local/tmp/dswy_ui.xml";
     int default_timeout_ms = 8000;   ///< dump() 未显式给超时时的单命令预算（毫秒）
     int retries = 1;                 ///< 采集失败后的重试次数（0 = 不重试）
     int retry_delay_ms = 200;        ///< 重试间隔（毫秒）

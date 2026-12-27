@@ -1,7 +1,7 @@
 # network_module 模块手册
 
 > 模块文件：`include/message/node/network_module.h`（声明 + 全部实现内联在头文件中，无对应 `.cpp`）
-> 职责：`message::node` 统一入口聚合头——一行 include 引入节点通信全部功能。
+> 职责：`MES::node` 统一入口聚合头——一行 include 引入节点通信全部功能。
 > 相关：[README.md](../README.md) · [node/node_handle.md](./node_handle.md)（核心入口）
 
 ## 目录
@@ -25,7 +25,7 @@
 
 内部引入树：
 
-条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范别名为 dswy_message_node。
+条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范名为 dswy_message_node（mylib_message_node 为兼容别名）。
 
 ```text
 node/network_module.h
@@ -60,7 +60,7 @@ node/network_module.h
 | 事项 | 事实 |
 |---|---|
 | `DSWY_NODE_ENABLED` 未定义 | `http_transport.h`/`node_master.h` 不引入；`node_handle` 退化为同进程模式（见 [node_handle.md §5](./node_handle.md)） |
-| 该宏来源 | `src/message/node/CMakeLists.txt` 对 `mylib_message_node` **PUBLIC** 定义，链接该目标即自动生效 |
+| 该宏来源 | `src/message/node/CMakeLists.txt` 对 `dswy_message_node` **PUBLIC** 定义，链接该目标即自动生效 |
 | `typed_*` 头 | 不经本聚合头引入，用到类型化载荷时单独引 `typed_endpoint.h`（`node_handle.h` 内部已连带） |
 
 ## 5. 完整示例
@@ -69,7 +69,7 @@ node/network_module.h
 #include "message/node/network_module.h"   // ① 一行引入
 
 int main() {
-    auto node = message::node::node_handle::create("demo");   // ② 同进程节点
+    auto node = MES::node::node_handle::create("demo");   // ② 同进程节点
     auto pub = node->advertise("/topic", 10);                 // ③ 发布者
     pub.publish({{"k", "v"}});
 }
@@ -78,4 +78,4 @@ int main() {
 ## 6. 常见问题
 
 **为什么引了 `network_module.h` 还是没有 `http_transport`？**
-结论：`http_transport.h`/`node_master.h` 只在 `DSWY_NODE_ENABLED` 下引入；该宏由 `mylib_message_node` 目标公开定义，需链接该库（nlohmann_json 存在时才生成）。
+结论：`http_transport.h`/`node_master.h` 只在 `DSWY_NODE_ENABLED` 下引入；该宏由 `dswy_message_node` 目标公开定义，需链接该库（nlohmann_json 存在时才生成）。

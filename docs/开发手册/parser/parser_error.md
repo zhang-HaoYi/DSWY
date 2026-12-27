@@ -18,14 +18,14 @@
 
 | 范围 | 说明 |
 |---|---|
-| 负责 | parser 分支的错误枚举、错误文字、`mylib::error_code` 映射、`parser_result<T>` 返回值包装 |
+| 负责 | parser 分支的错误枚举、错误文字、`dswy::error_code` 映射、`parser_result<T>` 返回值包装 |
 | 不负责 | 具体格式的解析逻辑；日志输出；异常类型的定义 |
 
 设计要点：
 
 - 解析类 API 以 `parser_result<T>` 返回失败，不以异常报告解析错误。取值接口（如 `as_number()`）仍可抛异常，见 [json_value.md §5](json/json_value.md#5-行为详解)。
-- `parser::error` 与项目级 `mylib::error_code` 分离，跨模块传播时经 `to_mylib_error` 转换。
-- 头文件自带实现（`error_message`、`to_mylib_error`、`parser_result` 全部 inline 或模板），任何编译单元包含即可用。
+- `parser::error` 与项目级 `dswy::error_code` 分离，跨模块传播时经 `to_dswy_error` 转换（旧名 `to_mylib_error` 内联转发）。
+- 头文件自带实现（`error_message`、`to_dswy_error`、`parser_result` 全部 inline 或模板），任何编译单元包含即可用。
 
 ## 2. 引入方式与依赖
 
@@ -40,12 +40,12 @@ parser_error.hpp
 ├── #include <string>                → 标准库
 ├── #include <optional>              → 标准库
 ├── #include <utility>               → 标准库
-└── #include "../mylib/result.hpp"   → include/mylib/result.hpp（mylib::error_code、mylib::result）
+└── #include "../dswy/result.hpp"    → include/dswy/result.hpp（dswy::error_code、dswy::result；旧路径 include/mylib/result.hpp 为兼容转发头）
 ```
 
 | 依赖 | 用途 |
 |---|---|
-| `include/mylib/result.hpp` | `mylib::error_code` 枚举（映射目标）、`mylib::result` 类型 |
+| `include/dswy/result.hpp` | `dswy::error_code` 枚举（映射目标）、`dswy::result` 类型 |
 
 ## 3. 类型定义
 
@@ -65,9 +65,9 @@ parser_error.hpp
 | `parse_error` | 9 | 解析错误 | ONNX wire-format 非法、缺 GraphProto、nlohmann JSON 解析失败 |
 | `internal_error` | 10 | 内部错误 | 映射兜底 |
 
-### 3.2 `mylib::error_code` 映射
+### 3.2 `dswy::error_code` 映射
 
-| `parser::error` | `mylib::error_code` |
+| `parser::error` | `dswy::error_code` |
 |---|---|
 | `success` | `success` |
 | `syntax_error`、`unexpected_token`、`unexpected_eof`、`parse_error` | `parse_error` |
@@ -105,17 +105,18 @@ inline std::string error_message(error e);
 1. 按枚举值逐项匹配，返回固定中文串。
 2. 落入 `default` 分支返回 `"未知错误"`。
 
-### 4.2 `to_mylib_error`
+### 4.2 `to_dswy_error`
 
 ```cpp
-inline mylib::error_code to_mylib_error(error e) noexcept;
+inline dswy::error_code to_dswy_error(error e) noexcept;
+inline dswy::error_code to_mylib_error(error e) noexcept;  // 旧名内联转发
 ```
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `e` | `error` | 错误枚举值 |
 
-返回值映射见 [§3.2](#32-myliberror_code-映射)。函数不抛异常。
+返回值映射见 [§3.2](#32-dswyerror_code-映射)。函数不抛异常。旧名 `to_mylib_error` 保留为同签名内联转发。
 
 ### 4.3 `parser_result` 静态构造
 
@@ -233,6 +234,6 @@ int main() {
 
 **为什么 `error_string()` 返回的不是枚举描述？** `error_string()` 优先返回构造时传入的 `message_`，只有描述为空才回落到 `error_message(error_)`。要拿固定枚举文字，直接调用 `error_message(r.error())`。
 
-**`type_mismatch` 为什么映射到 `invalid_argument`？** 实现把类型不匹配视为调用方传参不当，映射表见 [§3.2](#32-myliberror_code-映射)。跨模块比较错误码时用 `mylib::error_code`，不要假设一一对应。
+**`type_mismatch` 为什么映射到 `invalid_argument`？** 实现把类型不匹配视为调用方传参不当，映射表见 [§3.2](#32-dswyerror_code-映射)。跨模块比较错误码时用 `dswy::error_code`，不要假设一一对应。
 
-**能把 `parser_result<void>` 当返回类型吗？** 不行。`success(T value)` 要求 `T` 可构造、可移动入 `std::optional<T>`，`void` 不满足。无返回值的 API 见 [model_json_parser.md §4.1](json/model_json_parser.md#41-save)，它使用 `mylib::result<void>`。
+**能把 `parser_result<void>` 当返回类型吗？** 不行。`success(T value)` 要求 `T` 可构造、可移动入 `std::optional<T>`，`void` 不满足。无返回值的 API 见 [model_json_parser.md §4.1](json/model_json_parser.md#41-save)，它使用 `dswy::result<void>`。

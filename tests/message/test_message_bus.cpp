@@ -31,8 +31,8 @@
 #include <vector>
 #include <string>
 
-using namespace message::core;
-using namespace message::node;
+using namespace MES::core;
+using namespace MES::node;
 
 static int g_passed = 0;
 static int g_failed = 0;

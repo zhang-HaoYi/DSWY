@@ -8,7 +8,7 @@
 # ------------------------------------------------------------------------------
 include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/DSWYDebugConfig.cmake")
 
-mylib_add_library(
+dswy_add_library(
     NAME debug_test
     SOURCES
         test_registry.cpp
@@ -37,7 +37,7 @@ endif()
 # 仅 DSWY_ENABLE_ASAN 启用态构建本目标，关闭态链接集与现状一致；
 # comm 依赖只挂在本独立目标上，dswy_debug 核心与 dswy_debug_test 不新增 comm 依赖。
 if(DSWY_ENABLE_ASAN)
-    mylib_add_library(
+    dswy_add_library(
         NAME debug_test_asan
         SOURCES
             asan/asan_pipeline.cpp

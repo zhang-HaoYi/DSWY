@@ -10,7 +10,7 @@
 #include <string>
 #include <memory>
 
-namespace message::node {
+namespace MES::node {
 
 /**
  * @brief 发布者模板类
@@ -67,4 +67,4 @@ private:
     size_t queue_size_ = 10;
 };
 
-} // namespace message::node
+} // namespace MES::node

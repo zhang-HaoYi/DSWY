@@ -29,7 +29,7 @@
 
 | 别名 | 定义 | 说明 |
 |---|---|---|
-| `python::python_result<T>` | `comm::comm_result<T>` | = `mylib::result<T, communication_error>` |
+| `python::python_result<T>` | `comm::comm_result<T>` | = `dswy::result<T, communication_error>` |
 
 全局状态：`static std::filesystem::path g_python_path;`（进程内单例）。
 

@@ -2,18 +2,18 @@
 
 > 模块文件：`include/communication/docker/docker_error.hpp`（header-only，无对应 `.cpp`）
 > 命名空间：`docker_ipc`
-> 职责：定义 docker 领域错误枚举 `docker_error`、结果别名 `docker_result<T>`、ADL 中文描述与 `to_mylib_error` 映射。
+> 职责：定义 docker 领域错误枚举 `docker_error`、结果别名 `docker_result<T>`、ADL 中文描述与 `to_dswy_error` 映射（旧名 `to_mylib_error` 别名转发）。
 > 交叉：使用方 [docker_ipc.md](./docker_ipc.md)、[detail/docker_transport.md](./detail/docker_transport.md)。
 
 ## 1. 模块定位
 
-仿 aria2c 的请求/响应模型，统一 docker 子模块的错误返回。第一项必须 `success = 0`（源码注释明确，符合 `mylib::result` 成功判定）。
+仿 aria2c 的请求/响应模型，统一 docker 子模块的错误返回。第一项必须 `success = 0`（源码注释明确，符合 `dswy::result` 成功判定）。
 
 ## 2. 类型定义
 
 ### 2.1 docker_error 枚举
 
-| 枚举值 | 中文描述（`error_message`） | `to_mylib_error` | 典型触发 |
+| 枚举值 | 中文描述（`error_message`） | `to_dswy_error` | 典型触发 |
 |---|---|---|---|
 | `success` | 成功 | `success` | 正常 |
 | `not_available` | Docker 可执行文件未找到 | `not_found` | PATH 无 docker |
@@ -29,7 +29,7 @@
 
 ## 3. docker_result<T>
 
-`mylib::result<T, docker_error>`。
+`dswy::result<T, docker_error>`。
 
 ## 4. 常见问题
 

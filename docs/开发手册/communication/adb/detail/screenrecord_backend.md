@@ -1,7 +1,7 @@
 # communication / adb detail/screenrecord_backend 开发手册
 
 > 模块文件：声明 `include/communication/adb/detail/screenrecord_backend.hpp`，实现 `src/communication/adb/detail/screenrecord_backend.cpp`
-> 命名空间：`comm::adb::detail`（不导出）
+> 命名空间：`comm::adb::detail`（detail 符号跨 TU/单测使用，以 `DSWY_API` 导出，非对外承诺 API）
 > 职责：屏幕流可注入后端——`stream_engine`（泵）、进程工厂/时钟/探测（可替换，便于离线单测）、命令 argv 构造、能力缓存、时限策略。
 > 交叉：门面 [../screen_stream.md](../screen_stream.md)、编解码 [envelope.md](./envelope.md)、切分 [nal.md](./nal.md)、状态机 [stream_state.md](./stream_state.md)。
 

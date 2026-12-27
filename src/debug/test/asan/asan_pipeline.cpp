@@ -82,7 +82,7 @@ bool command_line_has_asan_directive() {
 // 以可复现方式验证父实例 comm::ProcessPipe 链路与 stderr 解析。
 void check_injected_report() {
     std::string inject;
-    if (!mylib::debug::env_on(kInjectReportEnv, inject) || inject != "1") {
+    if (!dswy::debug::env_on(kInjectReportEnv, inject) || inject != "1") {
         return;
     }
     if (!command_line_has_asan_directive()) {

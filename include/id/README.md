@@ -39,20 +39,22 @@ ID 模块提供唯一标识符（UID）生成与管理功能。采用单例模�
 
 ### 规格常量
 
-| 常量 | 值 | 说明 |
+| 常量（规范名） | 值 | 说明 |
 |------|----|------|
-| `sk_token_printable_len` | 32 | `sk-` 之后的可打印随机体位数 |
-| `sk_token_total_len` | 35 | token 总长度（`sk-` 3 + 随机体 32） |
+| `kSkTokenPrintableLen` | 32 | `sk-` 之后的可打印随机体位数 |
+| `kSkTokenTotalLen` | 35 | token 总长度（`sk-` 3 + 随机体 32） |
+
+> 兼容别名：`sk_token_printable_len` 与 `sk_token_total_len` 为历史常量名，在头文件内等价转发到上述规范名，新代码一律使用 k 前缀规范名。
 
 > **规格说明（父裁定 2026-11-24 定案）**：token 总长 **35**，布局为固定前缀 `sk-`
 > （下标 0..2）+ 恰好 32 个 0x21-0x7E 随机字符（下标 3..34，CSPRNG 全区间均匀取样，
 > 含大小写与特殊字符），大小写敏感。
 > 历史歧义（一行备查）：原稿「总长 34」为算术笔误（3+32=35），初版曾按 34 落地为 31 位
 > 随机体，父裁定后更正。**回退方式**：`src/id/uid.cpp` 有编译期断言
-> `static_assert(sk_token_printable_len + 3 == sk_token_total_len)`，故回退到总长 34 必须
-> **同时**把 `sk_token_printable_len` 改为 31、`sk_token_total_len` 改为 34（两者须始终满足
+> `static_assert(kSkTokenPrintableLen + 3 == kSkTokenTotalLen)`，故回退到总长 34 必须
+> **同时**把 `kSkTokenPrintableLen` 改为 31、`kSkTokenTotalLen` 改为 34（两者须始终满足
 > 「随机体位数 + 3 = 总长」）；只改其中一个会**编译失败**（不是运行时行为变化）。
-> 生成与校验的函数体逻辑确实零改动（`generate_sk_token` 按 `sk_token_total_len` 补位、
+> 生成与校验的函数体逻辑确实零改动（`generate_sk_token` 按 `kSkTokenTotalLen` 补位、
 > `is_valid_sk_token` 按同一常量判长度并从下标 3 起判字符集）。
 
 ---
@@ -211,8 +213,8 @@ src/id/uid.cpp
 |---|---|
 | 构建目标 | dswy_id |
 | 统合入口 | cmake/DSWYDebugConfig.cmake；C++ 侧条件变量见 include/debug/debug_config.hpp |
-| 导出宏兼容 | DSWY_ID_COMPILE_DEFS（别名 MYLIB_ID_COMPILE_DEFS）统一登记 MYLIB_EXPORTS 与 DSWY_EXPORTS；include/config.hpp 以 DSWY_API 为规范导出宏（兼容别名 MYLIB_API），静态构建优先 |
-| 测试目标 | test_id（tests/id/CMakeLists.txt，源文件 tests/id/test_id.cpp），使用 debug::test 框架；既是 id 模块唯一单测目标，也是模块级总编译目标，输出 build/tests/<配置>/id/test_id.exe |
+| 导出宏兼容 | DSWY_ID_COMPILE_DEFS（别名 MYLIB_ID_COMPILE_DEFS）统一登记 DSWY_EXPORTS（规范名）与 MYLIB_EXPORTS（兼容）；include/config.hpp 以 DSWY_API 为规范导出宏（兼容别名 MYLIB_API），静态构建优先 |
+| 测试目标 | test_id（tests/id/CMakeLists.txt 以 dswy_add_simple_test(test_id id debug_test) 注册，源文件 tests/id/test_id.cpp），使用 debug::test 框架；既是 id 模块唯一单测目标，也是模块级总编译目标，输出 build/tests/<配置>/id/test_id.exe |
 | 测试覆盖 | UID 创建与递增、引用计数、UID 复用、自动生成与设置、比较与赋值、多线程安全、流输出、sk-32 token 格式与恒定时间比较，共 9 个用例 |
 
 ---
@@ -233,7 +235,8 @@ src/id/uid.cpp
 8. **恒定时间比较**：校验提交 token 请统一用 `sk_token_equal()`，不要用 `operator==` 直比，
    以免通过响应时间差逐字节探测出台账中的令牌
 9. **规格定案（34→35）**：总长 35 = `sk-` + 恰好 32 位随机体，父裁定 2026-11-24（原稿
-   「总长 34」为算术笔误 3+32=35）。**回退须同时改两个常量**：`sk_token_printable_len`
-   与 `sk_token_total_len` 必须始终满足「随机体位数 + 3 = 总长」（`src/id/uid.cpp` 有
+   「总长 34」为算术笔误 3+32=35）。**回退须同时改两个常量**：`kSkTokenPrintableLen`
+   与 `kSkTokenTotalLen` 必须始终满足「随机体位数 + 3 = 总长」（`src/id/uid.cpp` 有
    `static_assert` 守卫，单改一个直接编译失败）；生成/校验逻辑本身零改动。
+   历史名 `sk_token_printable_len` / `sk_token_total_len` 仅为兼容别名。
    历史歧义见上文「规格说明」与 `uid.hpp` 注释

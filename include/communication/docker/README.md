@@ -9,7 +9,7 @@ Docker IPC 子模块提供一套仿 aria2c 进程间通信架构的 Docker 命�
 - **原始命令透传**：接收用户输入的字符串格式 Docker 命令并执行；
 - **常用命令封装**：容器管理、镜像操作、网络配置等高层 API；
 - **跨平台 API 一致**：Linux 平台完整实现，Windows 平台保留相同接口但内部为空桩；
-- **统一错误处理**：所有公共 API 返回 `mylib::result<T, docker_error>`。
+- **统一错误处理**：所有公共 API 返回 `dswy::result<T, docker_error>`。
 
 ## 核心类/函数
 

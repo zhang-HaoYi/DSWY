@@ -2,7 +2,7 @@
  * @file config.cpp
  * @brief 配置文件管理模块实现
  *
- * 使用 mylib::result<T, config::error> 统一返回操作结果。
+ * 使用 dswy::result<T, config::error> 统一返回操作结果。
  */
 
 #include "config/config.hpp"

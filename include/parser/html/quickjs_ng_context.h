@@ -3,7 +3,7 @@
 /// @file quickjs_ng_context.h
 /// @brief QuickJS-ng JS 引擎桥接实现
 ///
-/// 当 DSWY_PARSER_ENABLED 宏启用时，提供 QuickJS-ng 的具体实现。
+/// 当 DSWY_PARSER_JS_ENABLED 宏启用时，提供 QuickJS-ng 的具体实现。
 
 // ==============================================================================
 // 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
@@ -11,7 +11,6 @@
 
 #include "../../config.hpp"
 #include "js_bridge.h"
-#include <quickjs.h>
 #include <string>
 #include <functional>
 #include <memory>
@@ -39,7 +38,7 @@
 // ==============================================================================
 
 #ifdef DSWY_PARSER_JS_ENABLED
-#ifdef DSWY_PARSER_JS_ENABLED
+#include <quickjs.h>
 namespace parser::html {
 
 /// QuickJS-ng JS 上下文实现

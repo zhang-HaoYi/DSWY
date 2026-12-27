@@ -14,8 +14,9 @@
 #include <mutex>
 #include <cstdint>
 #include "../../config.hpp"
+#include "../message_compat.h"
 
-namespace message::core {
+namespace MES::core {
 
 /**
  * @brief 进程内消息总线
@@ -85,4 +86,4 @@ private:
     std::unordered_map<std::string, std::shared_ptr<message_queue<std::string>>> topic_queues_;
 };
 
-} // namespace message::core
+} // namespace MES::core

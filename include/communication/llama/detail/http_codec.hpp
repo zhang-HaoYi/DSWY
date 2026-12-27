@@ -3,7 +3,8 @@
  * @brief HTTP 报文编解码（实现细节）
  * @details 请求序列化与响应解析独立于套接字，便于单测用合成字节流钉住口径。
  *          响应解析支持 Content-Length 与 Transfer-Encoding: chunked。
- *          约束：detail 头不加 DSWY_API，公共头不得包含。
+ *          约束：detail 符号跨 TU（含单测）使用，以 DSWY_API 导出（非对外承诺 API）；
+ *          公共头不得包含。
  */
 
 #pragma once
@@ -35,20 +36,20 @@ namespace comm::llama::detail {
  * @details 追加 Connection: close（每次请求独立建连）；body 为空发 Content-Length: 0。
  *          路径不含 CR/LF（调用方负责校验，见 socket 传输的参数检查）。
  */
-std::string build_request_bytes(const HttpRequest& request);
+DSWY_API std::string build_request_bytes(const HttpRequest& request);
 
 /**
  * @brief 解析完整响应字节（状态行 + 头部 + 体）
  * @param raw 已收齐的完整响应
  * @details chunked 自动解码；声明的 Content-Length 与实际体长度不符返回 parse_error。
  */
-llama_result<HttpResponse> parse_response(const std::string& raw);
+DSWY_API llama_result<HttpResponse> parse_response(const std::string& raw);
 
 /**
  * @brief Transfer-Encoding: chunked 解码
  * @return 解码后的体；分块结构非法返回 parse_error
  */
-llama_result<std::string> dechunk(const std::string& body);
+DSWY_API llama_result<std::string> dechunk(const std::string& body);
 
 /**
  * @brief 判断响应字节是否已收齐（socket 传输的读循环用）
@@ -59,6 +60,6 @@ llama_result<std::string> dechunk(const std::string& body);
  *          按其长度判断；chunked 按终止块判断；两者皆无时输出 false，
  *          读到对端关闭后由调用方置 true。
  */
-bool response_bytes_complete(const std::string& raw, bool& complete);
+DSWY_API bool response_bytes_complete(const std::string& raw, bool& complete);
 
 } // namespace comm::llama::detail

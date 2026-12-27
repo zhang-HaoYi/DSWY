@@ -99,7 +99,7 @@ void unset_env_var(const char* name) {
 
 std::string get_env_var(const char* name) {
     std::string value;
-    mylib::debug::env_on(name, value);
+    dswy::debug::env_on(name, value);
     return value;
 }
 

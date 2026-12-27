@@ -63,7 +63,7 @@ debug 分支提供两组能力。第一组是运行期调试设施：断言钩�
 | `src/debug/CMakeLists.txt` | 目标 `dswy_debug`，平台源选择与链接配置 |
 | `src/debug/test/CMakeLists.txt` | 目标 `dswy_debug_test`，测试框架可选组件 |
 
-`src/debug/CMakeLists.txt` 用 `mylib_add_library(NAME debug ...)` 建目标并追加 `dswy_debug` 别名，`DEPENDS message`，Windows 加链 `dbghelp`，UNIX 加链 `${CMAKE_DL_LIBS}`。测试框架由规范选项 `DSWY_BUILD_TESTING`（默认 `OFF`，与历史入口 `DEBUG_BUILD_TESTING` 双向同步）或 `DSWY_BUILD_TESTS` 控制是否 `add_subdirectory(test)`；统合入口为 `cmake/DSWYDebugConfig.cmake` 与 `include/debug/debug_config.hpp`，`cmake/Variables.cmake` 末尾追加 DSWY_* 派生别名。rhi 侧调试层唯一入口与全部调试/性能旁路开关的统一映射表见 [rhi/debug 统一映射表](../rhi/debug/README.md)。
+`src/debug/CMakeLists.txt` 用 `dswy_add_library(NAME debug ...)` 建目标 `dswy_debug`（`mylib_add_library` 为别名区转发旧名），`DEPENDS message`，Windows 加链 `dbghelp`，UNIX 加链 `${CMAKE_DL_LIBS}`。测试框架由规范选项 `DSWY_BUILD_TESTING`（默认 `OFF`，与历史入口 `DEBUG_BUILD_TESTING` 双向同步）或 `DSWY_BUILD_TESTS` 控制是否 `add_subdirectory(test)`；统合入口为 `cmake/DSWYDebugConfig.cmake` 与 `include/debug/debug_config.hpp`，`cmake/Variables.cmake` 末尾追加 DSWY_* 派生别名。rhi 侧调试层唯一入口与全部调试/性能旁路开关的统一映射表见 [rhi/debug 统一映射表](../rhi/debug/README.md)。
 
 ### 2.3 手册文件
 
@@ -71,7 +71,7 @@ debug 分支提供两组能力。第一组是运行期调试设施：断言钩�
 
 ### 2.4 测试目标（tests/debug）
 
-测试层级镜像源码树放在 `tests/debug/`（STANDARDS §4.3），全部经 `mylib_add_simple_test` 注册 CTest（STANDARDS §4.5），输出到 `build/tests/<构建类型>/debug/`；聚合目标 `test_debug`（STANDARDS §4.6）覆盖本目录全部目标：
+测试层级镜像源码树放在 `tests/debug/`（STANDARDS §4.3），全部经 `dswy_add_simple_test` 注册 CTest（STANDARDS §4.5），输出到 `build/tests/<构建类型>/debug/`；聚合目标 `test_debug`（STANDARDS §4.6）覆盖本目录全部目标：
 
 | 目标 | 源文件 | 覆盖 |
 |---|---|---|
@@ -144,14 +144,14 @@ CMake（目标名以 `src/debug/CMakeLists.txt` 为准）：
 
 ```cmake
 target_link_libraries(your_app PRIVATE
-    mylib_debug)          # 断言、栈回溯、符号解析
+    dswy_debug)           # 断言、栈回溯、符号解析（旧名 mylib_debug 由别名区保留）
 
 # 测试框架需 DSWY_BUILD_TESTING（兼容 DEBUG_BUILD_TESTING）或 DSWY_BUILD_TESTS 打开构建
 target_link_libraries(your_test PRIVATE
-    mylib_debug_test)     # 内部依赖 mylib_debug
+    dswy_debug_test)      # 内部依赖 dswy_debug
 ```
 
-语言标准：源码使用嵌套命名空间 `namespace debug::test`（C++17 起），`mylib_add_library` 实际设定的标准未核对（见待确认清单）。
+语言标准：源码使用嵌套命名空间 `namespace debug::test`（C++17 起），`dswy_add_library` 实际设定的标准未核对（见待确认清单）。
 
 最小示例（已编译运行）：
 
@@ -208,7 +208,7 @@ still running
 依赖树：
 
 ```text
-mylib_debug_test ──── mylib_debug ──── message（CMake DEPENDS）
+dswy_debug_test ──── dswy_debug ──── dswy_message（CMake DEPENDS）
     │                     │
     │                     ├─ Windows：dbghelp（符号解析）
     │                     └─ POSIX：dl（dladdr）
@@ -233,10 +233,10 @@ mylib_debug_test ──── mylib_debug ──── message（CMake DEPENDS�
 - 写单元测试：[test/test_case.md §4](test/test_case.md) 定义用例，[test/test_assertions.md §4](test/test_assertions.md) 查断言宏，[test/test_runner.md §4](test/test_runner.md) 配置入口。
 - 排查测试与断言的怪行为：各手册第 5 章是行为矩阵与易错点，`> ⚠️` 是实现核对过的坑，`> 💡` 是用法提示。手册签名逐字取自源码，改源码后以源码为准。
 
-交付说明：按用户最高约束，本次以"无既有样例手册"为前提，采用默认体例编写，体例与 `docs/开发手册/ui` 下既有手册一致。事实来源为 `include/debug/`（只读）与其衍生实现、构建文件 `src/debug/`。手册树未覆盖范围为 `message` 等分支与 `mylib_add_library` 的定义。
+交付说明：按用户最高约束，本次以"无既有样例手册"为前提，采用默认体例编写，体例与 `docs/开发手册/ui` 下既有手册一致。事实来源为 `include/debug/`（只读）与其衍生实现、构建文件 `src/debug/`。手册树未覆盖范围为 `message` 等分支与 `dswy_add_library` 的定义。
 
 > 待确认清单（全分支汇总）：
-> 1. `mylib_add_library` 的实现、产物类型与语言标准未核对（不在授权读取范围）；目标名 `mylib_debug`、`mylib_debug_test` 取自构建文件中的显式引用。
+> 1. `dswy_add_library` 的实现、产物类型与语言标准未核对（不在授权读取范围）；目标名 `dswy_debug`、`dswy_debug_test` 取自构建文件中的显式引用。
 > 2. CMake `DEPENDS message` 指向的 `message` 模块交叉行为未核对。
 > 3. 示例已用 MinGW g++ 15.2 编译核对；assert、stacktrace、symbol、test_case、debug 的示例已运行验证。test、test_assertions、test_runner 与 test_fixture 的示例因 `test_runner.cpp` 的 MSVC SEH 语法在 MinGW 下无法链接运行，输出按源码推导。
 > 4. `include/debug/README.md` 与实现的差异（Release 行为描述、手册路径）已修复，现状与本手册一致，见 §2.1。

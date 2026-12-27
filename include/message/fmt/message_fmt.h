@@ -31,6 +31,8 @@
 #include <iomanip>
 #include <cctype>
 
+#include "../../config.hpp"
+
 namespace MES {
 namespace fmt {
 
@@ -50,12 +52,12 @@ namespace fmt {
      *   MES::fmt::register_placeholder("BUILD", []() { return "v1.2.3"; });
      *   print(MES::_inf, "版本: {BUILD}");  // → "版本: v1.2.3"
      */
-    void register_placeholder(const std::string& name, PlaceholderResolver resolver);
+    DSWY_API void register_placeholder(const std::string& name, PlaceholderResolver resolver);
 
     /**
      * @brief 获取所有已注册的占位符（只读引用）
      */
-    const std::map<std::string, PlaceholderResolver>& get_placeholders();
+    DSWY_API const std::map<std::string, PlaceholderResolver>& get_placeholders();
 
     /**
      * @brief 替换字符串中的所有已注册内置占位符
@@ -64,7 +66,7 @@ namespace fmt {
      *
      * 先调用此函数完成阶段1，再调用 format() 完成阶段2。
      */
-    std::string replace_placeholders(const std::string& input);
+    DSWY_API std::string replace_placeholders(const std::string& input);
 
     /**
      * @brief 将单个参数转换为 std::string

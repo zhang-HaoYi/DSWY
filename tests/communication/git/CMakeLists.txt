@@ -19,4 +19,4 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/DSWYDebugConfig.cmake")
 # ------------------------------------------------------------------------------
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/communication/git")
 
-mylib_add_simple_test(test_git communication_git debug_test)
+dswy_add_simple_test(test_git communication_git debug_test)

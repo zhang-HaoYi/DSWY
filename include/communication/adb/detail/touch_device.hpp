@@ -19,7 +19,8 @@
  *   矩阵 [0 1 0; -1 0 1080]，即面板(x,y) → 应用(y, 1080-x)，取逆得上述 ROTATION_90 公式；
  *   screencap 输出 1920x1080（逻辑）而面板是 1080x1920，佐证逻辑尺寸与面板尺寸需按 rotation 互换。
  *
- * 约束：detail 头不加 DSWY_API、不 include process_pipe/thread_pool/memory_token；
+ * 约束：detail 符号跨 TU（含单测）使用，以 DSWY_API 导出（非对外承诺 API）；
+ *       不 include process_pipe/thread_pool/memory_token；
  *       所有设备访问都经可注入的 touch_exec（一次性命令执行），因此解析/映射可离线单测。
  */
 
@@ -119,7 +120,8 @@ struct touch_geometry {
  * @param out 追加解析出的设备（含非 MT 设备；由 select_touch_device 过滤）
  * @return 至少解析出一个设备块时返回 true
  */
-bool parse_getevent_devices(const std::string& text, std::vector<touch_device_info>& out);
+DSWY_API bool parse_getevent_devices(const std::string& text,
+                                     std::vector<touch_device_info>& out);
 
 /**
  * @brief 从候选设备中挑出触摸设备
@@ -127,7 +129,8 @@ bool parse_getevent_devices(const std::string& text, std::vector<touch_device_in
  *
  * 选择顺序：含 ABS_MT_POSITION_X/Y 且 INPUT_PROP_DIRECT → 含 MT 能力 → 无。
  */
-adb_result<touch_device_info> select_touch_device(const std::vector<touch_device_info>& devices);
+DSWY_API adb_result<touch_device_info> select_touch_device(
+    const std::vector<touch_device_info>& devices);
 
 /**
  * @brief 解析 wm size 文本
@@ -135,7 +138,7 @@ adb_result<touch_device_info> select_touch_device(const std::vector<touch_device
  * @param width,height 输出尺寸（优先 Override size）
  * @return 解析成功
  */
-bool parse_wm_size(const std::string& text, int& width, int& height);
+DSWY_API bool parse_wm_size(const std::string& text, int& width, int& height);
 
 /**
  * @brief 解析 wm density 文本
@@ -143,13 +146,13 @@ bool parse_wm_size(const std::string& text, int& width, int& height);
  * @param density 输出密度（dpi）
  * @return 解析成功
  */
-bool parse_wm_density(const std::string& text, int& density);
+DSWY_API bool parse_wm_density(const std::string& text, int& density);
 
 /**
  * @brief 从 dumpsys input 文本解析 SurfaceOrientation
  * @return 0/1/2/3（AOSP 枚举，单位 90°），未找到返回 -1
  */
-int parse_surface_orientation(const std::string& text);
+DSWY_API int parse_surface_orientation(const std::string& text);
 
 /**
  * @brief 从 dumpsys window displays 文本的 cur=WxH 推断 rotation
@@ -157,12 +160,12 @@ int parse_surface_orientation(const std::string& text);
  * @param panel_width,panel_height 面板尺寸
  * @return 0/90（无法区分 90 与 270），未找到返回 -1
  */
-int rotation_from_display_cur(const std::string& text, int panel_width, int panel_height);
+DSWY_API int rotation_from_display_cur(const std::string& text, int panel_width, int panel_height);
 
 /**
  * @brief 按 rotation 计算逻辑显示尺寸（panel 与 logical 在 90/270 时互换）
  */
-void compute_logical_size(touch_screen_info& screen);
+DSWY_API void compute_logical_size(touch_screen_info& screen);
 
 // ============================================================================
 // 发现（经可注入 touch_exec）
@@ -173,7 +176,7 @@ void compute_logical_size(touch_screen_info& screen);
  * @param exec 一次性命令执行
  * @return 触摸设备信息；找不到返回 device_not_found（message 明确说明）
  */
-adb_result<touch_device_info> discover_touch_device(const touch_exec& exec);
+DSWY_API adb_result<touch_device_info> discover_touch_device(const touch_exec& exec);
 
 /**
  * @brief 发现屏幕几何（wm size + wm density + rotation 探测）
@@ -181,7 +184,8 @@ adb_result<touch_device_info> discover_touch_device(const touch_exec& exec);
  * @param rotation_override -1 = 自动探测；0/90/180/270 = 强制
  * @return 屏幕几何；wm size 解析失败返回能力错误（message 说明）
  */
-adb_result<touch_screen_info> discover_screen_geometry(const touch_exec& exec, int rotation_override);
+DSWY_API adb_result<touch_screen_info> discover_screen_geometry(const touch_exec& exec,
+                                                                int rotation_override);
 
 // ============================================================================
 // 坐标映射（纯函数；接线到 plan_sendevent_gesture）
@@ -194,7 +198,7 @@ adb_result<touch_screen_info> discover_screen_geometry(const touch_exec& exec, i
  * @param range raw 范围（闭区间）
  * @return raw = min + round(panel_value * (max - min + 1) / panel_span)，并钳制到 [min, max]
  */
-int map_panel_to_raw(double panel_value, int panel_span, const touch_raw_range& range);
+DSWY_API int map_panel_to_raw(double panel_value, int panel_span, const touch_raw_range& range);
 
 /**
  * @brief 逻辑坐标 → raw 坐标
@@ -202,11 +206,13 @@ int map_panel_to_raw(double panel_value, int panel_span, const touch_raw_range& 
  * @param x,y 逻辑坐标（当前朝向，左上原点；越界会被钳制到逻辑显示范围内）
  * @param raw_x,raw_y 输出 raw 坐标（已钳制到设备范围）
  */
-void map_logical_to_raw(const touch_geometry& geo, double x, double y, int& raw_x, int& raw_y);
+DSWY_API void map_logical_to_raw(const touch_geometry& geo, double x, double y, int& raw_x,
+                                 int& raw_y);
 
 /**
  * @brief 生成 plan_sendevent_gesture 需要的映射函数（捕获几何快照）
  */
-std::function<void(double, double, int&, int&)> make_point_mapper(const touch_geometry& geo);
+DSWY_API std::function<void(double, double, int&, int&)> make_point_mapper(
+    const touch_geometry& geo);
 
 } // namespace comm::adb::detail

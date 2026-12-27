@@ -1,9 +1,29 @@
 #include "communication/whisper/detail/whisper_config.hpp"
 #include "file/path.hpp"
 #include "message/print.hpp"
+#include "debug/env.hpp"
 #include <cstdlib>
 
 namespace whisper::detail {
+
+namespace {
+
+/// Whisper 运行时覆盖键：规范名 DSWY_WHISPER_RUNTIME_PATH（env_on 自动回退 MYLIB_ 同名键），
+/// 无前缀历史键 WHISPER_RUNTIME_PATH 作为显式兼容回退保留
+constexpr const char* kWhisperRuntimePathEnvVar = "DSWY_WHISPER_RUNTIME_PATH";
+constexpr const char* kWhisperRuntimePathLegacyEnvVar = "WHISPER_RUNTIME_PATH";
+
+/// 读取运行时路径覆盖值（未设置返回空串）
+std::string read_runtime_path_env() {
+    std::string value;
+    if (dswy::debug::env_on(kWhisperRuntimePathEnvVar, value)) {
+        return value;
+    }
+    const char* legacy = std::getenv(kWhisperRuntimePathLegacyEnvVar);
+    return (legacy == nullptr) ? std::string() : std::string(legacy);
+}
+
+} // namespace
 
 std::string whisper_config::s_exe_dir_cache;
 
@@ -41,10 +61,10 @@ std::string whisper_config::resolve_worker() {
         return found;
     }
 
-    const char* env = std::getenv("WHISPER_RUNTIME_PATH");
-    if (env && std::string(env).find("whisper_worker") != std::string::npos) {
+    const std::string env = read_runtime_path_env();
+    if (!env.empty() && env.find("whisper_worker") != std::string::npos) {
         print(MES::_log, "whisper: worker path resolved to {}", env);
-        return std::string(env);
+        return env;
     }
 
     print(MES::_log, "whisper: worker not found");

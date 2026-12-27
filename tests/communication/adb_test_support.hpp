@@ -3,7 +3,7 @@
  * @brief communication/adb 测试辅助（合成 Annex-B 码流、切块、字节篡改）
  * @details 仅被 tests/communication/test_adb.cpp 包含；不引入任何外部依赖，
  *          也不包含库内部实现头（除公共的 envelope_view.hpp 用于常量）。
- *          由 mylib_add_simple_test 直接编译 test_adb.cpp 即可（同目录 quoted include）。
+ *          由 dswy_add_simple_test 直接编译 test_adb.cpp 即可（同目录 quoted include）。
  */
 
 #pragma once

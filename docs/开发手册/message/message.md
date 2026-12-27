@@ -48,7 +48,7 @@ message.h
 | 问题 | 答案 |
 |---|---|
 | 与单独引 `print.hpp` 的差异 | 无：`print.hpp` 尾部已 `#include "api/message_api.h"`，二者最终符号集一致 |
-| 是否引入节点通信 | 否；`message::node` 需另引 `message/node/network_module.h` |
+| 是否引入节点通信 | 否；`MES::node` 需另引 `message/node/network_module.h` |
 | 是否有编译单元 | 否（header-only 转发头），不参与 `src/message/CMakeLists.txt` 的 SOURCES |
 
 ## 5. 完整示例

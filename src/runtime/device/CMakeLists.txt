@@ -27,7 +27,7 @@ else()
     set(DSWY_DEVICE_DXGI_LINK FALSE)
 endif()
 
-mylib_add_library(
+dswy_add_library(
     NAME runtime_device
     SOURCES ${DSWY_DEVICE_SOURCES}
     HEADERS

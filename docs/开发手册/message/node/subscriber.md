@@ -81,7 +81,7 @@ operator bool() const;
 #include <iostream>
 
 int main() {
-    auto node = message::node::node_handle::create("listener");
+    auto node = MES::node::node_handle::create("listener");
     auto sub = node->subscribe<nlohmann::json>("/camera/image",   // ① 创建即订阅
         [](const nlohmann::json& msg) {
             std::cout << "frame=" << msg.value("frame", -1) << "\n";

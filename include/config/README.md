@@ -2,7 +2,7 @@
 
 ## 模块概述
 
-Config 模块提供配置文件的加载、解析和缓存功能。基于 JSON 格式，支持嵌套键名查询，采用单例模式设计，线程安全。
+Config 模块提供配置文件的加载、解析和缓存功能。基于 JSON 格式，支持嵌套键名查询，采用单例模式设计，线程安全。另提供统一错误类型（`config_error.hpp`：`config::error` 与 `config_result<T>`）与多语言文本管理（`language.h`：`LanguageManager` 与语言便捷函数，纯头文件全内联）。
 
 ### 主要功能
 
@@ -21,7 +21,8 @@ Config 模块提供配置文件的加载、解析和缓存功能。基于 JSON �
 
 | 类名 | 说明 |
 |------|------|
-| `ConfigManager` | 配置管理器类（单例模式），提供配置加载、解析、缓存功能 |
+| `ConfigManager` | 配置管理器类（单例模式），提供配置加载、解析、缓存功能（声明于 config.hpp，实现于 src/config/config.cpp） |
+| `LanguageManager` | 语言管理器类（单例模式，header-only 全内联），提供语言加载、切换、翻译与占位符格式化 |
 
 ### 核心函数
 
@@ -30,10 +31,13 @@ Config 模块提供配置文件的加载、解析和缓存功能。基于 JSON �
 | `get_config()` | 获取 ConfigManager 单例引用 |
 | `load_config(path)` | 加载配置文件 |
 | `config_has(key)` | 检查配置项是否存在 |
-| `config_get_string(key, default)` | 获取字符串配置 |
-| `config_get_int(key, default)` | 获取整数配置 |
-| `config_get_double(key, default)` | 获取浮点数配置 |
-| `config_get_bool(key, default)` | 获取布尔值配置 |
+| `config_get_string(key)` | 获取字符串配置（返回 `config_result<std::string>`，缺省值用 `value_or`） |
+| `config_get_int(key)` | 获取整数配置 |
+| `config_get_double(key)` | 获取浮点数配置 |
+| `config_get_bool(key)` | 获取布尔值配置 |
+| `to_dswy_error(e)` | 将 `config::error` 映射到项目级 `dswy::error_code`（旧名 `to_mylib_error` 在别名区内联转发） |
+| `load_language` / `set_language` / `get_language` | 加载语言文件、切换当前语言、读取当前语言 |
+| `lang` / `lang_format` / `has_language` / `has_translation` | 获取翻译文本、格式化 `[中文文本]` 占位符、检查语言与词条是否存在 |
 
 ---
 
@@ -41,9 +45,9 @@ Config 模块提供配置文件的加载、解析和缓存功能。基于 JSON �
 
 ```
 config/
-├── config.hpp        # 配置管理器实现
-├── config_error.hpp  # 统一错误类型（config::error、config_result<T>）
-├── language.h        # 语言管理器
+├── config.hpp        # ConfigManager 声明与配置便捷函数
+├── config_error.hpp  # 统一错误类型（config::error、config_result<T>、error_message、to_dswy_error）
+├── language.h        # LanguageManager 与语言便捷函数（header-only 全内联）
 └── README.md         # 本文档
 ```
 
@@ -53,11 +57,11 @@ config/
 
 | 项目 | 声明 |
 |------|------|
-| 库目标 | dswy_config |
-| 规范导出宏 | DSWY_API（定义于 include/config.hpp，消费 DSWY_EXPORTS / MYLIB_EXPORTS 兼容入口） |
+| 库目标 | dswy_config（src/config/CMakeLists.txt 创建，依赖 dswy_message） |
+| 规范导出宏 | DSWY_API（定义于 include/config.hpp，消费 DSWY_EXPORTS 规范名 / MYLIB_EXPORTS 兼容入口；language.h 全内联不标注 DSWY_API） |
 | 规范 CMake 变量 | DSWY_CONFIG_SOURCES、DSWY_CONFIG_PUBLIC_INCLUDE_DIRS、DSWY_CONFIG_COMPILE_DEFS |
-| 兼容别名 | MYLIB_API、MYLIB_EXPORTS、MYLIB_CONFIG_*（保留向后兼容） |
-| 模块总编译目标 | test_config（同时为本模块唯一单测目标） |
+| 兼容别名 | mylib_config（ALIAS dswy_config）、MYLIB_API、MYLIB_EXPORTS、MYLIB_CONFIG_*（保留向后兼容） |
+| 模块总编译目标 | test_config（tests/config/CMakeLists.txt 以 dswy_add_simple_test(test_config config debug_test) 注册；同时为本模块唯一单测目标） |
 | 测试输出 | build/tests/<Release|Debug>/config/test_config.exe |
 | CTest 注册名 | test_config |
 
@@ -205,7 +209,12 @@ void load_from_string() {
 config.hpp
     ├── nlohmann/json.hpp    # JSON 解析库
     ├── message/print.hpp    # 日志输出模块
-    └── ../config.hpp         # 根目录库配置头文件（DSWY_API 定义点）
+    ├── ../config.hpp         # 根目录库配置头文件（DSWY_API 定义点）
+    └── config_error.hpp     # config::error 与 config_result<T>（经 dswy/result.hpp 引入 dswy::result）
+language.h
+    ├── config.hpp / config_error.hpp
+    ├── message/print.hpp    # 日志输出模块
+    └── file/path.hpp        # 可执行文件路径（默认语言文件定位）
 ```
 
 ---
@@ -214,6 +223,6 @@ config.hpp
 
 1. **键名格式**：嵌套键名使用点号分隔，如 `"database.host"`
 2. **线程安全**：ConfigManager 使用读写锁，支持多线程并发读取
-3. **返回值**：所有可能失败的操作均返回 `config::config_result<T>`，调用方通过 `.ok()` 判断并使用 `.value_or(default)` 提供默认值
-4. **错误信息**：`config::error` 提供 ADL 可用的 `error_message` 重载，`result.error_string()` 可输出中文描述
+3. **返回值**：所有可能失败的操作均返回 `config::config_result<T>`（即 `dswy::result<T, config::error>`），调用方通过 `.ok()` 判断并使用 `.value_or(default)` 提供默认值
+4. **错误信息**：`config::error` 提供 ADL 可用的 `error_message` 重载，`result.error_string()` 可输出中文描述；跨模块通用错误码经 `config::to_dswy_error()` 映射（旧名 `to_mylib_error` 保留内联转发）
 5. **单例模式**：ConfigManager 禁止拷贝和移动，只能通过 `get_instance()` 访问

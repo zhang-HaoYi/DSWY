@@ -18,5 +18,5 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/DSWYDebugConfig.cmake")
 # ------------------------------------------------------------------------------
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/communication/llama")
 
-mylib_add_simple_test(test_llama communication_llama debug_test)
-mylib_add_simple_test(test_llama_stream_transport communication_llama debug_test)
+dswy_add_simple_test(test_llama communication_llama debug_test)
+dswy_add_simple_test(test_llama_stream_transport communication_llama debug_test)

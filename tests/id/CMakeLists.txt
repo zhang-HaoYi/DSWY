@@ -19,4 +19,4 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/DSWYDebugConfig.cmake")
 # ------------------------------------------------------------------------------
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/id")
 
-mylib_add_simple_test(test_id id debug_test)
+dswy_add_simple_test(test_id id debug_test)

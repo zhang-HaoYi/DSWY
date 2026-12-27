@@ -28,9 +28,9 @@
 #include "message/node/node_master.h"   // 需 DSWY_NODE_ENABLED
 ```
 
-内部引入：`network/api/http_server.hpp`（**必须在 windows.h 之前**）、`message_base.h`、`<string>/<vector>/<unordered_map>/<mutex>/<memory>/<atomic>/<thread>/<functional>`、`../../config.hpp`。实现另引 `network/network.hpp`、`nlohmann/json.hpp`、`<iostream>/<chrono>/<algorithm>`。链接 `mylib_message_node`。
+内部引入：`network/api/http_server.hpp`（**必须在 windows.h 之前**）、`message_base.h`、`<string>/<vector>/<unordered_map>/<mutex>/<memory>/<atomic>/<thread>/<functional>`、`../../config.hpp`。实现另引 `network/network.hpp`、`nlohmann/json.hpp`、`<iostream>/<chrono>/<algorithm>`。链接 `dswy_message_node`。
 
-条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范别名为 dswy_message_node。
+条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范名为 dswy_message_node（mylib_message_node 为兼容别名）。
 
 ## 3. 类型定义
 
@@ -99,7 +99,7 @@ std::optional<node_info> find_node(const std::string& name) const;
 #include <iostream>
 
 int main() {
-    auto master = message::node::node_master::create(11311);   // ① 创建
+    auto master = MES::node::node_master::create(11311);   // ① 创建
     master->spin_async();                                       // ② 后台运行
     if (master->is_running()) {
         std::cout << "master on " << master->get_port() << "\n";

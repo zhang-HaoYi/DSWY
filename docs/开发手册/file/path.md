@@ -33,7 +33,7 @@
 
 特点：
 
-1. **header-only**：所有函数都是 `inline`，不需要额外编译单元；但仍需链接 `mylib_message`（错误日志依赖）。
+1. **header-only**：所有函数都是 `inline`，不需要额外编译单元（因此不标注 `DSWY_API`）；但仍需链接 `dswy_message`（错误日志依赖）。
 2. **平台无关**：`get_executable_path()` 在 Windows/macOS/Linux 三平台分别用 `GetModuleFileNameW` / `_NSGetExecutablePath` / `readlink("/proc/self/exe")`。
 3. **错误不外抛**（除 `get_current_path()`）：内部捕获 `std::filesystem_error`，转成 `mkdir_error` / `where_error`，同时用 `print(MES::_err, "<FILE> ...")` 打印日志。
 
@@ -51,7 +51,7 @@
 include/file/path.hpp
   ├── "../message/print.hpp"   → print(MES::_err, ...) 错误日志输出
   ├── "../config.hpp"          → DSWY_API 导出宏、DSWY_PATH_SEPARATOR 等平台宏
-  └── "mylib/result.hpp"       → mylib::result<T, E>
+  └── "dswy/result.hpp"        → dswy::result<T, E>
 
 平台头（按平台裁剪）：
   Windows:  <windows.h>          （GetModuleFileNameW / MAX_PATH）
@@ -59,7 +59,7 @@ include/file/path.hpp
   Linux:    <unistd.h>           （readlink /proc/self/exe）
 ```
 
-标准库依赖：`<filesystem> <regex> <algorithm> <vector> <string>` 等。链接目标：`mylib_file`（会传递带上 `mylib_message`）。
+标准库依赖：`<filesystem> <regex> <algorithm> <vector> <string>` 等。链接目标：`dswy_file`（会传递带上 `dswy_message`）。
 
 ---
 
@@ -150,7 +150,7 @@ inline sf::path get_executable_path();
 ### 4.3 `mkdir` —— 创建目录
 
 ```cpp
-inline mylib::result<void, mkdir_error>
+inline dswy::result<void, mkdir_error>
 mkdir(const sf::path& path, bool create_parents = false);
 ```
 
@@ -201,7 +201,7 @@ inline std::vector<dir_entry> dir(const sf::path& dir_path, bool recursive = fal
 ### 4.5 `where` —— 搜索文件
 
 ```cpp
-inline mylib::result<std::vector<sf::path>, where_error>
+inline dswy::result<std::vector<sf::path>, where_error>
 where(const std::string& name_pattern,
       const sf::path& search_path,
       const where_options& options);

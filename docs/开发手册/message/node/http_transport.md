@@ -28,9 +28,9 @@
 #include "message/node/http_transport.h"   // 需 DSWY_NODE_ENABLED
 ```
 
-内部引入：`network/api/http_server.hpp`、`network/api/http_client.hpp`（**必须在 windows.h 之前**）、`transport.h` 与 `<string>/<functional>/<unordered_map>/<unordered_set>/<vector>/<deque>/<mutex>/<condition_variable>/<thread>/<atomic>/<memory>/<cstdint>`。实现另引 `network/network.hpp`、`nlohmann/json.hpp`；`httplib` 可选（`DSWY_HAS_HTTPLIB`）。链接 `mylib_message_node`。
+内部引入：`network/api/http_server.hpp`、`network/api/http_client.hpp`（**必须在 windows.h 之前**）、`transport.h` 与 `<string>/<functional>/<unordered_map>/<unordered_set>/<vector>/<deque>/<mutex>/<condition_variable>/<thread>/<atomic>/<memory>/<cstdint>`。实现另引 `network/network.hpp`、`nlohmann/json.hpp`；`httplib` 可选（`DSWY_HAS_HTTPLIB`）。链接 `dswy_message_node`。
 
-条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范别名为 dswy_message_node。
+条件变量口径：本文件正文区统一 #include <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED（及需要的 DSWY_HAS_HTTPLIB）；旧名 MYLIB_NODE_ENABLED / MYLIB_HAS_HTTPLIB 由统合头双向兼容，CMake 侧统合入口为 cmake/DSWYDebugConfig.cmake，目标规范名为 dswy_message_node（mylib_message_node 为兼容别名）。
 
 ## 3. 类型定义
 
@@ -136,7 +136,7 @@ HTTP 路由（`setup_routes`，前缀匹配）：
 #include <iostream>
 
 int main() {
-    message::node::http_transport t("0.0.0.0", 0);   // ① 0 = 自动分配端口
+    MES::node::http_transport t("0.0.0.0", 0);   // ① 0 = 自动分配端口
     t.start();
     t.set_master("127.0.0.1", 11311, "nodeA");       // ② 绑 Master（订阅注册/扇出生效）
     t.subscribe("/cmd", [](const std::string& d) {

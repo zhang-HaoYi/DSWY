@@ -32,7 +32,7 @@
 
 ## 3. 类型定义
 
-### `class message::core::message_bus`（`DSWY_API`）
+### `class MES::core::message_bus`（`DSWY_API`）
 
 `struct config`：
 
@@ -89,9 +89,9 @@ void shutdown();
 #include <iostream>
 
 int main() {
-    message::core::message_bus::config cfg;
+    MES::core::message_bus::config cfg;
     cfg.queue_capacity = 10;
-    message::core::message_bus bus(cfg);                 // ① 构造
+    MES::core::message_bus bus(cfg);                 // ① 构造
 
     bus.subscribe("log/+", [](const std::string& d) {    // ② 订阅（+ 单级通配）
         std::cout << "got " << d << "\n";

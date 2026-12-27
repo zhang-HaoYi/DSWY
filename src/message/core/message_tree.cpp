@@ -1,7 +1,7 @@
 #include "message/core/message_tree.h"
 #include <sstream>
 
-namespace message::core {
+namespace MES::core {
 
 std::vector<std::string> message_tree::split_path(const std::string& path) {
     std::vector<std::string> parts;
@@ -165,4 +165,4 @@ size_t message_tree::subscription_count() const {
     return count(root_.get());
 }
 
-} // namespace message::core
+} // namespace MES::core

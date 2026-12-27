@@ -31,6 +31,6 @@ namespace docker_ipc {
  * @tparam T 成功时携带的值类型
  */
 template<typename T>
-using docker_result = mylib::result<T, docker_error>;
+using docker_result = dswy::result<T, docker_error>;
 
 } // namespace docker_ipc

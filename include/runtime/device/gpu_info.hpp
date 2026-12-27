@@ -18,6 +18,7 @@
 
 #include "../../config.hpp"
 
+#include "dswy/result.hpp"
 #include "runtime/device/types.hpp"
 
 #include <string>
@@ -41,8 +42,8 @@ public:
 class DSWY_API GpuProbeService {
 public:
     // 注册一个后端探测器；重复注册同名后端返回 already_exists
-    static mylib::result<void> register_probe(std::string backend_name,
-                                              GpuProbe* probe);
+    static dswy::result<void> register_probe(std::string backend_name,
+                                             GpuProbe* probe);
 
     // 注销指定后端探测器，返回是否注销成功
     static bool unregister_probe(const std::string& backend_name);

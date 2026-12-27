@@ -1,7 +1,7 @@
 # ==============================================================================
 # registry 子模块 CMake 配置
 # 主体为 header-only（inline 实现）；registry.cpp 仅作为编译库翻译单元占位，
-# 以满足项目 mylib 静态库链接约定（INTERFACE 库与平台链接辅助不兼容）。
+# 以满足项目 dswy 静态库链接约定（INTERFACE 库与平台链接辅助不兼容）。
 # 三段结构：CMake 变量声明区 -> 变量别名向后兼容区 -> 正文要求合规区
 # ==============================================================================
 
@@ -14,7 +14,7 @@ set(DSWY_REGISTRY_SOURCES
     registry.cpp
 )
 
-mylib_add_library(
+dswy_add_library(
     NAME runtime_registry
     SOURCES ${DSWY_REGISTRY_SOURCES}
     HEADERS

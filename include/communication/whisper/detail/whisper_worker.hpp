@@ -33,7 +33,7 @@ struct worker_result {
     int         exit_code = 0;
 };
 
-class whisper_worker {
+class DSWY_API whisper_worker {
 public:
     using OutputCallback = std::function<void(const std::string&)>;
 

@@ -16,8 +16,9 @@
 #include <chrono>
 #include <unordered_map>
 #include "../../config.hpp"
+#include "../message_compat.h"
 
-namespace message::core {
+namespace MES::core {
 
 /// 溢出策略
 enum class overflow_policy {
@@ -223,4 +224,4 @@ private:
     uint64_t next_consumer_id_ = 1;
 };
 
-} // namespace message::core
+} // namespace MES::core

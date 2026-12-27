@@ -15,8 +15,8 @@
  *   RESTART 标志；PNG 模式每轮一个进程、每帧一个 envelope（codec=png、keyframe=1）。
  *
  * 约束：
- * - 本头（detail 层）不加 DSWY_API，不 include process_pipe/thread_pool/memory_token；
- *   这些实现细节只在 .cpp 中出现；
+ * - 本头（detail 层）符号跨 TU（含单测）使用，以 DSWY_API 导出（非对外承诺 API）；
+ *   不 include process_pipe/thread_pool/memory_token，这些实现细节只在 .cpp 中出现；
  * - 一个 stream_engine 实例一个设备一条流；非线程安全的配置只允许在 start 前改。
  */
 
@@ -106,7 +106,7 @@ struct stream_process_handle {
  * @details now_us 为单调微秒；sleep_ms 用于看门狗/重启退避。默认实现
  *          （stream_clock::steady()）用 std::chrono::steady_clock + std::this_thread::sleep_for。
  */
-struct stream_clock {
+struct DSWY_API stream_clock {
     std::function<std::uint64_t()> now_us; ///< 单调微秒时钟
     std::function<void(int)> sleep_ms;     ///< 睡眠（毫秒；<=0 立即返回）
 
@@ -130,7 +130,7 @@ using stream_process_factory =
  * @details 每次调用创建一个 adb 子进程；读取只经 read_output/read_error，
  *          不使用 ProcessPipe 的 output callback（历史 P2：callback 在锁内执行）。
  */
-stream_process_factory make_real_process_factory();
+DSWY_API stream_process_factory make_real_process_factory();
 
 /**
  * @brief 能力探测入口（可注入；引擎在 start 内同步调用一次）
@@ -148,36 +148,37 @@ using capability_probe_fn =
 
 /// 默认能力探测实现：help（合 stdout+stderr）解析 + 按偏好顺序对未探测编码试跑
 /// （首个确认可用即短路；已确认不支持的编码不重复试跑）
-stream_capability probe_capability(const adb_config& adb, const stream_config& config,
-                                   const stream_capability& known, const stream_clock& clock,
-                                   const stream_process_factory& factory);
+DSWY_API stream_capability probe_capability(const adb_config& adb, const stream_config& config,
+                                            const stream_capability& known,
+                                            const stream_clock& clock,
+                                            const stream_process_factory& factory);
 
 /**
  * @brief 解析 screenrecord --help 文本，填充版本/--size/--time-limit 0 能力
  * @details 对换行与大小写不敏感（help 文本里 "Set to 0" 与
  *          "to remove the time limit." 被折行，必须先归一化空白）。
  */
-void parse_screenrecord_help(const std::string& help_text, stream_capability& capability);
+DSWY_API void parse_screenrecord_help(const std::string& help_text, stream_capability& capability);
 
 /// 首字节是否为合法 Annex-B（含起始码且紧随的 NAL 类型对该编码合理）
-bool looks_like_annex_b(std::string_view head, codec c);
+DSWY_API bool looks_like_annex_b(std::string_view head, codec c);
 
 /// 首字节是否为 PNG 签名（89 50 4E 47 0D 0A 1A 0A）
-bool looks_like_png(std::string_view head);
+DSWY_API bool looks_like_png(std::string_view head);
 
 /// 构造 adb 全局参数（当前只有 -s <serial>）
-std::vector<std::string> adb_global_args(const adb_config& adb);
+DSWY_API std::vector<std::string> adb_global_args(const adb_config& adb);
 
 /**
  * @brief 构造 screenrecord 命令 argv（exec-out，最后一个参数为 '-'）
  * @param time_limit_sec 传给 --time-limit 的秒数（0 = 去限时，仅设备支持时使用）
  */
-std::vector<std::string> build_screenrecord_argv(const adb_config& adb,
-                                                 const stream_config& config, codec c,
-                                                 int time_limit_sec);
+DSWY_API std::vector<std::string> build_screenrecord_argv(const adb_config& adb,
+                                                          const stream_config& config, codec c,
+                                                          int time_limit_sec);
 
 /// 构造 PNG 兜底命令 argv（exec-out screencap -p）
-std::vector<std::string> build_screencap_argv(const adb_config& adb);
+DSWY_API std::vector<std::string> build_screencap_argv(const adb_config& adb);
 
 /**
  * @brief 自动时限策略
@@ -196,23 +197,23 @@ struct time_limit_policy {
  *          - time_limit_sec == 0 且 help 明示支持 0：命令用 0（去限时），不主动重启；
  *          - 其它：命令用 180 - restart_margin_sec（默认 170），到点主动重启。
  */
-time_limit_policy resolve_time_limit(const stream_config& config,
-                                     const stream_capability& capability);
+DSWY_API time_limit_policy resolve_time_limit(const stream_config& config,
+                                              const stream_capability& capability);
 
 /// 能力缓存键：serial + adb 路径 + 采集尺寸（空串表示不缓存）
-std::string capability_cache_key(const adb_config& adb, const stream_config& config);
+DSWY_API std::string capability_cache_key(const adb_config& adb, const stream_config& config);
 
 /// 能力缓存（三态：probed_*/supports_* 原样保存；空 key 视为不缓存）
-void cache_capability(const std::string& key, const stream_capability& capability);
+DSWY_API void cache_capability(const std::string& key, const stream_capability& capability);
 
 /// 读取缓存；命中返回 true 并写入 out（可能是部分探测结果，调用方继续补探测）
-bool cached_capability(const std::string& key, stream_capability& out);
+DSWY_API bool cached_capability(const std::string& key, stream_capability& out);
 
 /// 清空全部能力缓存（单测/设备切换用）
-void clear_capability_cache();
+DSWY_API void clear_capability_cache();
 
 /// 按 serial 前缀清除能力缓存（空串 = 清空全部；对应公共 API clear_capability_cache(serial)）
-void clear_capability_cache_for_serial(const std::string& serial);
+DSWY_API void clear_capability_cache_for_serial(const std::string& serial);
 
 /**
  * @brief 屏幕流引擎（T3 主体）
@@ -228,7 +229,7 @@ void clear_capability_cache_for_serial(const std::string& serial);
  * 丢弃策略：字节缓冲（含解析器滞留）超过 max_queue_bytes 视为队列溢出，显式重启并
  * 计入 drops；帧队列超过 max_queue_bytes 时丢最旧帧并逐帧计入 drops。
  */
-class stream_engine {
+class DSWY_API stream_engine {
 public:
     /// 启动参数
     struct options {

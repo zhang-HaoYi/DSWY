@@ -17,7 +17,7 @@
 与 adb 侧 `resolve_adb_path` 同构：提供 git 路径解析两件套。实现要点（与 `git_config.cpp` 一致）：
 
 - 显式路径优先且**非法不回退**（直接 `git_path_invalid`），避免 PATH 中另一个可执行文件被静默使用。
-- 环境变量 `DSWY_GIT_PATH`（Windows 侧 `_wgetenv` 宽字符读取，经 path_text 转 UTF-8；POSIX `getenv`）。
+- 环境变量 `DSWY_GIT_PATH`（经 `dswy::debug::env_on` 读取，自动回退旧键 `MYLIB_GIT_PATH`）。
 - PATH 搜索：Windows 按 `;` 分段（剥引号）、找 `git.exe`，宽字符路径直接构造不经过窄串转换；POSIX 按 `:` 分段、找 `git`。
 - 全程 try/catch：文件系统异常归 `git_path_invalid`（解析阶段）或 `internal_error`（其他），绝不抛给调用方。
 - 命中来源经 `MES::_log` 记 `<git>` 状态行（显式 / 环境变量 / PATH 三种来源都有日志）。

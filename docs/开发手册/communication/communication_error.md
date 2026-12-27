@@ -2,17 +2,17 @@
 
 > 模块文件：`include/communication/communication_error.hpp`（header-only，无对应 `.cpp`）
 > 命名空间：`comm`　CMake 目标：`dswy_communication`
-> 职责：communication 模块统一领域错误枚举、返回值别名、ADL 中文描述与到 `mylib::error_code` 的映射。
+> 职责：communication 模块统一领域错误枚举、返回值别名、ADL 中文描述与到 `dswy::error_code` 的映射。
 > 交叉：使用方见 [process_pipe.md](./process_pipe.md)、[communication.md](./communication.md)、[python.md](./python/python.md)、[ffmpeg_wrapper.md](./ffmpeg/ffmpeg_wrapper.md)、[whisper_wrapper.md](./whisper/whisper_wrapper.md)。
 
 ## 1. 模块定位
 
-本头把 communication 模块从"bool/异常混用"统一迁移到 `mylib::result<T, E>`。它定义：
+本头把 communication 模块从"bool/异常混用"统一迁移到 `dswy::result<T, E>`。它定义：
 
 - `enum class communication_error` —— 领域错误码；
-- `template<typename T> using comm_result = mylib::result<T, communication_error>` —— 统一返回别名；
+- `template<typename T> using comm_result = dswy::result<T, communication_error>` —— 统一返回别名；
 - `error_message(communication_error)` —— ADL 重载，返回中文描述；
-- `to_mylib_error(communication_error)` —— 映射为项目级通用 `mylib::error_code`。
+- `to_dswy_error(communication_error)` —— 映射为项目级通用 `dswy::error_code`（旧名 `to_mylib_error` 在别名区内联转发）。
 
 > 说明：子模块 adb / docker 各自定义独立错误枚举（`adb_error` / `docker_error`），不复用本枚举；python/ffmpeg/whisper 复用本 `comm_result`。aria2 不使用 `result`，错误经 `comm::detail::throw_error` 抛 `std::runtime_error`。
 
@@ -23,7 +23,7 @@
 ```
 ```text
 communication_error.hpp
-├── ../mylib/result.hpp   → mylib::result<T,E> / mylib::error_code
+├── ../dswy/result.hpp    → dswy::result<T,E> / dswy::error_code
 └── <string>
 ```
 
@@ -31,7 +31,7 @@ communication_error.hpp
 
 ### 3.1 communication_error 枚举
 
-| 枚举值 | 中文描述（`error_message`） | `to_mylib_error` 映射 | 典型触发 |
+| 枚举值 | 中文描述（`error_message`） | `to_dswy_error` 映射 | 典型触发 |
 |---|---|---|---|
 | `success` | 成功 | `success` | 正常返回 |
 | `process_not_running` | 进程未运行 | `io_error` | `Communication::write`/`ProcessPipe::write` 管道未就绪 |
@@ -55,11 +55,11 @@ communication_error.hpp
 | `rpc_error` | RPC 调用错误 | `io_error` | aria2 RPC 失败 |
 | `internal_error` | 内部错误 | `internal_error` | Linux `Communication` 占位等 |
 
-> 第一项必须为 `success = 0`（`mylib::result` 的 `is_success(E)` 默认据此判定）。`error_message` 的 `default` 分支返回"未知通信错误"。
+> 第一项必须为 `success = 0`（`dswy::result` 的 `is_success(E)` 默认据此判定）。`error_message` 的 `default` 分支返回"未知通信错误"。
 
 ### 3.2 comm_result<T>
 
-`mylib::result<T, communication_error>` 通用接口：`ok()` / `has_value()` / `value()` / `value_or()` / `error()` / `message()` / `error_string()`；静态构造 `result<T>::success(value)` / `result<T>::failure(err, msg)`。`error_string()` 经 ADL 取本文件 `error_message()` 的中文描述。
+`dswy::result<T, communication_error>` 通用接口：`ok()` / `has_value()` / `value()` / `value_or()` / `error()` / `message()` / `error_string()`；静态构造 `result<T>::success(value)` / `result<T>::failure(err, msg)`。`error_string()` 经 ADL 取本文件 `error_message()` 的中文描述。
 
 ## 4. 完整示例
 
@@ -77,7 +77,7 @@ comm::comm_result<int> parse(const std::string& s) {
 ## 5. 常见问题
 
 - **为何 adb/docker 不用本枚举**：它们是独立子模块命名空间，各有 `adb_error`/`docker_error`，错误语义更细（如 `shell_ack_timeout`、`unsupported_platform`）。本枚举服务于 core 与复用 `comm_result` 的 python/ffmpeg/whisper。
-- **`to_mylib_error` 用途**：把领域错误降级为通用 `mylib::error_code`，供跨模块的通用错误处理；多数场景直接 `result.error()` 更精确。
+- **`to_dswy_error` 用途**：把领域错误降级为通用 `dswy::error_code`，供跨模块的通用错误处理；旧名 `to_mylib_error` 在别名区内联转发；多数场景直接 `result.error()` 更精确。
 
 ## 待确认清单
 

@@ -1,6 +1,7 @@
 # ==============================================================================
 # id 模块构建配置
 # ID 生成模块（依赖 message）
+# 三段结构：CMake 变量声明区 -> 变量别名向后兼容区 -> 正文要求合规区
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -8,20 +9,22 @@
 # ------------------------------------------------------------------------------
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/DSWYDebugConfig.cmake")
 
-# 导出宏兼容集合：include/config.hpp 现阶段消费 MYLIB_EXPORTS / MYLIB_STATIC，
-# 规范侧由 DSWY_ID_COMPILE_DEFS 统一登记，后续 config.hpp 接入 DSWY_EXPORTS
-# 时仅改本处声明，不改正文。
-set(DSWY_ID_COMPILE_DEFS MYLIB_EXPORTS DSWY_EXPORTS)
-
-add_library(dswy_id
+set(DSWY_ID_SOURCES
     uid.cpp
     window_id.cpp
 )
 
+# include/config.hpp 以 DSWY_API 为规范导出宏，消费 DSWY_EXPORTS（规范）/
+# MYLIB_EXPORTS（兼容）；两者一并登记，旧脚本与未迁移模块逐位不变。
+set(DSWY_ID_COMPILE_DEFS DSWY_EXPORTS MYLIB_EXPORTS)
+
+add_library(dswy_id ${DSWY_ID_SOURCES})
+
 add_library(mylib_id ALIAS dswy_id)
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（其他模块仍可引用 dswy_id 与 MYLIB_ID_*）
+# 变量别名向后兼容区（保留 dswy_id 目标名与 MYLIB_ID_* 回写别名）
 # ------------------------------------------------------------------------------
+set(MYLIB_ID_SOURCES "${DSWY_ID_SOURCES}")
 set(MYLIB_ID_COMPILE_DEFS "${DSWY_ID_COMPILE_DEFS}")
 
 # ------------------------------------------------------------------------------
@@ -37,10 +40,10 @@ target_include_directories(${_DSWY_ID_REAL_TARGET}
         $<INSTALL_INTERFACE:include>
 )
 
-# 依赖 message 模块（dswy_message 为历史目标名，按迁移边界保持原名）
+# 依赖 message 模块（目标名 dswy_message，PUBLIC 传递头路径与链接依赖）
 target_link_libraries(${_DSWY_ID_REAL_TARGET} PUBLIC dswy_message)
 
-# 设置导出宏（兼容 MYLIB_EXPORTS，同时登记 DSWY_EXPORTS 供后续 config.hpp 迁移）
+# 设置导出宏：DSWY_EXPORTS 为规范名，MYLIB_EXPORTS 兼容保留
 target_compile_definitions(${_DSWY_ID_REAL_TARGET} PRIVATE ${DSWY_ID_COMPILE_DEFS})
 
 # 设置符号可见性

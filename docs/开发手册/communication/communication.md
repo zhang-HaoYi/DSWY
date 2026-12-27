@@ -52,7 +52,7 @@ communication.hpp
 | 类型 | 定义位置 | 说明 |
 |---|---|---|
 | `comm::Communication` | 头 | 进程通信类（PIMPL） |
-| `comm_result<void>` | [communication_error.md](./communication_error.md) | `mylib::result<void, communication_error>`，`write` 的返回 |
+| `comm_result<void>` | [communication_error.md](./communication_error.md) | `dswy::result<void, communication_error>`，`write` 的返回 |
 
 `Impl` 字段（与源码一致，全部 Windows 实现内部）：
 

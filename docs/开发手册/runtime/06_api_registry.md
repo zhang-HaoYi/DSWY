@@ -1,6 +1,6 @@
 # 通用注册表 API 字典
 
-通用注册表子模块（`runtime/registry`，编译目标 `mylib_runtime_registry`）提供线程安全的键值存储与类型/工厂注册能力。主体为 header-only（inline 实现），`src/runtime/registry/registry.cpp` 仅作为编译库翻译单元占位；无第三方依赖，全平台可用。错误统一以 `mylib::result<T,E>` 返回。
+通用注册表子模块（`runtime/registry`，编译目标 `dswy_runtime_registry`）提供线程安全的键值存储与类型/工厂注册能力。主体为 header-only（inline 实现），`src/runtime/registry/registry.cpp` 仅作为编译库翻译单元占位；无第三方依赖，全平台可用。错误统一以 `dswy::result<T,E>` 返回。
 
 ## value_type
 
@@ -57,7 +57,7 @@ public:
     value_type type() const noexcept;      // 当前值类型
     bool is_null() const noexcept;         // 是否为空值
 
-    template<typename T> mylib::result<T> get_t() const;  // 类型化取值，不匹配返回 invalid_argument
+    template<typename T> dswy::result<T> get_t() const;  // 类型化取值，不匹配返回 invalid_argument
     std::string to_string() const;         // 调试文本表示（blob 显示为 [blob:N B]）
 
     bool operator==(const RegistryValue&) const noexcept;
@@ -80,7 +80,7 @@ RegistryValue v1 = RegistryValue::from_integer(42);       // 整数值
 RegistryValue v2 = RegistryValue::from_string("hello");   // 字符串
 RegistryValue v3(true);                                   // 布尔值
 
-auto got = v1.get_t<int64_t>();  // mylib::result<int64_t>
+auto got = v1.get_t<int64_t>();  // dswy::result<int64_t>
 ```
 
 ---
@@ -95,17 +95,17 @@ public:
     using value_t = RegistryValue;
 
     // —— 写入 ——
-    mylib::result<void> set_value(const std::string& key, const RegistryValue& value);
-    mylib::result<void> set_value(const std::string& key, RegistryValue&& value);
-    mylib::result<void> set_int(const std::string& key, int64_t v);
-    mylib::result<void> set_double(const std::string& key, double v);
-    mylib::result<void> set_string(const std::string& key, const std::string& v);
-    mylib::result<void> set_bool(const std::string& key, bool v);
-    mylib::result<void> set_blob(const std::string& key, std::vector<uint8_t> v);
+    dswy::result<void> set_value(const std::string& key, const RegistryValue& value);
+    dswy::result<void> set_value(const std::string& key, RegistryValue&& value);
+    dswy::result<void> set_int(const std::string& key, int64_t v);
+    dswy::result<void> set_double(const std::string& key, double v);
+    dswy::result<void> set_string(const std::string& key, const std::string& v);
+    dswy::result<void> set_bool(const std::string& key, bool v);
+    dswy::result<void> set_blob(const std::string& key, std::vector<uint8_t> v);
 
     // —— 读取 ——
-    mylib::result<RegistryValue> get_value(const std::string& key) const;  // 键不存在返回 not_found
-    template<typename T> mylib::result<T> get(const std::string& key) const;  // 类型不匹配返回 invalid_argument
+    dswy::result<RegistryValue> get_value(const std::string& key) const;  // 键不存在返回 not_found
+    template<typename T> dswy::result<T> get(const std::string& key) const;  // 类型不匹配返回 invalid_argument
 
     bool has_key(const std::string& key) const;   // 是否存在键
     bool contains(const std::string& key) const;  // 同 has_key
@@ -134,7 +134,7 @@ runtime::registry::KeyValueRegistry reg;
 // 写入
 reg.set_int("epoch", 10);
 reg.set_double("lr", 0.001);
-reg.set_string("name", "mylib");
+reg.set_string("name", "dswy");
 reg.set_bool("enabled", true);
 
 // 读取
@@ -147,7 +147,7 @@ bool has = reg.has_key("epoch");
 bool removed = reg.remove("epoch");
 
 // 序列化（调试）
-std::string dump = reg.dump();  // "enabled = true\nlr = 0.001000\nname = mylib\n"
+std::string dump = reg.dump();  // "enabled = true\nlr = 0.001000\nname = dswy\n"
 ```
 
 ---
@@ -197,17 +197,17 @@ public:
     using creator_fn = std::function<std::shared_ptr<void>()>;
 
     // 注册构造器；重名默认返回 already_exists，overwrite=true 可覆盖
-    mylib::result<void> register_creator(const std::string& name, creator_fn fn,
-                                         bool overwrite = false);
+    dswy::result<void> register_creator(const std::string& name, creator_fn fn,
+                                        bool overwrite = false);
     // 便捷注册：为类型 T 注册无参构造器
     template<typename T>
-    mylib::result<void> register_type(const std::string& name, bool overwrite = false);
+    dswy::result<void> register_type(const std::string& name, bool overwrite = false);
 
     // 按名称创建对象，未知类型返回 not_found
-    mylib::result<std::shared_ptr<void>> create(const std::string& name) const;
+    dswy::result<std::shared_ptr<void>> create(const std::string& name) const;
     // 便捷创建：按名称创建指定类型 T 的对象（static_pointer_cast 转换）
     template<typename T>
-    mylib::result<std::shared_ptr<T>> create_typed(const std::string& name) const;
+    dswy::result<std::shared_ptr<T>> create_typed(const std::string& name) const;
 
     bool unregister(const std::string& name);   // 注销类型，成功返回 true
     bool has(const std::string& name) const;    // 是否存在指定类型

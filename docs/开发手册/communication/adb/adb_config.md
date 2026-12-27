@@ -15,6 +15,8 @@
 inline constexpr const char* k_adb_path_env_var = "DSWY_ADB_PATH";
 ```
 
+> 环境变量经 `dswy::debug::env_on`（`include/debug/env.hpp`）读取，旧键 `MYLIB_ADB_PATH` 自动回退兼容。
+
 ## 3. API 参考
 
 ```cpp

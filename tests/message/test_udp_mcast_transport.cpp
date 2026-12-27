@@ -29,7 +29,7 @@ constexpr const char* kGroup = "239.255.42.97";
 // 默认路径：不调用 set_multicast_interface，与 T10 之前的行为一致。
 DEBUG_TEST(udp_mcast_iface, default_semantics_matches_head) {
     network::network_init net_init;
-    message::node::udp_mcast_transport t(kGroup, 14560);
+    MES::node::udp_mcast_transport t(kGroup, 14560);
 
     DEBUG_EXPECT_FALSE(t.is_running());
     DEBUG_EXPECT_STREQ(t.get_type(), "udp_mcast");
@@ -64,7 +64,7 @@ DEBUG_TEST(udp_mcast_iface, default_semantics_matches_head) {
 // 显式指定回环接口：本机可用时 start 成功（跨机收不到是预期，不在此验证）。
 DEBUG_TEST(udp_mcast_iface, set_interface_loopback_starts) {
     network::network_init net_init;
-    message::node::udp_mcast_transport t(kGroup, 14561);
+    MES::node::udp_mcast_transport t(kGroup, 14561);
 
     t.set_multicast_interface("127.0.0.1");
     t.start();
@@ -83,7 +83,7 @@ DEBUG_TEST(udp_mcast_iface, set_interface_loopback_starts) {
 // 启动后调用无效：不改变已运行 socket 状态，不崩溃；空串同样被忽略。
 DEBUG_TEST(udp_mcast_iface, set_interface_after_start_is_noop) {
     network::network_init net_init;
-    message::node::udp_mcast_transport t(kGroup, 14562);
+    MES::node::udp_mcast_transport t(kGroup, 14562);
 
     t.start();
     DEBUG_EXPECT_TRUE(t.is_running());
@@ -100,7 +100,7 @@ DEBUG_TEST(udp_mcast_iface, set_interface_after_start_is_noop) {
 // 空串等于未指定：与默认路径等价，不触发解析失败、不设置任何接口。
 DEBUG_TEST(udp_mcast_iface, empty_interface_equals_unspecified) {
     network::network_init net_init;
-    message::node::udp_mcast_transport t(kGroup, 14563);
+    MES::node::udp_mcast_transport t(kGroup, 14563);
 
     t.set_multicast_interface("");
     t.start();
@@ -114,7 +114,7 @@ DEBUG_TEST(udp_mcast_iface, empty_interface_equals_unspecified) {
 // 非法接口地址：resolve_iface_addr 返回 false 使 start 提前失败，绝不静默降级。
 DEBUG_TEST(udp_mcast_iface, invalid_interface_fails_start) {
     network::network_init net_init;
-    message::node::udp_mcast_transport t(kGroup, 14564);
+    MES::node::udp_mcast_transport t(kGroup, 14564);
 
     t.set_multicast_interface("not-an-ip");
     DEBUG_EXPECT_FALSE(t.is_running());

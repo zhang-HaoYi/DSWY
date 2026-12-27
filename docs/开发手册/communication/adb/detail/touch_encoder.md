@@ -1,7 +1,7 @@
 # communication / adb detail/touch_encoder 开发手册
 
 > 模块文件：声明 `include/communication/adb/detail/touch_encoder.hpp`，实现 `src/communication/adb/detail/touch_encoder.cpp`
-> 命名空间：`comm::adb::detail`（不导出）
+> 命名空间：`comm::adb::detail`（detail 符号跨 TU/单测使用，以 `DSWY_API` 导出，非对外承诺 API）
 > 职责：sendevent 事件编码、MOVE 合并、input 兜底编码、探针/模式判定、自适应批参数、统计累加、可靠批发送。
 > 交叉：调用方 [../touch_input.md](../touch_input.md)、几何/映射 [touch_device.md](./touch_device.md)。
 

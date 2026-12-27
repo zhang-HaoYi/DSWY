@@ -28,7 +28,7 @@
  * 
  * 使用示例：
  * @code
- * #include <mylib/python/python.hpp>
+ * #include <communication/python/python.hpp>
  * 
  * // 设置 Python 路径
  * python::set_python("python3");

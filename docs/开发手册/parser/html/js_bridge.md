@@ -44,7 +44,7 @@ js_bridge.cpp
 | 依赖 | 用途 |
 |---|---|
 | `message/print.hpp` | 创建上下文时写日志 |
-| QuickJS-ng | 仅启用时链接，目标名 `qjs`，由 `mylib_find_quickjs_ng()` 探测 |
+| QuickJS-ng | 仅启用时链接，目标名 `qjs`，由 `dswy_find_quickjs_ng()` 探测 |
 
 ## 3. 类型定义
 
@@ -128,7 +128,7 @@ std::unique_ptr<js_context> create_js_context();
 
 | CMake 选项 | 编译宏 | 依赖探测 |
 |---|---|---|
-| `DSWY_PARSER_ENABLE_JS=ON` | `DSWY_PARSER_JS_ENABLED=1` | `mylib_find_quickjs_ng()`，找不到则告警并退回空实现 |
+| `DSWY_PARSER_ENABLE_JS=ON` | `DSWY_PARSER_JS_ENABLED=1` | `dswy_find_quickjs_ng()`，找不到则告警并退回空实现 |
 | `DSWY_PARSER_ENABLE_JS=OFF` | 无 | 无 |
 
 ## 6. 完整示例

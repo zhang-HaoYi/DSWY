@@ -1,39 +1,40 @@
 # ==============================================================================
-# Mylib 源码构建配置
+# DSWY 源码构建配置
 # 按依赖层级组织模块，使用统一的模块注册机制
 # ==============================================================================
 
-mylib_log_header("配置模块")
+dswy_log_header("配置模块")
 
 # ==============================================================================
 # 第一层：基础模块（无外部依赖或低依赖）
 # ==============================================================================
-mylib_log_info("配置基础模块...")
-mylib_register_modules(MODULES ${MYLIB_MODULES_BASE})
+dswy_log_info("配置基础模块...")
+dswy_register_modules(MODULES ${DSWY_MODULES_BASE})
 
 # ==============================================================================
 # 第二层：系统模块（依赖基础模块）
 # ==============================================================================
-mylib_log_info("配置系统模块...")
-mylib_register_modules(MODULES ${MYLIB_MODULES_SYSTEM})
+dswy_log_info("配置系统模块...")
+dswy_register_modules(MODULES ${DSWY_MODULES_SYSTEM})
 
 # ==============================================================================
 # 第三层：业务模块
 # ==============================================================================
-mylib_log_info("配置业务模块...")
-mylib_register_modules(MODULES ${MYLIB_MODULES_BUSINESS})
+dswy_log_info("配置业务模块...")
+dswy_register_modules(MODULES ${DSWY_MODULES_BUSINESS})
 
 # ==============================================================================
 # 第四层：大型模块（复杂依赖）
 # ==============================================================================
 # RHI 后端同层注册：rhi（核心接口）→ rhi_dx12 / rhi_opengl / rhi_vulkan（注册 TU）。
-# rhi_vulkan 由根 CMakeLists 计算的 MYLIB_RHI_VULKAN_ENABLED 门禁（同一变量即
-# MYLIB_RHI_HAS_VULKAN 宏的定义条件，同源同值）：开关 OFF 或 Vulkan 依赖缺失时
+# rhi_vulkan 由根 CMakeLists 计算的 DSWY_RHI_VULKAN_ENABLED 门禁（同一变量即
+# RHI_HAS_VULKAN 宏的定义条件，同源同值）：开关 OFF 或 Vulkan 依赖缺失时
 # src/rhi_vulkan/CMakeLists.txt 直接 return()，不建目标、不定义宏。
-mylib_log_info("配置高级模块...")
-mylib_register_modules(MODULES ${MYLIB_MODULES_ADVANCED})
+# 变量别名向后兼容区：根 CMakeLists 同时回写 MYLIB_RHI_VULKAN_ENABLED。
+dswy_log_info("配置高级模块...")
+dswy_register_modules(MODULES ${DSWY_MODULES_ADVANCED})
 
 # ==============================================================================
 # 模块配置完成
 # ==============================================================================
-mylib_log_status("已配置 ${MYLIB_CONFIGURED_MODULES_COUNT} 个模块")
+dswy_log_status("已配置 ${DSWY_CONFIGURED_MODULES_COUNT} 个模块")

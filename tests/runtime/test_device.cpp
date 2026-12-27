@@ -345,7 +345,7 @@ DEBUG_TEST(device, static_inventory_real_machine) {
         DEBUG_EXPECT_FALSE(b.data_accurate_);
     }
 
-    if (mylib::debug::env_on(DSWY_T4_DUMP_INVENTORY)) {
+    if (dswy::debug::env_on(DSWY_T4_DUMP_INVENTORY)) {
         std::cout << "[t4-inventory] valid=" << inv.valid_
                   << " mainboard=" << inv.mainboard_.vendor_ << ":" << inv.mainboard_.model_ << "\n";
         for (const auto& d : inv.disks_) {

@@ -15,7 +15,7 @@
 // - 类名驼峰，变量/函数/方法 snake_case
 // - 线程安全（内部 std::mutex）
 
-#include "mylib/result.hpp"
+#include "dswy/result.hpp"
 
 #include <functional>
 #include <memory>
@@ -27,7 +27,7 @@
 
 namespace runtime::registry {
 
-using mylib::result;  // 统一错误返回类型
+using dswy::result;  // 统一错误返回类型
 
 // ==============================================================================
 // TypeRegistry - 通用类型/工厂注册表
@@ -41,12 +41,12 @@ public:
     result<void> register_creator(const std::string& name, creator_fn fn,
                                   bool overwrite = false) {
         if (!fn) {
-            return result<void>::failure(mylib::error_code::invalid_argument,
+            return result<void>::failure(dswy::error_code::invalid_argument,
                                          "构造器不能为空");
         }
         std::lock_guard<std::mutex> lock(mutex_);
         if (!overwrite && creators_.find(name) != creators_.end()) {
-            return result<void>::failure(mylib::error_code::already_exists,
+            return result<void>::failure(dswy::error_code::already_exists,
                                          "类型已注册: " + name);
         }
         creators_[name] = std::move(fn);
@@ -67,7 +67,7 @@ public:
         auto it = creators_.find(name);
         if (it == creators_.end()) {
             return result<std::shared_ptr<void>>::failure(
-                mylib::error_code::not_found, "类型未注册: " + name);
+                dswy::error_code::not_found, "类型未注册: " + name);
         }
         return result<std::shared_ptr<void>>::success((it->second)());
     }

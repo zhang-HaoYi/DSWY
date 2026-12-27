@@ -33,7 +33,7 @@ namespace docker_ipc::detail {
  * @brief Docker 命令传输层
  * @details 参考 aria2c 的 rpc_transport，将请求转换为系统命令并返回响应。
  */
-class docker_transport {
+class DSWY_API docker_transport {
 public:
     docker_transport();
     ~docker_transport();

@@ -32,7 +32,7 @@ namespace detail {
 // 增量 chunked 解码器：按读取块喂入字节，输出解码后的字节。
 // 不缓存完整响应体；解码状态在多次 feed 调用间保持。
 // 结构非法时 ok=false，合法但等待更多字节时 waiting=true。
-class ChunkedDecoder {
+class DSWY_API ChunkedDecoder {
 public:
     bool feed(std::string_view bytes, std::string& out, bool& waiting, bool& finished);
 
@@ -51,7 +51,7 @@ struct SseEvent {
 
 // 增量 SSE 解析器：按换行拆分输入，收集一个空行之前的 data 行。
 // 每个完整事件通过 on_event 回调返回；末尾未闭合事件留在内部缓冲。
-class SseParser {
+class DSWY_API SseParser {
 public:
     using EventHandler = void (*)(const SseEvent& event, void* context);
 

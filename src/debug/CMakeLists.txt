@@ -22,7 +22,7 @@ else()
     )
 endif()
 
-mylib_add_library(
+dswy_add_library(
     NAME debug
     SOURCES
         assert.cpp

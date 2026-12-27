@@ -78,13 +78,13 @@ public:
     /**
      * @brief 解析 JSON 字符串
      */
-    virtual mylib::result<std::shared_ptr<json_value>, parser::error>
+    virtual ::dswy::result<std::shared_ptr<json_value>, parser::error>
     parse(std::string_view json) = 0;
 
     /**
      * @brief 解析 JSON 文件
      */
-    virtual mylib::result<std::shared_ptr<json_value>, parser::error>
+    virtual ::dswy::result<std::shared_ptr<json_value>, parser::error>
     parse_file(const std::string& file_path) = 0;
 
     virtual ~json_parser() = default;

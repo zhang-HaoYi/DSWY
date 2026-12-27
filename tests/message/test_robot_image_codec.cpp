@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <vector>
 
-using message::node::payload_traits;
+using MES::node::payload_traits;
 using robot_control::image_msg;
 
 namespace {

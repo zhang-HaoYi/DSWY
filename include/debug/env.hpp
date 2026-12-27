@@ -5,18 +5,26 @@
  * @brief debug 层统一环境变量解析原语
  *
  * 收编六份平行实现（rhi 侧四份布尔解析、vk 原始值读取、runtime 归一化读取）
- * 到一个 mylib::debug::env_on 入口：真值表统一为
+ * 到一个 dswy::debug::env_on 入口：真值表统一为
  * 1 / on / enable / true / yes（大小写不敏感、去首尾空白），求值时机统一为
  * 每次调用即时读取；进程级开关在静态初始化期调用一次即固定，调用点自行缓存。
  * 头文件仅依赖标准库，不产生链接依赖。
  */
+
+// ==============================================================================
+// 头文件声明区（仅依赖标准库；头文件仅含内联函数，不产生链接依赖）
+// ==============================================================================
 
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <string>
 
-namespace mylib {
+// ==============================================================================
+// 正文要求合规区（仅使用 dswy::debug 规范命名空间）
+// ==============================================================================
+
+namespace dswy {
 namespace debug {
 
 namespace detail {
@@ -79,5 +87,16 @@ inline bool env_on(const char* name) {
            value == "true" || value == "yes";
 }
 
+} // namespace debug
+} // namespace dswy
+
+// ==============================================================================
+// 变量别名向后兼容区（mylib::debug 旧命名空间转发到 dswy::debug）
+// ==============================================================================
+
+namespace mylib {
+namespace debug {
+using ::dswy::debug::env_on;
+using ::dswy::debug::env_canonical;
 } // namespace debug
 } // namespace mylib

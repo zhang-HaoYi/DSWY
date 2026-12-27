@@ -8,8 +8,9 @@
 #include <string>
 #include <nlohmann/json.hpp>
 #include "../../config.hpp"
+#include "../message_compat.h"
 
-namespace message::node {
+namespace MES::node {
 
 /// 归一化名称：去除开头的 '/'（统一 topic/service 名称格式）
 inline std::string normalize_name(const std::string& name) {
@@ -87,4 +88,4 @@ struct message_base {
     }
 };
 
-} // namespace message::node
+} // namespace MES::node

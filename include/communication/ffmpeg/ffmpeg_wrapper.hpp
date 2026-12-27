@@ -477,14 +477,14 @@ namespace detail {
  * @param seconds 秒数
  * @return 时间字符串（HH:MM:SS.ms）
  */
-std::string format_time(double seconds);
+DSWY_API std::string format_time(double seconds);
 
 /**
  * @brief 转义路径（处理空格等特殊字符）
  * @param path 原始路径
  * @return 转义后的路径
  */
-std::string escape_path(const std::string& path);
+DSWY_API std::string escape_path(const std::string& path);
 
 // 公共工具函数委托到 comm::detail（保持向后兼容）
 using comm::detail::get_path_separator;

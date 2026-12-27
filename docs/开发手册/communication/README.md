@@ -10,7 +10,7 @@ communication 分支是库内的**进程间通信与外部程序集成层**，�
 
 1. **进程通信底座**：在 Windows / Linux 上创建子进程、经管道双向通信（`Communication`、`ProcessPipe`）、执行一次性 Shell 命令（`shell` / `shell_w`）。
 2. **外部工具封装**：把 adb（Android 设备）、aria2c（下载）、FFmpeg（音视频）、Docker CLI（容器）、uv/venv（Python 环境）、whisper（语音识别）、git（仓库 clone/pull）等外部可执行程序封装成 C++ 接口，库内不静态链接这些工具，一律经子进程调用。
-3. **统一错误模型**：核心与各子模块用 `mylib::result<T, E>` + 模块领域错误枚举 + ADL `error_message()` 返回错误，避免 bool/异常混用（aria2 例外，用异常）。
+3. **统一错误模型**：核心与各子模块用 `dswy::result<T, E>` + 模块领域错误枚举 + ADL `error_message()` 返回错误，避免 bool/异常混用（aria2 例外，用异常）。
 
 各模块共同遵守的硬约定：
 
@@ -49,7 +49,7 @@ communication 分支是库内的**进程间通信与外部程序集成层**，�
 | 相对路径 | 说明 |
 |---|---|
 | `src/communication/CMakeLists.txt` | 分支伞构建，`add_subdirectory` core/python/aria2/ffmpeg/whisper/docker/adb/git/llama |
-| `src/communication/core/CMakeLists.txt` | 定义 `dswy_communication`，PUBLIC 链接 `mylib_message`，传递 nlohmann_json |
+| `src/communication/core/CMakeLists.txt` | 定义 `dswy_communication`，PUBLIC 链接 `dswy_message`，传递 nlohmann_json |
 | `src/communication/shared_detail.cpp`、`core/*.cpp` | core 实现 |
 | `src/communication/{adb,aria2,docker,ffmpeg,python,whisper,git,llama}/*.cpp` | 各子模块实现 |
 
@@ -167,7 +167,7 @@ docs/开发手册/communication/
 ### 7.1 依赖树
 
 ```text
-dswy_communication (core) → mylib_message (+ nlohmann_json，仅 communication_module→docker 间接)
+dswy_communication (core) → dswy_message (+ nlohmann_json，仅 communication_module→docker 间接)
 ├── dswy_communication_adb → communication + runtime
 ├── dswy_communication_git → communication + message
 ├── dswy_communication_llama → communication

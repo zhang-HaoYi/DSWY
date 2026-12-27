@@ -11,8 +11,9 @@
 #include <functional>
 #include <memory>
 #include "../../config.hpp"
+#include "../message_compat.h"
 
-namespace message::node {
+namespace MES::node {
 
 /**
  * @brief 传输层抽象基类
@@ -108,4 +109,4 @@ public:
     virtual const char* get_type() const = 0;
 };
 
-} // namespace message::node
+} // namespace MES::node

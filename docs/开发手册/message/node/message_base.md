@@ -35,7 +35,7 @@
 
 去掉开头连续 `/`（`"/a"`、`"//a"` → `"a"`）；内部 `while` 循环，空串返回空串。这是全模块 topic/服务名的统一归一化口径。
 
-### 3.2 `struct message::node::message_base`
+### 3.2 `struct MES::node::message_base`
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -72,19 +72,19 @@
 #include <iostream>
 
 int main() {
-    message::node::message_base msg;
+    MES::node::message_base msg;
     msg.topic = "/robot/odom";
     msg.type  = "json";
     msg.payload = {{"x", 1.5}};                 // ① 填充负载
 
     std::string wire = msg.serialize();          // ② 序列化
     try {
-        auto back = message::node::message_base::deserialize(wire);  // ③ 反序列化
+        auto back = MES::node::message_base::deserialize(wire);  // ③ 反序列化
         std::cout << back.topic << " " << back.payload.dump() << "\n";
     } catch (const std::exception& e) {
         std::cout << "parse error: " << e.what() << "\n";   // 非法 JSON 走这里
     }
-    std::cout << message::node::normalize_name("//a/b") << "\n";  // "a/b"
+    std::cout << MES::node::normalize_name("//a/b") << "\n";  // "a/b"
 }
 ```
 

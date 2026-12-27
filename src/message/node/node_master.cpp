@@ -14,7 +14,7 @@
 #include <chrono>
 #include <algorithm>
 
-namespace message::node {
+namespace MES::node {
 
 // ============================================================
 // node_master::impl — 内部实现
@@ -677,6 +677,6 @@ node_master::find_node(const std::string& name) const {
     return std::nullopt;
 }
 
-} // namespace message::node
+} // namespace MES::node
 
 #endif // DSWY_NODE_ENABLED

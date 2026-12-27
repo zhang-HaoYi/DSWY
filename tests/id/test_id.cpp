@@ -154,15 +154,15 @@ DEBUG_TEST(uid, stream_output) {
 // sk-32 token 生成与纯格式校验
 DEBUG_TEST(uid, sk_token_format) {
     const std::string token = uid::generate_sk_token();
-    DEBUG_EXPECT_EQ(token.size(), uid::sk_token_total_len);
+    DEBUG_EXPECT_EQ(token.size(), uid::kSkTokenTotalLen);
     DEBUG_EXPECT_TRUE(uid::is_valid_sk_token(token));
     DEBUG_EXPECT_EQ(token.compare(0, 3, "sk-"), 0);
 
     std::string bad_prefix = token;
     bad_prefix[0] = 'S';
     DEBUG_EXPECT_FALSE(uid::is_valid_sk_token(bad_prefix));
-    DEBUG_EXPECT_FALSE(uid::is_valid_sk_token(token.substr(0, uid::sk_token_total_len - 1)));
-    DEBUG_EXPECT_FALSE(uid::is_valid_sk_token("sk-" + std::string(uid::sk_token_printable_len, ' ')));
+    DEBUG_EXPECT_FALSE(uid::is_valid_sk_token(token.substr(0, uid::kSkTokenTotalLen - 1)));
+    DEBUG_EXPECT_FALSE(uid::is_valid_sk_token("sk-" + std::string(uid::kSkTokenPrintableLen, ' ')));
     DEBUG_EXPECT_FALSE(uid::is_valid_sk_token(""));
 }
 

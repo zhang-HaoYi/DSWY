@@ -10,7 +10,7 @@
 # ------------------------------------------------------------------------------
 include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/DSWYDebugConfig.cmake")
 
-set(DSWY_PYTHON_COMPILE_DEFS MYLIB_EXPORTS DSWY_EXPORTS)
+set(DSWY_PYTHON_COMPILE_DEFS DSWY_EXPORTS)
 
 set(DSWY_PYTHON_SOURCES
     python.cpp

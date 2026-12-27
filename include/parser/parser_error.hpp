@@ -13,7 +13,7 @@
 #include <string>
 #include <optional>
 #include <utility>
-#include "../mylib/result.hpp"
+#include "../dswy/result.hpp"
 
 // ==============================================================================
 // 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
@@ -61,20 +61,20 @@ DSWY_API inline std::string error_message(error e) {
     }
 }
 
-/// 将 parser::error 映射到项目级 mylib::error_code
-DSWY_API inline mylib::error_code to_mylib_error(error e) noexcept {
+/// 将 parser::error 映射到项目级 ::dswy::error_code
+DSWY_API inline ::dswy::error_code to_dswy_error(error e) noexcept {
     switch (e) {
-        case error::success:                return mylib::error_code::success;
+        case error::success:                return ::dswy::error_code::success;
         case error::syntax_error:
         case error::unexpected_token:
         case error::unexpected_eof:
-        case error::parse_error:            return mylib::error_code::parse_error;
-        case error::invalid_argument:       return mylib::error_code::invalid_argument;
-        case error::io_error:               return mylib::error_code::io_error;
-        case error::not_found:              return mylib::error_code::not_found;
-        case error::type_mismatch:          return mylib::error_code::invalid_argument;
-        case error::unsupported_operation:  return mylib::error_code::unsupported;
-        default:                            return mylib::error_code::internal_error;
+        case error::parse_error:            return ::dswy::error_code::parse_error;
+        case error::invalid_argument:       return ::dswy::error_code::invalid_argument;
+        case error::io_error:               return ::dswy::error_code::io_error;
+        case error::not_found:              return ::dswy::error_code::not_found;
+        case error::type_mismatch:          return ::dswy::error_code::invalid_argument;
+        case error::unsupported_operation:  return ::dswy::error_code::unsupported;
+        default:                            return ::dswy::error_code::internal_error;
     }
 }
 
@@ -134,5 +134,17 @@ private:
     std::optional<T> value_;
     std::string message_;
 };
+
+} // namespace parser
+
+// ==============================================================================
+// 变量别名向后兼容区（旧函数名 to_mylib_error 内联转发到 to_dswy_error）
+// ==============================================================================
+
+namespace parser {
+
+DSWY_API inline ::dswy::error_code to_mylib_error(error e) noexcept {
+    return to_dswy_error(e);
+}
 
 } // namespace parser

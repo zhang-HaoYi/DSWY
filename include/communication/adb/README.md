@@ -2,7 +2,7 @@
 
 > 位置：`include/communication/adb/`（公共头）+ `src/communication/adb/`（实现，细节在 `detail/`）
 > 命名空间：`comm::adb`（detail 层在 `comm::adb::detail`）
-> CMake 目标：`dswy_communication_adb`（`mylib_add_library`，PUBLIC 依赖 `communication` + `runtime`）
+> CMake 目标：`dswy_communication_adb`（`dswy_add_library`，PUBLIC 依赖 `communication` + `runtime`）
 
 ## 模块概述
 
@@ -32,7 +32,7 @@
   （`detail/envelope`、`detail/nal`、`detail/screenrecord_backend`、`detail/stream_state`、
   `detail/touch_device`、`detail/touch_encoder`、`detail/ui_xml`）→ 下层传输层
   （`detail/transport`：只经 adb CLI + `comm::ProcessPipe`）。
-- **统一错误模型**：`adb_error` + ADL `error_message` + `adb_result<T> = mylib::result<T, adb_error>`。
+- **统一错误模型**：`adb_error` + ADL `error_message` + `adb_result<T> = dswy::result<T, adb_error>`。
 
 ## 核心类与函数表
 
@@ -88,7 +88,7 @@ include/communication/adb/
 ├── touch_input.hpp         # 单指触控推流
 ├── ui_inspector.hpp        # UI 布局树（ui_node/ui_dump/ui_options）
 ├── README.md               # 本文件
-└── detail/                 # 实现细节头（不加 DSWY_API，公共头不得包含）
+└── detail/                 # 实现细节头（跨 TU/单测使用故以 DSWY_API 导出，非对外承诺 API；公共头不得包含）
     ├── envelope.hpp        # 编解码器 / NAL 切分 / CRC32C / 重同步
     ├── nal.hpp             # Annex-B 起始码扫描
     ├── screenrecord_backend.hpp # 可注入后端面（进程工厂/时钟/探测/stream_engine）
@@ -140,7 +140,7 @@ if (auto node = ui->find_by_text("确定"); node.ok()) {
 | 方向 | 内容 |
 |------|------|
 | 依赖 | `communication`（`comm::ProcessPipe` 进程管道）、`runtime`（`thread_pool` 分发、`MemoryToken`/`BufferPool` 帧缓冲）、`message`（日志） |
-| 被依赖 | 无（不参与 communicate 分发/注册器；伞头 `mylib_modules.h` 仅静态登记） |
+| 被依赖 | 无（不参与 communicate 分发/注册器；独立目标按需链接） |
 | 明确不引入 | OpenCV / ffmpeg / 新增 vcpkg 依赖；不自实现 adb server 协议；不建映射表 |
 
 ## 注意事项
@@ -178,4 +178,4 @@ if (auto node = ui->find_by_text("确定"); node.ok()) {
 - **协议安全**：`shell`/`exec_out`/`exec_in` 只接受 argv 向量，逐项拒绝 NUL/CR/LF/控制字符并做设备侧单引号转义；
   `shell_raw()` 必须同时满足 `session_options::allow_raw_shell` 与调用参数 `allow_unsafe`，放行/拒绝都写审计日志。
 - **公共头约束**：本目录公开头不得 include `communication/process_pipe.hpp`、`runtime/thread_pool.hpp` 等实现细节头；
-  实现细节只能放 `detail/`，detail 头不加 `DSWY_API`。
+  实现细节只能放 `detail/`，detail 头符号跨 TU（含单测）使用，以 `DSWY_API` 导出（非对外承诺 API）。

@@ -425,19 +425,22 @@ DEBUG_TEST(git_argv, pull_and_version) {
 // 错误类型与归一化
 // ============================================================================
 
-DEBUG_TEST(git_error, to_mylib_mapping) {
-    DEBUG_EXPECT_EQ(static_cast<int>(to_mylib_error(GitError::success)),
-                    static_cast<int>(mylib::error_code::success));
+DEBUG_TEST(git_error, to_dswy_mapping) {
+    DEBUG_EXPECT_EQ(static_cast<int>(to_dswy_error(GitError::success)),
+                    static_cast<int>(dswy::error_code::success));
+    DEBUG_EXPECT_EQ(static_cast<int>(to_dswy_error(GitError::timeout)),
+                    static_cast<int>(dswy::error_code::timeout));
+    DEBUG_EXPECT_EQ(static_cast<int>(to_dswy_error(GitError::nonzero_exit)),
+                    static_cast<int>(dswy::error_code::io_error));
+    DEBUG_EXPECT_EQ(static_cast<int>(to_dswy_error(GitError::destination_exists)),
+                    static_cast<int>(dswy::error_code::already_exists));
+    DEBUG_EXPECT_EQ(static_cast<int>(to_dswy_error(GitError::not_a_repository)),
+                    static_cast<int>(dswy::error_code::not_found));
+    DEBUG_EXPECT_EQ(static_cast<int>(to_dswy_error(GitError::git_not_found)),
+                    static_cast<int>(dswy::error_code::not_found));
+    // 旧名别名内联转发到规范名
     DEBUG_EXPECT_EQ(static_cast<int>(to_mylib_error(GitError::timeout)),
-                    static_cast<int>(mylib::error_code::timeout));
-    DEBUG_EXPECT_EQ(static_cast<int>(to_mylib_error(GitError::nonzero_exit)),
-                    static_cast<int>(mylib::error_code::io_error));
-    DEBUG_EXPECT_EQ(static_cast<int>(to_mylib_error(GitError::destination_exists)),
-                    static_cast<int>(mylib::error_code::already_exists));
-    DEBUG_EXPECT_EQ(static_cast<int>(to_mylib_error(GitError::not_a_repository)),
-                    static_cast<int>(mylib::error_code::not_found));
-    DEBUG_EXPECT_EQ(static_cast<int>(to_mylib_error(GitError::git_not_found)),
-                    static_cast<int>(mylib::error_code::not_found));
+                    static_cast<int>(to_dswy_error(GitError::timeout)));
     DEBUG_EXPECT_FALSE(error_message(GitError::success).empty());
     DEBUG_EXPECT_FALSE(error_message(GitError::internal_error).empty());
 }

@@ -147,7 +147,7 @@ private:
 };
 
 /**
- * @brief T6 客户端内部构造与解析（实现细节，不导出、不属公开 API）
+ * @brief T6 客户端内部构造与解析（实现细节，不属于对外承诺 API；跨 TU 使用故以 DSWY_API 导出）
  * @details 返回的参数列表与 detail::adb_transport::run(executable, argv) 的 argv 一一对应。
  */
 namespace detail {
@@ -157,19 +157,19 @@ namespace detail {
  * @param output 原始输出（可为空 = 无设备）
  * @return 设备条目列表；解析本身不因个别格式异常行失败（跳过该行）
  */
-adb_result<std::vector<device_entry>> parse_devices_l(const std::string& output);
+DSWY_API adb_result<std::vector<device_entry>> parse_devices_l(const std::string& output);
 
 /// 构造 adb devices -l 参数（{"devices", "-l"}）
-adb_result<std::vector<std::string>> make_devices_argv();
+DSWY_API adb_result<std::vector<std::string>> make_devices_argv();
 
 /// 构造 adb connect <host_port> 参数
-adb_result<std::vector<std::string>> make_connect_argv(const std::string& host_port);
+DSWY_API adb_result<std::vector<std::string>> make_connect_argv(const std::string& host_port);
 
 /// 构造 adb disconnect [host_port] 参数（空表示断开全部）
-adb_result<std::vector<std::string>> make_disconnect_argv(const std::string& host_port);
+DSWY_API adb_result<std::vector<std::string>> make_disconnect_argv(const std::string& host_port);
 
 /// 构造 adb version 参数
-adb_result<std::vector<std::string>> make_version_argv();
+DSWY_API adb_result<std::vector<std::string>> make_version_argv();
 
 } // namespace detail
 

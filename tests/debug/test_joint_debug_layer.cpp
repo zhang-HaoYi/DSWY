@@ -42,7 +42,7 @@ static_assert(DSWY_DEBUG_PROFILE == DSWY_V3_PROFILE,
 
 const char* joint_profile_dir() {
     static const std::string dir =
-        (std::filesystem::temp_directory_path() / "mylib_joint_debug_layer").string();
+        (std::filesystem::temp_directory_path() / "dswy_joint_debug_layer").string();
     return dir.c_str();
 }
 

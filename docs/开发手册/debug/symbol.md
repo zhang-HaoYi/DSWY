@@ -52,7 +52,7 @@ src/debug/symbol_win.cpp    → <windows.h>、<dbghelp.h>，另有 pragma commen
 src/debug/symbol_posix.cpp  → <dlfcn.h>、<cxxabi.h>、<cstdlib>、<cstring>、<algorithm>
 ```
 
-链接目标 `mylib_debug`。Windows 需要 `dbghelp`（CMake 显式链接，MSVC 另有 pragma 注释）；POSIX 需要 `dl`（CMake 用 `${CMAKE_DL_LIBS}`）。`__cxa_demangle` 来自 C++ 运行库（libstdc++ 或 libc++）。
+链接目标 `dswy_debug`。Windows 需要 `dbghelp`（CMake 显式链接，MSVC 另有 pragma 注释）；POSIX 需要 `dl`（CMake 用 `${CMAKE_DL_LIBS}`）。`__cxa_demangle` 来自 C++ 运行库（libstdc++ 或 libc++）。
 
 ## 3. 类型定义
 

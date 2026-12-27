@@ -6276,7 +6276,7 @@ DEBUG_TEST(adb_ui_capture, commands_and_cleanup) {
     fake->install_default_handlers(xml);
 
     auto options = capture_options_default();
-    options.device_tmp_path = "/data/local/tmp/mylib_ui.xml";
+    options.device_tmp_path = "/data/local/tmp/dswy_ui.xml";
     detail::ui_capture_report report;
     auto captured = detail::capture_ui_xml(fake->make_io(fake), options, report);
 
@@ -6472,7 +6472,7 @@ DEBUG_TEST(adb_ui_capture, no_retry_and_invalid_options) {
 
     // 非法临时路径：直接拒绝，不碰设备
     detail::ui_capture_options bad_path;
-    bad_path.device_tmp_path = "relative/mylib_ui.xml";
+    bad_path.device_tmp_path = "relative/dswy_ui.xml";
     detail::ui_capture_report bad_report;
     auto rejected = detail::capture_ui_xml(fake->make_io(fake), bad_path, bad_report);
     DEBUG_EXPECT_FALSE(rejected.ok());
@@ -6795,11 +6795,11 @@ DEBUG_TEST(adb_ui, device_dump_smoke) {
 
     // 清理证据：设备临时文件应已删除（rm -f 之后 ls 应报 No such file 或无输出）
     auto residual =
-        cli.run(adb_path, {"-s", device, "shell", "ls", "-l", "/data/local/tmp/mylib_ui.xml"});
+        cli.run(adb_path, {"-s", device, "shell", "ls", "-l", "/data/local/tmp/dswy_ui.xml"});
     bool removed = true;
     if (residual.ok()) {
         const std::string& text = residual.value().out;
-        removed = text.find("mylib_ui.xml") == std::string::npos;
+        removed = text.find("dswy_ui.xml") == std::string::npos;
         std::cout << "[  DEVICE  ] 设备临时文件残留检查: \"" << text << "\" removed=" << removed
                   << " exit_code=" << residual.value().exit_code << "\n";
     }
@@ -7944,7 +7944,7 @@ DEBUG_TEST(adb_facade, client_devices_connect_version) {
 }
 
 // ----------------------------------------------------------------------------
-// 枚举完整性：每个 adb_error 都有 error_message 与 to_mylib_error
+// 枚举完整性：每个 adb_error 都有 error_message 与 to_dswy_error
 // ----------------------------------------------------------------------------
 
 DEBUG_TEST(adb_facade, error_enum_completeness) {
@@ -7960,19 +7960,22 @@ DEBUG_TEST(adb_facade, error_enum_completeness) {
         const std::string message = error_message(error);
         DEBUG_EXPECT_FALSE(message.empty());
         if (index == 0) {
-            DEBUG_EXPECT_EQ(static_cast<int>(to_mylib_error(error)),
-                            static_cast<int>(mylib::error_code::success));
+            DEBUG_EXPECT_EQ(static_cast<int>(to_dswy_error(error)),
+                            static_cast<int>(dswy::error_code::success));
             continue;
         }
         // 每个非成功错误都必须有专门中文描述（不能落到 default 分支）
         DEBUG_EXPECT_TRUE(message != "未知 adb 错误");
         // 每个非成功错误都必须映射到非 success 的项目级错误码
-        DEBUG_EXPECT_TRUE(to_mylib_error(error) != mylib::error_code::success);
+        DEBUG_EXPECT_TRUE(to_dswy_error(error) != dswy::error_code::success);
     }
-    DEBUG_EXPECT_EQ(static_cast<int>(to_mylib_error(adb_error::device_offline)),
-                    static_cast<int>(mylib::error_code::unavailable));
-    DEBUG_EXPECT_EQ(static_cast<int>(to_mylib_error(adb_error::device_unauthorized)),
-                    static_cast<int>(mylib::error_code::unavailable));
+    DEBUG_EXPECT_EQ(static_cast<int>(to_dswy_error(adb_error::device_offline)),
+                    static_cast<int>(dswy::error_code::unavailable));
+    DEBUG_EXPECT_EQ(static_cast<int>(to_dswy_error(adb_error::device_unauthorized)),
+                    static_cast<int>(dswy::error_code::unavailable));
+    // 旧名别名内联转发到规范名
+    DEBUG_EXPECT_EQ(static_cast<int>(to_mylib_error(adb_error::timeout)),
+                    static_cast<int>(to_dswy_error(adb_error::timeout)));
 }
 
 // ----------------------------------------------------------------------------

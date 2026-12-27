@@ -16,7 +16,7 @@
 #include <string>
 #include <string_view>
 
-#include "mylib/result.hpp"
+#include "dswy/result.hpp"
 #include "parser/dswy/dswy_data.h"
 
 // ==============================================================================
@@ -42,7 +42,7 @@ enum class dswy_error {
     validation_error   ///< 校验失败
 };
 
-/// 错误描述（供 mylib::error_message 的 ADL 查找）
+/// 错误描述（供 dswy::error_message 的 ADL 查找）
 DSWY_API inline std::string error_message(dswy_error e) {
     switch (e) {
         case dswy_error::success: return "成功";
@@ -56,7 +56,7 @@ DSWY_API inline std::string error_message(dswy_error e) {
 
 /// 数据集读写结果
 template<typename T>
-using dswy_result = mylib::result<T, dswy_error>;
+using dswy_result = ::dswy::result<T, dswy_error>;
 
 /// 将数据集标记为 DSWY（写入 protocol 与 protocol_version）
 DSWY_API void mark_dswy(dataset& data);

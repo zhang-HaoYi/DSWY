@@ -158,7 +158,7 @@ DEBUG_TEST(yaml_parser, empty_value_is_null) {
 
 DEBUG_TEST(yaml_parser, parse_file_roundtrip) {
     // 使用系统临时目录构造一个临时 yaml 文件
-    const std::string path = "mylib_test_yaml_tmp.yaml";
+    const std::string path = "dswy_test_yaml_tmp.yaml";
     {
         std::ofstream f(path);
         f << "server:\n  host: 127.0.0.1\n  port: 8080\n";
@@ -193,6 +193,6 @@ DEBUG_TEST(yaml_parser, missing_colon_error) {
 }
 
 int main(int argc, char** argv) {
-    debug::test::runner_config config;
+    auto config = debug::test::init(&argc, argv);
     return debug::test::run_all_tests(config);
 }

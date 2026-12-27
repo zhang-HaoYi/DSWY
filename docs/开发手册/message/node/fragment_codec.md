@@ -29,7 +29,7 @@
 #include "message/node/fragment_codec.h"
 ```
 
-内部引入：`../../config.hpp`（`DSWY_API`）与 `<cstddef>/<cstdint>/<functional>/<map>/<mutex>/<string>/<unordered_map>/<vector>`；实现另引 `message_base.h`（`normalize_name`）与 `<algorithm>/<chrono>/<cstdio>/<cstring>`。链接 `mylib_message_node`。
+内部引入：`../../config.hpp`（`DSWY_API`）与 `<cstddef>/<cstdint>/<functional>/<map>/<mutex>/<string>/<unordered_map>/<vector>`；实现另引 `message_base.h`（`normalize_name`）与 `<algorithm>/<chrono>/<cstdio>/<cstring>`。链接 `dswy_message_node`。
 
 ## 3. 常量与类型定义
 
@@ -168,7 +168,7 @@ std::int64_t timeout_ms() const;
 #include <iostream>
 
 int main() {
-    using namespace message::node;
+    using namespace MES::node;
     // ① 发送侧分片
     std::vector<std::uint8_t> payload(3000, 0xAB);
     datagram_list dgrams;

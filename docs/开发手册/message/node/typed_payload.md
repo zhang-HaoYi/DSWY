@@ -28,7 +28,9 @@
 #include "message/node/typed_payload.h"
 ```
 
-内部引入：`<cstdint>/<cstring>/<string>/<type_traits>/<vector>`、`<nlohmann/json.hpp>`。header-only。
+内部引入：`<cstdint>/<cstring>/<string>/<type_traits>/<vector>`、`<nlohmann/json.hpp>`、`../../config.hpp`、`../message_compat.h`。header-only。
+
+命名空间：本头暂以历史命名空间 `message::node` 定义，并在文末以 using-declaration 把 `payload_track` / `payload_traits` / `is_json_payload_v` / `is_binary_payload_v` / `payload_track_of_v` / `byte_writer` / `byte_reader` 再导出到规范名 `MES::node`（STANDARDS §1.4）。原因：示例 `examples/Robot Control/src/net/topic_msgs.h` 在 `message::node` 内显式特化 `payload_traits`，跨命名空间特化非法；待示例迁移后收口。本手册示例统一用 `MES::node::` 写法。
 
 ## 3. 类型定义
 
@@ -107,16 +109,16 @@
 struct odom_msg { double x, y; };   // ① POD：走默认二进制轨
 
 int main() {
-    static_assert(message::node::is_binary_payload_v<odom_msg>);
+    static_assert(MES::node::is_binary_payload_v<odom_msg>);
     odom_msg m{1.5, 2.5};
-    auto blob = message::node::payload_traits<odom_msg>::to_bytes(m);   // ② 序列化
+    auto blob = MES::node::payload_traits<odom_msg>::to_bytes(m);   // ② 序列化
     odom_msg back{};
-    bool ok = message::node::payload_traits<odom_msg>::from_bytes(blob, back);  // ③ 反序列化
+    bool ok = MES::node::payload_traits<odom_msg>::from_bytes(blob, back);  // ③ 反序列化
 
     // 自定义可变长类型的正确姿势：特化 traits + byte_writer/reader
-    message::node::byte_writer w;
+    MES::node::byte_writer w;
     w.str("abc"); w.f32(0.5f);
-    message::node::byte_reader r(w.bytes());
+    MES::node::byte_reader r(w.bytes());
     std::cout << ok << " " << r.str() << " " << r.f32() << " " << r.ok() << "\n";
 }
 ```

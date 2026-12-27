@@ -15,7 +15,7 @@
 9. [PerformanceMonitor（performance_monitor.hpp）](#performancemonitorperformance_monitorhpp)
 10. [DXGI 进程内枚举后端（dxgi_gpu_probe.hpp）](#dxgi-进程内枚举后端dxgi_gpu_probehpp)
 
-设备能力检测子模块（`runtime/device`，编译目标 `mylib_runtime_device`，静态清单封装目标 `mylib_runtime_hwinfo`）用于跨平台获取 CPU / GPU 能力画像、静态清单与性能监视参数。CPU 检测依赖 CPUID 与系统运行时特征，`os_version` 经 `RtlGetVersion` 取真实版本、`base_freq_ghz` 优先 CPUID leaf 0x16 并以注册表 ~MHz 兜底、ARM 分支填 brand；GPU 采用可插拔探测抽象，默认注册 DXGI 进程内枚举后端（64 位显存、滤虚拟适配器、填 vendor/kind/backend），nvidia-smi 后端保留可注册性；hwinfo 仅取已证实可信字段填充主板/磁盘/网络/电池静态清单，电池明确标注数据不准确。性能监视基于 `std::chrono` 全平台可用；CPU 拓扑查询（`cpu_topology.hpp`）是线程池逻辑线程数与亲和性绑定的单一取数口；系统内存可用量查询（`memory_info.hpp`）Windows 经 `GlobalMemoryStatusEx`。公共 GPU/显存探测（`gpu_discovery.hpp`）以 DXGI 为主腿、nvidia-smi 为条件腿，通过 `gpu_usage::probe_failed` 把「探测失败」与「确认无 GPU」分开上报，并以 additive 诊断字段与告警日志暴露疑似环境拦截。
+设备能力检测子模块（`runtime/device`，编译目标 `dswy_runtime_device`，静态清单封装目标 `dswy_runtime_hwinfo`）用于跨平台获取 CPU / GPU 能力画像、静态清单与性能监视参数。CPU 检测依赖 CPUID 与系统运行时特征，`os_version` 经 `RtlGetVersion` 取真实版本、`base_freq_ghz` 优先 CPUID leaf 0x16 并以注册表 ~MHz 兜底、ARM 分支填 brand；GPU 采用可插拔探测抽象，默认注册 DXGI 进程内枚举后端（64 位显存、滤虚拟适配器、填 vendor/kind/backend），nvidia-smi 后端保留可注册性；hwinfo 仅取已证实可信字段填充主板/磁盘/网络/电池静态清单，电池明确标注数据不准确。性能监视基于 `std::chrono` 全平台可用；CPU 拓扑查询（`cpu_topology.hpp`）是线程池逻辑线程数与亲和性绑定的单一取数口；系统内存可用量查询（`memory_info.hpp`）Windows 经 `GlobalMemoryStatusEx`。公共 GPU/显存探测（`gpu_discovery.hpp`）以 DXGI 为主腿、nvidia-smi 为条件腿，通过 `gpu_usage::probe_failed` 把「探测失败」与「确认无 GPU」分开上报，并以 additive 诊断字段与告警日志暴露疑似环境拦截。
 
 ## 统一入口
 
@@ -393,7 +393,7 @@ public:
 // GPU 能力探测的服务入口（管理 probe 注册与统一查询）
 class GpuProbeService {
 public:
-    static mylib::result<void> register_probe(std::string backend_name, GpuProbe* probe);
+    static dswy::result<void> register_probe(std::string backend_name, GpuProbe* probe);
     static bool unregister_probe(const std::string& backend_name);
     static std::vector<gpu_info> query_all();
     static std::vector<std::string> registered_backends();
@@ -404,7 +404,7 @@ public:
 
 | 方法 | 说明 |
 |------|------|
-| `register_probe(name, probe)` | 注册后端探测器；重复注册同名后端返回 `already_exists`（错误 `mylib::result<void>`） |
+| `register_probe(name, probe)` | 注册后端探测器；重复注册同名后端返回 `already_exists`（错误 `dswy::result<void>`） |
 | `unregister_probe(name)` | 注销指定后端探测器，返回是否注销成功 |
 | `query_all()` | DXGI 优先短路：DXGI 有结果即返回其静态清单，仅当 DXGI 空结果时回退其余已注册后端；无 GPU 时返回空列表属正常降级 |
 | `registered_backends()` | 查询当前已注册的探测后端名称（默认含 `dxgi` 与 `nvidia_smi`） |

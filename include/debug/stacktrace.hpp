@@ -43,8 +43,8 @@ DSWY_API void print_stack_trace(int skip_frames = 0);
 // ── crash-safe 输出工具（用于断言 / 信号处理器等危险上下文） ──
 namespace detail {
     /// 直接写 stderr，不进行任何堆分配 / 加锁操作
-    void crash_safe_print(const char* msg);
-    void crash_safe_vprintf(const char* fmt, ...);
+    DSWY_API void crash_safe_print(const char* msg);
+    DSWY_API void crash_safe_vprintf(const char* fmt, ...);
 } // namespace detail
 
 } // namespace debug

@@ -422,6 +422,7 @@ int main() {
 - **原有头文件路径不变**：`#include "message/print.hpp"` 仍可正常工作
 - **新增功能向后兼容**：内置占位符替换已集成到基础 `print()` 中，旧代码中的普通字符串不受影响（仅 `{EXE_PATH}` 等已注册占位符会被替换）
 - **新头文件可选**：`message.h`（兼容转发）和 `api/message_api.h`（仅格式化）可按需使用
+- **命名空间**：规范名为 `MES::node` / `MES::core`（STANDARDS §1.4）；旧写法 `message::node` / `message::core` 由 `include/message/message_compat.h` 以 using-directive 再导出，继续可编译。`typed_payload.h` 暂以 `message::node` 定义并把 `payload_traits` 等符号再导出到 `MES::node`（示例侧 `topic_msgs.h` 在该命名空间显式特化 `payload_traits`，待示例迁移后收口）
 
 ---
 
@@ -432,7 +433,7 @@ int main() {
 3. **线程安全**：占位符注册表和替换操作均使用互斥锁保护
 4. **平台支持**：内置占位符在 Windows/Linux/macOS 均可用
 5. **C++20 要求**：模板使用 `if constexpr` 和折叠表达式，需 C++17 以上
-6. **条件变量统合**：node 侧源码统一引入 <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED / DSWY_HAS_HTTPLIB（MYLIB_* 别名双向兼容）；CMake 侧三段结构统一引入 cmake/DSWYDebugConfig.cmake，目标规范别名 dswy_message / dswy_message_node，测试聚合目标 test_message（基础单测为 test_message_basic），详见 docs/开发手册/message/README.md §9
+6. **条件变量统合**：node 侧源码统一引入 <debug/debug_config.hpp> 并使用 DSWY_NODE_ENABLED / DSWY_HAS_HTTPLIB（MYLIB_* 别名双向兼容）；CMake 侧三段结构统一引入 cmake/DSWYDebugConfig.cmake，目标规范名 dswy_message / dswy_message_node（mylib_message / mylib_message_node 为兼容别名），构建函数 dswy_add_library / dswy_add_executable / dswy_add_simple_test（mylib_* 旧名在别名区转发），测试聚合目标 test_message（基础单测目标为 test_message_basic），详见 docs/开发手册/message/README.md §9
 
 ---
 

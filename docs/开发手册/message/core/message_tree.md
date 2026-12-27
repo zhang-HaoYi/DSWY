@@ -88,7 +88,7 @@ size_t subscription_count() const;
 #include <iostream>
 
 int main() {
-    message::core::message_tree tree;                 // ① 构造
+    MES::core::message_tree tree;                     // ① 构造
     tree.subscribe("sensor/+", [](const std::string& t, const std::string& d) {
         std::cout << "level2: " << t << " " << d << "\n";   // ② 单级通配
     });

@@ -10,7 +10,8 @@
  *          - flush() 输出尾部残片（可能被截断，调用方自行判定是否可用）；
  *          - 输出 data 默认统一为 4 字节起始码前缀，原始起始码长度另存。
  *
- * 本头属于 detail 层：不加 DSWY_API，不 include process_pipe/thread_pool，
+ * 本头属于 detail 层：符号跨 TU（含单测）使用，以 DSWY_API 导出（非对外承诺 API）；
+ * 不 include process_pipe/thread_pool，
  * 不使用 comm::shell；不打热路径日志。
  */
 
@@ -111,7 +112,7 @@ struct nalu_unit {
  * @endcode
  * 对 png（非 Annex-B 码流）不适用：feed/flush 恒返回空，applicable() == false。
  */
-class annex_b_parser {
+class DSWY_API annex_b_parser {
 public:
     /**
      * @brief 构造切分器

@@ -4,7 +4,7 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.35（权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，与 `include/version.hpp` 已统一）
+**版本**: 1.14.35（权威值取 `cmake/Variables.cmake` 的 `DSWY_VERSION`，与 `include/version.hpp` 已统一）
 **更新日期**: 2026-12-26（最新 Unreleased 条目；版本未升号）
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
@@ -95,9 +95,9 @@ export HTTPS_PROXY="http://127.0.0.1:26561"
 cmake -B build-linux -G "Unix Makefiles" \
     -DCMAKE_TOOLCHAIN_FILE=~/git/vcpkg/scripts/buildsystems/vcpkg.cmake \
     -DVCPKG_INSTALLED_DIR=/tmp/mylib-vcpkg-installed \
-    -DMYLIB_VCPKG_MANIFEST_MODE=ON \
-    -DMYLIB_BUILD_TESTS=ON \
-    -DMYLIB_BUILD_EXAMPLES=ON \
+    -DDSWY_VCPKG_MANIFEST_MODE=ON \
+    -DDSWY_BUILD_TESTS=ON \
+    -DDSWY_BUILD_EXAMPLES=ON \
     -DCMAKE_BUILD_TYPE=Debug
 
 # 编译
@@ -116,7 +116,7 @@ cmake --build build-linux -j$(nproc)
 |------|----------|------|
 | 全局模式 | 默认 | 在 vcpkg `installed/` 中查找已安装的包 |
 | 清单模式 | 全局模式找不到依赖时自动触发 | 从 `vcpkg.json` 自动安装缺失包 |
-| 无 vcpkg | 未传入 `CMAKE_TOOLCHAIN_FILE` 或 `MYLIB_VCPKG_ROOT` | 直接使用系统路径查找 |
+| 无 vcpkg | 未传入 `CMAKE_TOOLCHAIN_FILE` 或 `DSWY_VCPKG_ROOT` | 直接使用系统路径查找 |
 
 ### 依赖查找优先级
 
@@ -143,23 +143,23 @@ cmake --preset x64-debug-manifest
 | `x64-debug-manifest` | x64 Debug，强制 vcpkg 清单模式 |
 | `x64-release-manifest` | x64 Release，强制 vcpkg 清单模式 |
 
-（另有隐藏基础 preset `vcpkg-base` / `vcpkg-manifest` / `windows-base` / `windows-manifest` 供继承；`windows-base` 缺省把 `MYLIB_BUILD_EXAMPLES` 置 ON、`MYLIB_BUILD_TESTS` 置 OFF。）
+（另有隐藏基础 preset `vcpkg-base` / `vcpkg-manifest` / `windows-base` / `windows-manifest` 供继承；`windows-base` 缺省把 `DSWY_BUILD_EXAMPLES` 置 ON、`DSWY_BUILD_TESTS` 置 OFF。）
 
 ### 关键 CMake 变量
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `CMAKE_TOOLCHAIN_FILE` | （空） | vcpkg 工具链文件路径，未设置则跳过 vcpkg |
-| `MYLIB_VCPKG_ROOT` | （空） | vcpkg 根目录，preset 自动注入工具链路径 |
-| `MYLIB_VCPKG_MANIFEST_MODE` | `AUTO` | vcpkg 清单模式：`AUTO`（找不到依赖自动回退）/`ON`/`OFF` |
-| `MYLIB_BUILD_EXAMPLES` | `OFF` | 是否构建示例程序（CMake Preset 缺省覆写为 `ON`） |
-| `MYLIB_BUILD_TESTS` | `OFF` | 是否构建测试 |
-| `MYLIB_BUILD_SHARED` | `OFF` | ON 时 `BUILD_SHARED_LIBS=ON`，缺省全静态构建 |
-| `MYLIB_ENABLE_ASAN` | `OFF` | Debug 模式下启用 AddressSanitizer（内存越界检测） |
-| `MYLIB_RHI_WITH_VULKAN` | `ON` | 构建 Vulkan RHI 后端（仍需 find_package(Vulkan) 成功） |
+| `DSWY_VCPKG_ROOT`（兼容 `MYLIB_VCPKG_ROOT`） | （空） | vcpkg 根目录，preset 自动注入工具链路径 |
+| `DSWY_VCPKG_MANIFEST_MODE`（兼容 `MYLIB_VCPKG_MANIFEST_MODE`） | `AUTO` | vcpkg 清单模式：`AUTO`（找不到依赖自动回退）/`ON`/`OFF` |
+| `DSWY_BUILD_EXAMPLES`（兼容 `MYLIB_BUILD_EXAMPLES`） | `OFF` | 是否构建示例程序（CMake Preset 缺省覆写为 `ON`） |
+| `DSWY_BUILD_TESTS`（兼容 `MYLIB_BUILD_TESTS`） | `OFF` | 是否构建测试 |
+| `DSWY_BUILD_SHARED`（兼容 `MYLIB_BUILD_SHARED`） | `OFF` | ON 时 `BUILD_SHARED_LIBS=ON`，缺省全静态构建 |
+| `DSWY_ENABLE_ASAN`（兼容 `MYLIB_ENABLE_ASAN`） | `OFF` | 启用 AddressSanitizer（内存越界检测，多配置生成器按激活构型生效） |
+| `DSWY_RHI_WITH_VULKAN`（兼容 `MYLIB_RHI_WITH_VULKAN`） | `ON` | 构建 Vulkan RHI 后端（仍需 find_package(Vulkan) 成功） |
 | `DSWY_PARSER_ENABLE_JS`（兼容 `MYLIB_PARSER_ENABLE_JS`） | `OFF` | parser 的 JS 桥接（`x64-debug`/`x64-release` preset 置 ON，引擎 quickjs-ng） |
 
-> 基础组件一期起，`cmake/Variables.cmake` 与 `cmake/DSWYDebugConfig.cmake` 派生同名同值 `DSWY_*` 规范变量（`DSWY_BUILD_TESTS`、`DSWY_ENABLE_ASAN`、`DSWY_DEBUG_LAYER`、`DSWY_BUILD_TESTING` 等，`DSWY_BUILD_TESTING` 与 `DEBUG_BUILD_TESTING` 双向同步）；CMake 入口仍兼容 `MYLIB_*`，C++ 侧调试/条件变量统一见 `include/debug/debug_config.hpp`，导出宏规范名为 `DSWY_API`（`MYLIB_API` 兼容别名）。
+> 基础组件收尾起，`cmake/Variables.cmake` 与 `cmake/DSWYDebugConfig.cmake` 以 `DSWY_*` 为规范主入口（`DSWY_BUILD_TESTS`、`DSWY_ENABLE_ASAN`、`DSWY_DEBUG_LAYER`、`DSWY_BUILD_TESTING` 等；未显式给定 `DSWY_*` 时回退同名 `MYLIB_*` 旧入口，别名区回写 `MYLIB_*`，`DSWY_BUILD_TESTING` 与 `DEBUG_BUILD_TESTING` 双向同步）；CMake 辅助函数规范名为 `dswy_*`（`mylib_*` 为兼容转发别名），C++ 侧调试/条件变量统一见 `include/debug/debug_config.hpp`，导出宏规范名为 `DSWY_API`（`MYLIB_API` 兼容别名），错误处理类型规范名为 `dswy::result<T, E>`（`mylib::result<T, E>` 兼容别名）。
 
 ### 构建目标
 
@@ -189,7 +189,7 @@ cmake --preset x64-debug-manifest
 | `dswy_ai_network` / `dswy_ai_network_gpu` | 旧分支神经网络（已停止维护，代码保留继续构建） | STATIC |
 | `dswy_CV` / `dswy_cv_screenshot` / `dswy_cv_screenshot_hook` | 计算机视觉 / 系统截图 / CV+RHI 联合聚合截图 | STATIC |
 | `dswy_rhi` | 渲染硬件接口 | STATIC |
-| `dswy_rhi_dx12` / `dswy_rhi_opengl` / `dswy_rhi_vulkan` | DX12 / OpenGL / Vulkan 后端（Vulkan 受 `MYLIB_RHI_WITH_VULKAN` 门禁） | STATIC |
+| `dswy_rhi_dx12` / `dswy_rhi_opengl` / `dswy_rhi_vulkan` | DX12 / OpenGL / Vulkan 后端（Vulkan 受 `DSWY_RHI_WITH_VULKAN` 门禁） | STATIC |
 | `dswy_rhi_hook` | RHI present 帧抓取钩子（不依赖 CV） | STATIC |
 | `dswy_engine` | 游戏引擎基建（坐标 / 上下文宿主 / 画布承接 / 主循环 / ECS / 模型层） | STATIC |
 | `dswy_UI` | 窗口 UI 伞状入口 | INTERFACE |
@@ -247,7 +247,7 @@ cmake --preset x64-debug-manifest
 | [AI/client](include/AI/client/README.md) | 统一 LLM 客户端（OpenAI/Anthropic/Ollama/MiMo/LM Studio），流式输出、工具调用、缓存与并发池 | STATIC | [docs](docs/开发手册/ai/client/) |
 | [AI/tool](include/AI/tool/) | 工具定义与执行：工具列表、Python venv、内嵌工具、ToolExecutor | STATIC | [docs](docs/开发手册/ai/tool/) |
 | [AI/agent](include/AI/agent/) | 配置驱动、后端无关的 agent 基础：定义解析、能力策略、上下文装配、意图解析与日志节流 | STATIC | [docs](docs/开发手册/ai/agent/) |
-| [AI/inference](include/AI/inference/README.md) | AI 黑盒推理框架（`AI::inference`，`from()` 链式 API；实现并入 `mylib_ai_network`） | （含于 mylib_ai_network） | — |
+| [AI/inference](include/AI/inference/README.md) | AI 黑盒推理框架（`AI::inference`，`from()` 链式 API；实现并入 `dswy_ai_network`） | （含于 dswy_ai_network） | — |
 | [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
 | [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端、多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
 
@@ -267,26 +267,26 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [engine](include/engine/) | 游戏引擎基建（r1–r5 + 模型层）：坐标层、上下文宿主、UI 画布承接、runtime 接线、ECS、模型分发 | STATIC（`mylib_engine`；coordinate.h 仍 header-only） | [docs](docs/开发手册/engine/) |
+| [engine](include/engine/) | 游戏引擎基建（r1–r5 + 模型层）：坐标层、上下文宿主、UI 画布承接、runtime 接线、ECS、模型分发 | STATIC（`dswy_engine`；coordinate.h 仍 header-only） | [docs](docs/开发手册/engine/) |
 
 ### 用户界面模块
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
 | [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、布局与动画引擎、声明式与无阻塞重构 | STATIC | [docs](docs/开发手册/ui/Window/) |
-| [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 双缓冲差异渲染、UTF-8/CJK、交互控件、OpenCode 主题 | STATIC（`mylib_ui_terminal`） | [docs](docs/开发手册/ui/Terminal/) |
+| [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 双缓冲差异渲染、UTF-8/CJK、交互控件、OpenCode 主题 | STATIC（`dswy_ui_terminal`） | [docs](docs/开发手册/ui/Terminal/) |
 | [UI/Widget](include/UI/Widget/README.md) | 控件树体系：widget_node 树、HTML 往返、终端根解析、`widget_result` 错误返回 | STATIC | — |
 
 ## 统一错误处理
 
-项目使用 `mylib::result<T, E>` 作为统一错误处理类型，逐步替换 `bool` 返回、异常抛出与自定义 result 结构。
+项目使用 `dswy::result<T, E>` 作为统一错误处理类型（定义于 `include/dswy/result.hpp`，`mylib::result<T, E>` 为兼容别名），逐步替换 `bool` 返回、异常抛出与自定义 result 结构。
 
 ### 已迁移模块
 
 | 模块 | 领域错误类型 | 模块级 result 别名 |
 |------|--------------|-------------------|
 | [config](include/config/config_error.hpp) | `config::error` | `config_result<T>` |
-| [parser](include/parser/parser_error.hpp) | `parser::error` | `parser_result<T>`（自研值类型，另含 `to_mylib_error` 映射） |
+| [parser](include/parser/parser_error.hpp) | `parser::error` | `parser_result<T>`（自研值类型，另含 `to_dswy_error` 映射，兼容别名 `to_mylib_error`） |
 | [network/platform](include/network/platform_error.hpp) | `network::platform_error` | `platform_result<T>` |
 | [AI/client](include/AI/client/client_error.h) | `AI::llm::client_error` | `client_result<T>` |
 | [AI/tool](include/AI/tool/tool_error.hpp) | `AI::tool::error` | `to_mylib_error` 映射 |
@@ -301,7 +301,7 @@ cmake --preset x64-debug-manifest
 
 - 模块在自己的命名空间内定义错误枚举 `E`
 - 在同命名空间内重载 `std::string error_message(E)`，供 ADL 自动解析
-- 提供 `to_mylib_error(E)` 映射到项目级 `mylib::error_code`
+- 提供 `to_dswy_error(E)` 映射到项目级 `dswy::error_code`（兼容别名 `to_mylib_error` 保留内联转发；尚未迁移的模块如 AI/tool 仍只有 `to_mylib_error`）
 - 状态查询、缓存命中等语义合理的场景保留 `bool` 返回，保持向后兼容
 
 ### 示例
@@ -342,7 +342,7 @@ if (result.ok()) {
 | GLFW | 窗口管理（GLFW 后端） | rhi/glfw |
 | GLM | 数学库 | rhi, engine, UI |
 | DirectX Headers + DirectXShaderCompiler | DX12 渲染后端（Windows） | rhi/directx12 |
-| Vulkan headers / loader / validationlayers + shaderc + spirv-reflect | Vulkan 渲染后端（`MYLIB_RHI_WITH_VULKAN`） | rhi/vulkan |
+| Vulkan headers / loader / validationlayers + shaderc + spirv-reflect | Vulkan 渲染后端（`DSWY_RHI_WITH_VULKAN`） | rhi/vulkan |
 | OpenCL | 可选探测（DependencyManager 探测；当前无计算内核使用） | runtime/device 探测 |
 
 ### UI 与媒体依赖
@@ -374,7 +374,6 @@ DSWY/
 │   ├── InstallRules.cmake
 │   ├── Logging.cmake
 │   ├── ModuleHelpers.cmake
-│   ├── MylibUtils.cmake
 │   ├── Platform.cmake
 │   ├── Variables.cmake
 │   └── mylib-config.cmake.in
@@ -421,7 +420,8 @@ DSWY/
 │   ├── file/                       # 跨平台文件/路径操作
 │   ├── id/                         # 唯一标识符生成
 │   ├── message/                    # 日志/通知/进度条/Node 子系统（api/core/fmt/node）
-│   ├── mylib/                      # 项目级公共类型（result.hpp 统一错误处理等）
+│   ├── dswy/                       # 项目级公共类型规范头（result.hpp 统一错误处理）
+│   ├── mylib/                      # 旧路径兼容转发头（mylib/result.hpp -> dswy/result.hpp）
 │   ├── network/                    # TCP/UDP/HTTP 网络通信（api/ + core/）
 │   ├── parser/                     # 文本解析统一模块（argparse/core/html/json/onnx/yaml/dswy）
 │   ├── rhi/                        # 渲染硬件接口（asset/debug/directx12/glfw/hook/material/opengl/postprocess/scene/sdl2/utils/vulkan/webui/window）
@@ -438,15 +438,15 @@ DSWY/
 │   ├── stb_truetype.h
 │   └── version.hpp
 ├── res/                            # 资源文件与第三方二进制（bin/dataset/models 等）
-├── src/                            # 源文件实现（与 include 模块对应；另含 ai_network/ai_network_gpu/argparse/rhi_dx12/rhi_opengl/rhi_vulkan/ui_core/ui_rhi/ui_sdl2）
+├── src/                            # 源文件实现（与 include 模块对应；另含 ai_network/ai_network_gpu/argparse/rhi_dx12/rhi_opengl/rhi_vulkan 与 UI/core、UI/rhi、UI/sdl2）
 ├── tests/                          # 单元/集成测试（debug::test 框架，按模块分目录）
 │   ├── ai/                         # AI 测试（agent/demo/neural_network/tool 子目录，v3 新栈在其内）
 │   ├── communication/              # 通信模块测试（git/llama 子目录）
 │   ├── core/                       # 基础模块测试（config/argparse/id/file）
 │   ├── cv/                         # 计算机视觉测试（capture 子目录）
-│   ├── dataset_annotator/ debug/ engine/ ling_shu/ manual/ message/ misc/
+│   ├── dataset_annotator/ debug/ engine/ ling_shu/ manual/ message/ misc/ mylib/
 │   ├── mycloud/ network/ parser/ rhi/（hook 子目录） runtime/ ui/
-│   ├── CMakeLists.txt              # 统一挂载与 CTest 注册（mylib_add_simple_test / 聚合目标）
+│   ├── CMakeLists.txt              # 统一挂载与 CTest 注册（dswy_add_simple_test / 聚合目标）
 │   └── README.md
 ├── .gitignore
 ├── CHANGELOG.md
@@ -537,13 +537,13 @@ DSWY/
 
 ## 测试
 
-测试统一组织在 `tests/` 下，按模块分子目录存放（408 个测试源文件，绝大多数为 `test_*` 单元测试，另有 `bench_*` 基准测试）；每个模块子目录有独立 `CMakeLists.txt`，顶层 `tests/CMakeLists.txt` 统一挂载并注册到 CTest（注册函数 `mylib_add_simple_test` / `debug_add_test`，见 [tests/README.md](tests/README.md)）。
+测试统一组织在 `tests/` 下，按模块分子目录存放（408 个测试源文件，绝大多数为 `test_*` 单元测试，另有 `bench_*` 基准测试）；每个模块子目录有独立 `CMakeLists.txt`，顶层 `tests/CMakeLists.txt` 统一挂载并注册到 CTest（注册函数 `dswy_add_simple_test` / `debug_add_test`，旧名 `mylib_add_simple_test` 为兼容转发别名，见 [tests/README.md](tests/README.md)）。
 
 启用测试构建：
 
 ```bash
 # 配置并启用测试
-cmake -B build -S . -DMYLIB_BUILD_TESTS=ON
+cmake -B build -S . -DDSWY_BUILD_TESTS=ON
 
 # 一键编译 AI 模块全部测试（test_ai 聚合目标）
 cmake --build build --config Debug --target test_ai
@@ -586,8 +586,8 @@ ctest -C Debug --test-dir build --output-on-failure
 | `tests/rhi/`（含 `hook/`） | RHI 核心、三后端、WebUI、钩子 | `test_rhi_dx12`、`test_rhi_vk_*`、`test_rhi_register_fallback`、`test_rhi_hook` |
 | `tests/ui/` | 终端 UI、窗口 UI、声明式布局、Dock | `test_terminal_ui`、`test_window_ui`、`test_declarative_*`、`test_dock_system` |
 | `tests/engine/` | 坐标层、上下文宿主、画布承接、ECS、模型分发 | `test_coordinate`、`test_context_host`、`test_ecs`、`test_model_dispatcher` |
-| `tests/runtime/` | 线程池、内存池、设备能力、注册表 | `test_thread`、`test_device`、`test_registry`、`bench_thread_pool` |
-| `tests/message/`、`tests/network/`、`tests/communication/`、`tests/parser/`、`tests/config/`、`tests/core/`、`tests/id/`、`tests/file/` | 各基础/通信模块 | `test_message`（聚合）、`test_message_basic`（单测）、`test_network`（聚合）、`test_communication`（聚合）、`test_parser`（聚合）、`test_config`、`test_id`、`test_file` |
+| `tests/runtime/` | 线程池、内存池、设备能力、注册表 | `test_runtime`（聚合）、`test_thread_pool_lightweight`、`test_thread_pool_affinity`、`test_device`、`test_registry`、`bench_thread_pool` |
+| `tests/message/`、`tests/network/`、`tests/communication/`、`tests/parser/`、`tests/config/`、`tests/core/`、`tests/id/`、`tests/file/`、`tests/mylib/` | 各基础/通信模块 | `test_message`（聚合）、`test_message_basic`（单测）、`test_network`（聚合）、`test_communication`（聚合）、`test_parser`（聚合）、`test_config`、`test_id`、`test_file`、`test_mylib` |
 | `tests/ling_shu/` | 灵枢专项（含 fake llama server 夹具） | `test_lingshu_*` + 聚合 `test_ling_shu` |
 | `tests/mycloud/`、`tests/dataset_annotator/`、`tests/debug/`、`tests/misc/` | 示例专项与基础工具 | `test_integration`、`test_dataset_annotator_*`、`test_assert` |
 | `tests/manual/` | 手动探针（不注册 CTest） | `realsense_probe` |
@@ -598,9 +598,9 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ### 统一错误处理
 
-- 统一类型：`mylib::result<T, E>`（定义于 [`include/mylib/result.hpp`](include/mylib/result.hpp)）
-- 默认错误码：`mylib::error_code`
-- 模块可保留领域错误枚举（如 `AI::network::network_error`、`file::mkdir_error`），通过 `mylib::result<T, 模块错误枚举>` 返回
+- 统一类型：`dswy::result<T, E>`（定义于 [`include/dswy/result.hpp`](include/dswy/result.hpp)；旧路径 `include/mylib/result.hpp` 为兼容转发头，`mylib::result<T, E>` 为兼容别名）
+- 默认错误码：`dswy::error_code`（兼容 `mylib::error_code`）
+- 模块可保留领域错误枚举（如 `AI::network::network_error`、`file::mkdir_error`），通过 `dswy::result<T, 模块错误枚举>` 返回
 - 已完成迁移：config、parser、network/platform、AI/client、AI/tool、communication（含 adb/docker/llama/git）（详见上方[已迁移模块表](#已迁移模块)）
 
 ### 头文件依赖规范
@@ -612,7 +612,7 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ### CMake 变量命名
 
-- 统一使用 `MYLIB_*` 前缀
+- 统一使用 `DSWY_*` 前缀（兼容别名 `MYLIB_*` 仅用于旧入口回退）
 - 当前主构建已无 `MY_*` 混用
 
 ### 旧代码归档

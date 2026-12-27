@@ -24,8 +24,8 @@
 ## 引入方式与依赖
 
 ```cmake
-# 库内使用（模块分发表登记在 include/mylib_modules.h，CMake 见 src/communication/CMakeLists.txt）
-mylib_add_library(
+# 库内使用（CMake 见 src/communication/CMakeLists.txt）
+dswy_add_library(
     NAME communication_adb
     ...
     DEPENDS communication runtime
@@ -55,7 +55,7 @@ mylib_add_library(
 | 类型 | 所在头 | 要点 |
 |------|--------|------|
 | `enum class adb_error` | `adb_error.hpp` | `success=0` 起；含 `adb_not_found/adb_path_invalid/serial_invalid/invalid_argument/process_start_failed/process_io_failed/timeout/nonzero_exit/output_limit_exceeded/unsafe_raw_forbidden/shell_not_running/shell_ack_timeout/shell_restart_failed/device_not_found/internal_error/invalid_state/capability_unsupported/ui_dump_failed/parse_error/node_not_found/device_offline/device_unauthorized` |
-| `template<class T> adb_result` | `adb_error.hpp` | `= mylib::result<T, adb_error>`；`ok()/value()/error_string()`，`error_string()` 经 ADL 取中文描述 |
+| `template<class T> adb_result` | `adb_error.hpp` | `= dswy::result<T, adb_error>`；`ok()/value()/error_string()`，`error_string()` 经 ADL 取中文描述 |
 | `adb_config` | `adb_types.hpp` | `adb_path`、`serial`、`exec_timeout_ms=15000`、`shell_ack_timeout_ms=3000`、`max_output_bytes=8MiB`、`log_throttle_ms=1000`、`allow_unsafe_raw=false`、`prefer_no_pty=true` |
 | `device_info` / `adb_auth` | `adb_types.hpp` | 设备条目（serial/state/model/…）与 raw 操作授权（serial + `allow_unsafe_raw` + `reason`） |
 | `session_options` | `adb_session.hpp` | `adb_path`、`serial`、`command_timeout_ms=10000`、`io_timeout_ms=15000`、`allow_raw_shell=false`、`auto_connect=true`、`verify_device=true` |
@@ -242,7 +242,7 @@ C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][p
 - **回调里调 `stop()` 卡住**：违反线程约定（自我等待）；把停止动作移出回调线程（投递到主线程或置标志）。
 - **多流并发内存偏大**：默认 `max_queue_bytes=16 MiB` ⇒ 约 16.9 MB/流记账；按分辨率/并发数调小。
 - **PNG 路径帧率极低**：正常（1–3s/帧）。要连续画面就得用 H.26x；PNG 只验证 envelope/重启/降级逻辑。
-- **`mylib_adb` 报错/找不到**：旧目标已删除，改用 `dswy_communication_adb`；伞目标与 `cmake/InstallRules.cmake`
+- **找不到 adb 库目标**：旧目标已删除，改用 `dswy_communication_adb`；伞目标与 `cmake/InstallRules.cmake`
   均已同步，若仍出现说明有并行改动或旧 build 缓存，重新 configure 即可。
 
 ## 待确认清单

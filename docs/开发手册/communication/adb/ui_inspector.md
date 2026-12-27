@@ -45,7 +45,7 @@
 
 `ui_stats`：`dumps/retries/failures/node_count/rotation/last_duration_us`。
 
-`ui_options`：`device_tmp_path`（默认 `/data/local/tmp/mylib_ui.xml`）、`default_timeout_ms`（8000）、`retries`（1）、`retry_delay_ms`（200）、`max_nodes`（100000）、`max_depth`（200）、`probe_rotation`（true）、`cache_rotation`（**false**）、`log_throttle_ms`（1000）。
+`ui_options`：`device_tmp_path`（默认 `/data/local/tmp/dswy_ui.xml`）、`default_timeout_ms`（8000）、`retries`（1）、`retry_delay_ms`（200）、`max_nodes`（100000）、`max_depth`（200）、`probe_rotation`（true）、`cache_rotation`（**false**）、`log_throttle_ms`（1000）。
 
 ## 3. API 参考
 

@@ -87,7 +87,7 @@ public:
 #include "message/node/intra_process_transport.h"
 
 int main() {
-    message::node::intra_process_transport t;   // ① 具体实现
+    MES::node::intra_process_transport t;   // ① 具体实现
     t.start();                                   // ② 生命周期
     auto id = t.subscribe("/a", [](const std::string& s) {});
     t.publish("/a", "data");

@@ -1,11 +1,12 @@
 // types.hpp - 设备能力检测通用类型定义
 //
 // 提供跨平台的设备信息描述结构：CPU 架构/特性位、GPU 概况、整机信息。
-// 仅依赖 C++17 标准库与 mylib::result，可在任意平台编译。
+// 仅依赖 C++17 标准库与 dswy::result，可在任意平台编译。
 
 #pragma once
 
-#include "mylib/result.hpp"
+#include "../../config.hpp"
+#include "dswy/result.hpp"
 
 #include <cstdint>
 #include <string>
@@ -99,7 +100,7 @@ struct cpu_info {
     }
 
     // 语义化描述，便于日志/调试输出
-    std::string to_string() const;
+    DSWY_API std::string to_string() const;
 };
 
 // ==============================================================================
@@ -186,7 +187,7 @@ struct device_info {
     // additive：新增字段置于末尾，既有四字段的顺序、类型与语义不变
     StaticInventory inventory_;          // 静态清单；非 Windows / 采集失败时全部无效
 
-    std::string to_string() const;
+    DSWY_API std::string to_string() const;
 };
 
 // ==============================================================================

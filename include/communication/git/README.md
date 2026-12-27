@@ -2,7 +2,7 @@
 
 > 位置：`include/communication/git/`（公共头）+ `src/communication/git/`（实现，细节在 `detail/`）
 > 命名空间：`comm::git`（detail 层在 `comm::git::detail`）
-> CMake 目标：`dswy_communication_git`（`mylib_add_library`，PUBLIC 依赖 `communication` + `message`，不链接任何 UI/示例目标）
+> CMake 目标：`dswy_communication_git`（`dswy_add_library`，PUBLIC 依赖 `communication` + `message`，不链接任何 UI/示例目标）
 
 ## 模块概述
 
@@ -17,7 +17,7 @@
 设计要点：
 
 - **三层结构**：上层门面（`GitClient`：PIMPL，组合执行器）→ 执行层（`detail/transport`：`CommandRunner` 抽象 + `ProcessRunner` 默认实现 + `make_*_argv` 纯函数 + `normalize` 错误归一化）→ 路径层（`GitConfig` 解析 + `detail/path_text` UTF-8 ↔ path 唯一转换）。
-- **统一错误模型**：`GitError` + ADL `error_message` + `GitResult<T> = mylib::result<T, GitError>`；超时 → `timeout`，非零退出 → `nonzero_exit`（message 含 stderr 摘要）。
+- **统一错误模型**：`GitError` + ADL `error_message` + `GitResult<T> = dswy::result<T, GitError>`；超时 → `timeout`，非零退出 → `nonzero_exit`（message 含 stderr 摘要）。
 - **扩展点**：后续加 fetch/checkout/tag 时「同客户端新增方法 + 同名 options 结构只增字段」，既有 `clone`/`pull` 签名不变，调用方无需修改；本阶段只实现 clone/pull。
 - **依赖注入**：执行器是 `detail::CommandRunner` 抽象，单测可注入 mock（无 git 环境也能覆盖参数构造与错误归一化）；生产路径固定用 `ProcessRunner`。
 
@@ -90,7 +90,7 @@ git version 2.51.0.windows.2
 
 ### 错误码速查
 
-| `GitError` | 触发场景 | 映射 `mylib::error_code` |
+| `GitError` | 触发场景 | 映射 `dswy::error_code` |
 |-------------|----------|--------------------------|
 | `git_not_found` | 显式/环境变量/PATH 均未命中 git | `not_found` |
 | `git_path_invalid` | 路径为空、不存在、非普通文件、无法解码 | `invalid_argument` |
@@ -109,10 +109,10 @@ git version 2.51.0.windows.2
 include/communication/git/
 ├── git_client.hpp       # 门面：clone / pull / version / 路径绑定（PIMPL）
 ├── git_config.hpp       # 路径解析与校验入口（显式 > DSWY_GIT_PATH > PATH）
-├── git_error.hpp        # GitError / GitResult / error_message / to_mylib_error
+├── git_error.hpp        # GitError / GitResult / error_message / to_dswy_error（旧名 to_mylib_error 别名转发）
 ├── git_types.hpp        # GitConfig / CloneOptions / PullOptions
 ├── README.md            # 本文件
-└── detail/              # 实现细节头（不加 DSWY_API，公共头不得包含）
+└── detail/              # 实现细节头（跨 TU/单测使用故以 DSWY_API 导出，非对外承诺 API；公共头不得包含）
     ├── path_text.hpp    # UTF-8 ↔ path 唯一转换入口
     └── transport.hpp    # 执行器抽象 / argv 构造 / 错误归一化
 
@@ -123,7 +123,7 @@ src/communication/git/
     └── transport.cpp    # ProcessRunner（ProcessPipe）+ argv 构造 + normalize
 
 tests/communication/git/
-├── CMakeLists.txt       # mylib_add_simple_test(test_git communication_git debug_test)
+├── CMakeLists.txt       # dswy_add_simple_test(test_git communication_git debug_test)
 └── test_git.cpp         # 库级测试（debug::test，本机 git fixture + mock 执行层）
 ```
 
@@ -170,5 +170,5 @@ std::cout << client.git_path() << "\n";
 - **超时预算**：`GitConfig::exec_timeout_ms` 默认 120 s，覆盖大仓库首次 clone；按需调大，超时返回 `timeout` 并中止子进程。
 - **日志**：库内日志走 message 模块 `MES::_log` / `MES::_war`（默认控制台不输出，由日志管理器归档）；调用方不要为本库另建日志文件。
 - **无 git 环境**：`resolve_git_path` 返回 `git_not_found`；库级测试在无 git 时跳过真实夹具用例（打印 SKIP，不算失败），mock 执行层用例不依赖 git。
-- **公共头约束**：公共头不包含 `detail/` 实现头（`git_client.hpp` 仅前置声明 `detail::CommandRunner`）；detail 头不加 `DSWY_API`。
+- **公共头约束**：公共头不包含 `detail/` 实现头（`git_client.hpp` 仅前置声明 `detail::CommandRunner`）；detail 头符号跨 TU（含单测）使用，以 `DSWY_API` 导出（非对外承诺 API）。
 - **测试资源**：fixture 仓库建在系统临时目录并随用例清理，不落仓库内；测试不访问任何远端网络仓库。

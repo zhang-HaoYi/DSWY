@@ -20,15 +20,15 @@ set(DSWY_CONFIG_PUBLIC_INCLUDE_DIRS
     $<INSTALL_INTERFACE:include>
 )
 
-# include/config.hpp 以 DSWY_API 为规范导出宏，消费 DSWY_EXPORTS / MYLIB_EXPORTS；
-# 同时登记 MYLIB_EXPORTS 兼容旧脚本与未迁移模块。
-set(DSWY_CONFIG_COMPILE_DEFS MYLIB_EXPORTS DSWY_EXPORTS)
+# include/config.hpp 以 DSWY_API 为规范导出宏，消费 DSWY_EXPORTS（规范）/
+# MYLIB_EXPORTS（兼容）；两者一并登记，旧脚本与未迁移模块逐位不变。
+set(DSWY_CONFIG_COMPILE_DEFS DSWY_EXPORTS MYLIB_EXPORTS)
 
 add_library(dswy_config ${DSWY_CONFIG_SOURCES})
 
 add_library(mylib_config ALIAS dswy_config)
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（保留 dswy_config 目标名与 MYLIB_* 回写别名）
+# 变量别名向后兼容区（保留 mylib_config 别名与 MYLIB_CONFIG_* 回写别名）
 # ------------------------------------------------------------------------------
 
 # 根 CMakeLists.txt 在 WIN32 下包装了 target_link_libraries，内部 _target_link_libraries

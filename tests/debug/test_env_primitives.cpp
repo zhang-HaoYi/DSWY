@@ -33,12 +33,12 @@ DEBUG_TEST(env_primitives, unified_truth_table) {
     const char* truthy[] = {"1", "on", "ON", "enable", "true", "TRUE", "yes", "  YES  "};
     for (const char* value : truthy) {
         set_probe_env(name, value);
-        DEBUG_EXPECT_TRUE(mylib::debug::env_on(name));
+        DEBUG_EXPECT_TRUE(dswy::debug::env_on(name));
     }
     const char* falsy[] = {"0", "off", "disable", "false", "no", "10", "junk", ""};
     for (const char* value : falsy) {
         set_probe_env(name, value);
-        DEBUG_EXPECT_FALSE(mylib::debug::env_on(name));
+        DEBUG_EXPECT_FALSE(dswy::debug::env_on(name));
     }
     set_probe_env(name, "");
 }
@@ -48,11 +48,11 @@ DEBUG_TEST(env_primitives, raw_and_canonical_read) {
     const char* name = DSWY_DEBUG_ENV_RAW_PROBE;
     set_probe_env(name, "AbC  ");
     std::string raw;
-    DEBUG_EXPECT_TRUE(mylib::debug::env_on(name, raw));
+    DEBUG_EXPECT_TRUE(dswy::debug::env_on(name, raw));
     DEBUG_EXPECT_STREQ(raw.c_str(), "AbC  ");
-    DEBUG_EXPECT_STREQ(mylib::debug::env_canonical(name).c_str(), "abc");
+    DEBUG_EXPECT_STREQ(dswy::debug::env_canonical(name).c_str(), "abc");
     set_probe_env(name, "");
-    DEBUG_EXPECT_FALSE(mylib::debug::env_on(name, raw));
+    DEBUG_EXPECT_FALSE(dswy::debug::env_on(name, raw));
 }
 
 #if RHI_DEBUG_ENABLE

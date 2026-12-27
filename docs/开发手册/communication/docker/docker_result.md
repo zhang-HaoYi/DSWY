@@ -12,7 +12,7 @@
 #include "docker_error.hpp"
 namespace docker_ipc {
 template<typename T>
-using docker_result = mylib::result<T, docker_error>;
+using docker_result = dswy::result<T, docker_error>;
 }
 ```
 

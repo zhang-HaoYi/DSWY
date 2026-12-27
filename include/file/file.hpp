@@ -9,6 +9,10 @@
  * 遵循 C++20 规范，内部统一使用 UTF-8 std::string 作为文本表示。
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏、DSWY_API 与依赖引入）
+// ==============================================================================
+
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -18,7 +22,16 @@
 #include <vector>
 
 #include "../config.hpp"
-#include "mylib/result.hpp"
+#include "dswy/result.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_API / MYLIB_EXPORTS 等旧名由 config.hpp 回写；
+// mylib::result 旧名由 dswy/result.hpp 别名区提供，模块正文仅用 dswy::result）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 规范类型）
+// ==============================================================================
 
 namespace file {
 
@@ -204,7 +217,7 @@ private:
  * @param enc 文件编码（默认 UTF-8；auto_detect 会按 BOM 自动识别）
  * @return 成功返回 UTF-8 字符串，失败返回 io_error
  */
-DSWY_API mylib::result<std::string, io_error> read_text(
+DSWY_API dswy::result<std::string, io_error> read_text(
     const sf::path& p, encoding enc = encoding::utf8);
 
 /**
@@ -212,7 +225,7 @@ DSWY_API mylib::result<std::string, io_error> read_text(
  * @param p 文件路径
  * @return 成功返回字节数组，失败返回 io_error
  */
-DSWY_API mylib::result<std::vector<uint8_t>, io_error> read_bytes(
+DSWY_API dswy::result<std::vector<uint8_t>, io_error> read_bytes(
     const sf::path& p);
 
 /**
@@ -222,7 +235,7 @@ DSWY_API mylib::result<std::vector<uint8_t>, io_error> read_bytes(
  * @param opts 写入选项
  * @return 成功或 io_error
  */
-DSWY_API mylib::result<void, io_error> write_text(
+DSWY_API dswy::result<void, io_error> write_text(
     const sf::path& p, std::string_view content, const write_options& opts = {});
 
 /**
@@ -232,7 +245,7 @@ DSWY_API mylib::result<void, io_error> write_text(
  * @param opts 写入选项（仅 create_parents / atomic 生效，enc 被忽略）
  * @return 成功或 io_error
  */
-DSWY_API mylib::result<void, io_error> write_bytes(
+DSWY_API dswy::result<void, io_error> write_bytes(
     const sf::path& p, std::span<const uint8_t> data, const write_options& opts = {});
 
 // =============================================================================
@@ -249,7 +262,7 @@ DSWY_API mylib::result<void, io_error> write_bytes(
  * @param to 目标编码
  * @return 成功返回转换后的字节串，失败返回 io_error
  */
-DSWY_API mylib::result<std::string, io_error> convert_encoding(
+DSWY_API dswy::result<std::string, io_error> convert_encoding(
     std::string_view input, encoding from, encoding to);
 
 /**

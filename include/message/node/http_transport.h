@@ -28,7 +28,7 @@
 #include <memory>
 #include <cstdint>
 
-namespace message::node {
+namespace MES::node {
 
 #pragma warning(push)
 #pragma warning(disable: 4251)
@@ -228,6 +228,6 @@ private:
 
 #pragma warning(pop)
 
-} // namespace message::node
+} // namespace MES::node
 
 #endif // DSWY_NODE_ENABLED

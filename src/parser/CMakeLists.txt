@@ -48,30 +48,31 @@ set(DSWY_PARSER_HEADERS
     # argparse 仍为 HEADER_ONLY，不参与编译
 )
 
-# 调试/条件相关规范项由 cmake/DSWYDebugConfig.cmake 统合（DSWY_PARSER_JS_ENABLED /
-# DSWY_PARSER_ENABLED）；此处仅声明本模块构建侧派生条件与导出宏集合。
-set(DSWY_PARSER_ENABLE_JS "${MYLIB_PARSER_ENABLE_JS}")
-set(DSWY_JS_ENGINE "${MYLIB_JS_ENGINE}")
-set(DSWY_DEP_QUICKJS_NG_FOUND "${MYLIB_DEP_QUICKJS_NG_FOUND}")
-set(DSWY_DEP_QUICKJS_NG_TARGETS "${MYLIB_DEP_QUICKJS_NG_TARGETS}")
+# 调试/条件相关规范项由 cmake/DSWYDebugConfig.cmake 统合（DSWY_PARSER_ENABLE_JS /
+# DSWY_JS_ENGINE / DSWY_DEP_QUICKJS_NG_* / DSWY_PARSER_JS_ENABLED / DSWY_PARSER_ENABLED）；
+# 此处仅声明本模块构建侧派生条件与导出宏集合。
 set(DSWY_PARSER_COMPILE_DEFS DSWY_EXPORTS MYLIB_EXPORTS)
 set(DSWY_PARSER_JS_DEPS "")
 set(DSWY_PARSER_JS_DEFS "")
 
 if(DSWY_PARSER_ENABLE_JS)
-    mylib_find_quickjs_ng()
+    # 探测由 dswy_find_quickjs_ng() 完成（上次 configure 的结果以 PARENT_SCOPE 回传，
+    # 本次 configure 内重复调用由 GLOBAL 属性短路），DSWYDebugConfig 不再预写缺省值。
+    dswy_find_quickjs_ng()
     if(DSWY_DEP_QUICKJS_NG_FOUND)
+        set(DSWY_PARSER_JS_ENABLED ON)
         set(DSWY_PARSER_JS_DEPS ${DSWY_DEP_QUICKJS_NG_TARGETS})
         set(DSWY_PARSER_JS_DEFS DSWY_PARSER_JS_ENABLED=1)
-        mylib_log_config("parser JS引擎" "已启用 (${DSWY_JS_ENGINE})")
+        dswy_log_config("parser JS引擎" "已启用 (${DSWY_JS_ENGINE})")
     else()
+        set(DSWY_PARSER_JS_ENABLED OFF)
         message(WARNING "[parser] DSWY_PARSER_ENABLE_JS=ON 但未找到 quickjs-ng，JS 引擎禁用")
     endif()
 else()
-    mylib_log_config("parser JS引擎" "未启用")
+    dswy_log_config("parser JS引擎" "未启用")
 endif()
 
-mylib_add_library(
+dswy_add_library(
     NAME parser
     SOURCES ${DSWY_PARSER_SOURCES}
     HEADERS ${DSWY_PARSER_HEADERS}

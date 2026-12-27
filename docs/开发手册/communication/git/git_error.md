@@ -1,6 +1,6 @@
 # communication / git git_error 开发手册
 
-> **定位**：git 子模块领域错误枚举、`GitResult<T>` 别名、ADL 中文描述、`operator<<` 与 `to_mylib_error`。
+> **定位**：git 子模块领域错误枚举、`GitResult<T>` 别名、ADL 中文描述、`operator<<` 与 `to_dswy_error`（旧名 `to_mylib_error` 别名转发）。
 > 模块文件：`include/communication/git/git_error.hpp`（header-only，无对应 `.cpp`）
 > 命名空间：`comm::git`
 > 交叉：使用方 [git_client.md](./git_client.md)。
@@ -13,7 +13,7 @@
 
 ## 1. 模块定位
 
-与 adb/docker 同构的错误模型：`GitResult<T> = mylib::result<T, GitError>`，第一项 `success = 0`。`error_message(GitError)` 经 ADL 被 `mylib::result` 的 `error_string()` 找到，输出模块级中文描述。
+与 adb/docker 同构的错误模型：`GitResult<T> = dswy::result<T, GitError>`，第一项 `success = 0`。`error_message(GitError)` 经 ADL 被 `dswy::result` 的 `error_string()` 找到，输出模块级中文描述。
 
 ## 2. 类型定义
 

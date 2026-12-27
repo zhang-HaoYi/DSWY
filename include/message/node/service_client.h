@@ -12,7 +12,7 @@
 #include <memory>
 #include <optional>
 
-namespace message::node {
+namespace MES::node {
 
 /**
  * @brief 服务客户端模板类
@@ -102,4 +102,4 @@ private:
     std::shared_ptr<transport> transport_;
 };
 
-} // namespace message::node
+} // namespace MES::node

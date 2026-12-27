@@ -9,7 +9,7 @@
 # ------------------------------------------------------------------------------
 include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/DSWYDebugConfig.cmake")
 
-set(DSWY_COMMUNICATION_CORE_COMPILE_DEFS MYLIB_EXPORTS DSWY_EXPORTS)
+set(DSWY_COMMUNICATION_CORE_COMPILE_DEFS DSWY_EXPORTS)
 
 set(DSWY_COMMUNICATION_CORE_SOURCES
     communication.cpp
@@ -27,7 +27,7 @@ add_library(dswy_communication ${DSWY_COMMUNICATION_CORE_SOURCES})
 
 add_library(mylib_communication ALIAS dswy_communication)
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（保留 dswy_communication 目标名与 MYLIB_EXPORTS 导出条件）
+# 变量别名向后兼容区（保留 mylib_communication 别名与 MYLIB_* 回写）
 # ------------------------------------------------------------------------------
 set(_DSWY_COMMUNICATION_REAL_TARGET dswy_communication)
 

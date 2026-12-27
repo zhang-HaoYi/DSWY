@@ -141,8 +141,9 @@ DEBUG_TEST(config, reload_from_file) {
 
 DEBUG_TEST(config, error_mapping) {
     DEBUG_EXPECT_STREQ(config::error_message(config::error::not_loaded).c_str(), "配置尚未加载");
-    DEBUG_EXPECT_TRUE(config::to_mylib_error(config::error::file_not_found) == mylib::error_code::io_error);
-    DEBUG_EXPECT_TRUE(config::to_mylib_error(config::error::success) == mylib::error_code::success);
+    DEBUG_EXPECT_TRUE(config::to_dswy_error(config::error::file_not_found) == dswy::error_code::io_error);
+    DEBUG_EXPECT_TRUE(config::to_dswy_error(config::error::success) == dswy::error_code::success);
+    DEBUG_EXPECT_TRUE(config::to_mylib_error(config::error::parse_error) == dswy::error_code::parse_error);
 }
 
 DEBUG_TEST(config, language_manager) {

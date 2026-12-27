@@ -3,7 +3,7 @@
  * @brief network/platform 模块统一错误类型
  *
  * 定义 network::platform_error 领域错误枚举，并为其提供 ADL 可用的 error_message 重载，
- * 使 network/platform 子模块统一使用 mylib::result<T, network::platform_error> 作为返回值。
+ * 使 network/platform 子模块统一使用 dswy::result<T, network::platform_error> 作为返回值。
  */
 
 // ==============================================================================
@@ -12,7 +12,7 @@
 #pragma once
 
 #include <string>
-#include "../mylib/result.hpp"
+#include "../dswy/result.hpp"
 #include "../config.hpp"
 // ==============================================================================
 // 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
@@ -28,7 +28,7 @@ namespace network {
 /**
  * @brief network/platform 模块领域错误枚举
  *
- * 第一项必须为 success = 0，以符合 mylib::result<T, E> 的成功判定约定。
+ * 第一项必须为 success = 0，以符合 dswy::result<T, E> 的成功判定约定。
  */
 enum class platform_error {
     success = 0,          // 成功
@@ -58,12 +58,12 @@ enum class platform_error {
  * @brief network/platform 模块统一结果类型别名
  */
 template<typename T>
-using platform_result = mylib::result<T, platform_error>;
+using platform_result = dswy::result<T, platform_error>;
 
 /**
  * @brief platform_error 的文字描述（ADL）
  *
- * 该重载位于 network 命名空间内，mylib::result 的 error_string() 会通过 ADL
+ * 该重载位于 network 命名空间内，dswy::result 的 error_string() 会通过 ADL
  * 优先找到此函数，从而输出模块级精确错误描述。
  */
 inline std::string error_message(platform_error e) {
@@ -94,16 +94,16 @@ inline std::string error_message(platform_error e) {
 }
 
 /**
- * @brief 将 platform_error 映射到项目级 mylib::error_code
+ * @brief 将 platform_error 映射到项目级 dswy::error_code
  *
  * 便于跨模块调用方做通用错误处理。
  */
-inline mylib::error_code to_mylib_error(platform_error e) noexcept {
+inline dswy::error_code to_dswy_error(platform_error e) noexcept {
     switch (e) {
-        case platform_error::success:                return mylib::error_code::success;
+        case platform_error::success:                return dswy::error_code::success;
         case platform_error::not_initialized:
-        case platform_error::already_initialized:    return mylib::error_code::not_initialized;
-        case platform_error::invalid_socket:         return mylib::error_code::invalid_argument;
+        case platform_error::already_initialized:    return dswy::error_code::not_initialized;
+        case platform_error::invalid_socket:         return dswy::error_code::invalid_argument;
         case platform_error::socket_create_failed:
         case platform_error::bind_failed:
         case platform_error::listen_failed:
@@ -113,15 +113,27 @@ inline mylib::error_code to_mylib_error(platform_error e) noexcept {
         case platform_error::receive_failed:
         case platform_error::set_option_failed:
         case platform_error::close_failed:
-        case platform_error::shutdown_failed:        return mylib::error_code::io_error;
-        case platform_error::operation_not_supported:return mylib::error_code::unsupported;
-        case platform_error::address_in_use:         return mylib::error_code::already_exists;
+        case platform_error::shutdown_failed:        return dswy::error_code::io_error;
+        case platform_error::operation_not_supported:return dswy::error_code::unsupported;
+        case platform_error::address_in_use:         return dswy::error_code::already_exists;
         case platform_error::connection_refused:
         case platform_error::connection_reset:
-        case platform_error::would_block:            return mylib::error_code::unavailable;
-        case platform_error::connection_timeout:     return mylib::error_code::timeout;
-        default:                                     return mylib::error_code::unknown;
+        case platform_error::would_block:            return dswy::error_code::unavailable;
+        case platform_error::connection_timeout:     return dswy::error_code::timeout;
+        default:                                     return dswy::error_code::unknown;
     }
+}
+
+} // namespace network
+
+// ==============================================================================
+// 变量别名向后兼容区（旧函数名 to_mylib_error 内联转发到 to_dswy_error）
+// ==============================================================================
+
+namespace network {
+
+inline dswy::error_code to_mylib_error(platform_error e) noexcept {
+    return to_dswy_error(e);
 }
 
 } // namespace network

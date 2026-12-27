@@ -47,7 +47,7 @@ debug.hpp
 └── "symbol.hpp"    → include/debug/symbol.hpp（地址符号解析）
 ```
 
-标准库依赖：三个子头合计 `<vector>`、`<string>`、`<cstddef>`，本文件自身不引入标准库。链接目标：`mylib_debug`（构建细节见 [README.md §5](./README.md)）。
+标准库依赖：三个子头合计 `<vector>`、`<string>`、`<cstddef>`，本文件自身不引入标准库。链接目标：`dswy_debug`（构建细节见 [README.md §5](./README.md)）。
 
 ## 3. 类型定义
 
@@ -68,7 +68,7 @@ debug.hpp
 | `print_stack_trace` | `include/debug/stacktrace.hpp` | [stacktrace.md §4.3](./stacktrace.md) |
 | `detail::crash_safe_print`、`detail::crash_safe_vprintf` | `include/debug/stacktrace.hpp` | [stacktrace.md §4.4](./stacktrace.md) |
 | `symbol_info`、`resolve_symbol` | `include/debug/symbol.hpp` | [symbol.md §3](./symbol.md)、[symbol.md §4](./symbol.md) |
-| `mylib::debug::env_on`、`env_canonical` | `include/debug/env.hpp` | [env.md](./env.md)（独立原语，不被本头引入） |
+| `dswy::debug::env_on`、`env_canonical` | `include/debug/env.hpp` | [env.md](./env.md)（独立原语，不被本头引入；`mylib::debug` 旧名由别名区转发） |
 | `debug::detail::exit_write_file`、`exit_claim_once` | `include/debug/exit_io.hpp` | [exit_io.md](./exit_io.md)（独立原语，不被本头引入） |
 | `CrashReport`、`CrashContextMonitor`、`build_crash_report` | `include/debug/crash_context.hpp` | [crash_context.md](./crash_context.md)（独立诊断头，不被本头引入） |
 

@@ -32,7 +32,7 @@
 
 ## 3. 类型定义
 
-### 3.1 `enum class message::core::overflow_policy`
+### 3.1 `enum class MES::core::overflow_policy`
 
 | 取值 | 满时行为 |
 |---|---|
@@ -41,7 +41,7 @@
 | `block` | 非阻塞 `push` 中**退化为 reject**（返回 `false`）；真正阻塞用 `push_blocking` |
 | `reject` | 立即返回 `false` |
 
-### 3.2 `enum class message::core::consumer_mode`
+### 3.2 `enum class MES::core::consumer_mode`
 
 | 取值 | 语义 |
 |---|---|
@@ -110,10 +110,10 @@ bool is_running() const;
 #include "message/core/message_queue.h"
 
 int main() {
-    message::core::message_queue<int>::config cfg;
+    MES::core::message_queue<int>::config cfg;
     cfg.capacity = 2;
-    cfg.overflow = message::core::overflow_policy::drop_oldest;
-    message::core::message_queue<int> q(cfg);   // ① 构造
+    cfg.overflow = MES::core::overflow_policy::drop_oldest;
+    MES::core::message_queue<int> q(cfg);   // ① 构造
 
     q.push(1); q.push(2); q.push(3);            // ② 满时丢 1，队列 [2,3]
 

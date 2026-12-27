@@ -13,10 +13,6 @@
 #include <thread>
 #include <vector>
 
-// STANDARDS §1.4/§7：message::node 视为笔误，本 TU 统一用 MES::node；
-// 头文件仍声明历史命名空间，故以嵌套命名空间别名保持符号一致（§0 渐进整改）。
-namespace MES { namespace node = message::node; }
-
 namespace {
 
 constexpr const char* kGroup = "239.255.42.97";
