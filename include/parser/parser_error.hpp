@@ -5,10 +5,27 @@
 ///
 /// 定义 parser::error 领域错误枚举，提供 parser_result<T> 返回值包装。
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../config.hpp"
 #include <string>
 #include <optional>
 #include <utility>
 #include "../mylib/result.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 
 namespace parser {
 
@@ -27,7 +44,7 @@ enum class error {
 };
 
 /// error 枚举的文字描述
-inline std::string error_message(error e) {
+DSWY_API inline std::string error_message(error e) {
     switch (e) {
         case error::success:               return "成功";
         case error::syntax_error:          return "语法错误";
@@ -45,7 +62,7 @@ inline std::string error_message(error e) {
 }
 
 /// 将 parser::error 映射到项目级 mylib::error_code
-inline mylib::error_code to_mylib_error(error e) noexcept {
+DSWY_API inline mylib::error_code to_mylib_error(error e) noexcept {
     switch (e) {
         case error::success:                return mylib::error_code::success;
         case error::syntax_error:
@@ -63,7 +80,7 @@ inline mylib::error_code to_mylib_error(error e) noexcept {
 
 /// parser 模块统一结果类型
 template<typename T>
-class parser_result {
+class DSWY_API parser_result {
 public:
     parser_result() : error_(error::success) {}
 

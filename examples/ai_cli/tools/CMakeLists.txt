@@ -3,11 +3,11 @@
 #
 # - 通过 ai_cli 主 CMake 的 add_subdirectory 挂载，随主工程一起编译
 # - 输出到 bin/<配置>/ai_cli/tools/ 下，与主程序同级目录树
-# - 仅依赖本库模块（mylib_ai_network / mylib_message），无第三方依赖
+# - 仅依赖本库模块（dswy_ai_network / dswy_message），无第三方依赖
 #
 # 若希望作为独立工程单独构建，可用：
 #   cmake -S examples/ai_cli/tools -B build/tools
-# 但更推荐随主工程一起编译，以复用已构建的 mylib_ai_network 等库目标。
+# 但更推荐随主工程一起编译，以复用已构建的 dswy_ai_network 等库目标。
 
 cmake_minimum_required(VERSION 3.20)
 
@@ -18,8 +18,8 @@ find_package(OpenCV QUIET)
 set(TRAIN_TOOLS_NAME "tools_train_models")
 set(VISION_TOOLS_NAME "tools_vision")
 
-# 仅当未处于主工程（顶层 project 尚未定义 mylib_ai_network）时才独立声明工程
-if(NOT TARGET mylib_ai_network)
+# 仅当未处于主工程（顶层 project 尚未定义 dswy_ai_network）时才独立声明工程
+if(NOT TARGET dswy_ai_network)
     project(tools_train_models VERSION 1.0.0 LANGUAGES CXX)
     set(CMAKE_CXX_STANDARD 20)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -43,24 +43,24 @@ target_include_directories(${TRAIN_TOOLS_NAME} PRIVATE
 # 链接本库模块：AI 网络(ann_network/损失函数 + GPU 后端) + 日志(message)
 #
 # 参照 test_yolov8 的链接方式：
-# - mylib_ai_network       ：网络模型、全连接层、损失函数、优化器
+# - dswy_ai_network       ：网络模型、全连接层、损失函数、优化器
 #   （检测到 GLEW+OpenGL 时会编译 GPU 路径，需链接 ai_network_gpu 解析符号）
-# - mylib_ai_network_gpu   ：GPU 计算后端（gpu_compute_manager）
-# - mylib_message          ：日志系统（LOG_*）
-# - mylib_rhi_opengl/dx12  ：GPU 后端注册所需的渲染后端（WHOLE_ARCHIVE 保证统一入口生效）
+# - dswy_ai_network_gpu   ：GPU 计算后端（gpu_compute_manager）
+# - dswy_message          ：日志系统（LOG_*）
+# - dswy_rhi_opengl/dx12  ：GPU 后端注册所需的渲染后端（WHOLE_ARCHIVE 保证统一入口生效）
 #
 # 以上均为项目内已有模块；GLEW/OpenGL 等为项目既有依赖，不引入新的第三方库。
 target_link_libraries(${TRAIN_TOOLS_NAME} PRIVATE
-    mylib_ai_network
-    mylib_ai_network_gpu
-    mylib_message
-    mylib_parser
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    dswy_ai_network
+    dswy_ai_network_gpu
+    dswy_message
+    dswy_parser
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 
 if(WIN32)
     target_link_libraries(${TRAIN_TOOLS_NAME} PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 
@@ -104,7 +104,7 @@ add_custom_command(TARGET ${TRAIN_TOOLS_NAME} POST_BUILD
 # ==============================================================================
 # vision 目标检测常驻工具配置
 #   - 复用 train_models 的链接链（AI 网络 + GPU 后端 + 日志 + 解析）
-#   - 追加 mylib_file（get_executable_path 定位模型目录）+ OpenCV（图像解码/标注）
+#   - 追加 dswy_file（get_executable_path 定位模型目录）+ OpenCV（图像解码/标注）
 #   - 输出 OUTPUT_NAME=vision 到 ai_cli/tools/，与 server 侧 get_vision_tool_path() 匹配
 # ==============================================================================
 target_include_directories(${VISION_TOOLS_NAME} PRIVATE
@@ -113,17 +113,17 @@ target_include_directories(${VISION_TOOLS_NAME} PRIVATE
 )
 
 target_link_libraries(${VISION_TOOLS_NAME} PRIVATE
-    mylib_ai_network
-    mylib_ai_network_gpu
-    mylib_message
-    mylib_parser
-    mylib_file
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    dswy_ai_network
+    dswy_ai_network_gpu
+    dswy_message
+    dswy_parser
+    dswy_file
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 
 if(WIN32)
     target_link_libraries(${VISION_TOOLS_NAME} PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 

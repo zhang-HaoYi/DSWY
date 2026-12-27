@@ -9,10 +9,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # 公共链接依赖（训练与推理两个目标共用）
 set(YOLOV8_DEMO_COMMON_LIBS
-    mylib_message
-    mylib_ui_terminal
-    mylib_ai_neural_network
-    mylib_runtime
+    dswy_message
+    dswy_ui_terminal
+    dswy_ai_neural_network
+    dswy_runtime
 )
 
 # 公共 RHI 后端链接（WHOLE_ARCHIVE 确保静态注册）
@@ -22,11 +22,11 @@ function(yolov8_demo_link_common target)
     )
     target_link_libraries(${target} PRIVATE ${YOLOV8_DEMO_COMMON_LIBS})
     target_link_libraries(${target} PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
     )
     if(WIN32)
         target_link_libraries(${target} PRIVATE
-            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
         )
     endif()
     if(MSVC)
@@ -48,14 +48,14 @@ yolov8_demo_link_common(yolov8_train)
 add_executable(run_yolov8 run_yolov8.cpp)
 yolov8_demo_link_common(run_yolov8)
 # 相机采集/枚举（CV 模块含 OpenCV、MF 预筛等平台依赖）
-target_link_libraries(run_yolov8 PRIVATE mylib_CV)
+target_link_libraries(run_yolov8 PRIVATE dswy_CV)
 # [T11] V3 引擎（demo V3 分支）：前端 / 编译 / 执行器 / 后处理。均为独立静态库，
 # 不改变 run_yolov8 既有链接面（只追加）。
 target_link_libraries(run_yolov8 PRIVATE
-    mylib_ai_neural_network_v3
-    mylib_ai_neural_network_v3_frontend
-    mylib_ai_neural_network_v3_executor
-    mylib_ai_neural_network_v3_processors
+    dswy_ai_neural_network_v3
+    dswy_ai_neural_network_v3_frontend
+    dswy_ai_neural_network_v3_executor
+    dswy_ai_neural_network_v3_processors
 )
 
 # 复制 res/ 资源文件到输出目录（与可执行文件同级，训练与推理两个目标共用）
@@ -89,12 +89,12 @@ add_custom_command(TARGET run_yolov8 POST_BUILD
 # 才会编译。输出与 run_yolov8 同目录，资源复制照做（探针要自己找 res/models）。
 add_executable(run_yolov8_e2e EXCLUDE_FROM_ALL run_yolov8.cpp)
 yolov8_demo_link_common(run_yolov8_e2e)
-target_link_libraries(run_yolov8_e2e PRIVATE mylib_CV)
+target_link_libraries(run_yolov8_e2e PRIVATE dswy_CV)
 target_link_libraries(run_yolov8_e2e PRIVATE
-    mylib_ai_neural_network_v3
-    mylib_ai_neural_network_v3_frontend
-    mylib_ai_neural_network_v3_executor
-    mylib_ai_neural_network_v3_processors
+    dswy_ai_neural_network_v3
+    dswy_ai_neural_network_v3_frontend
+    dswy_ai_neural_network_v3_executor
+    dswy_ai_neural_network_v3_processors
 )
 target_compile_definitions(run_yolov8_e2e PRIVATE MYLIB_V3_E2E_PROFILE=1)
 add_custom_command(TARGET run_yolov8_e2e POST_BUILD

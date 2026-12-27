@@ -1,9 +1,12 @@
-#pragma once
-
 /**
  * @file multicast_discovery.hpp
  * @brief UDP 组播发现模块 — 局域网自动发现节点
  */
+
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
+#pragma once
 
 #include "network/udp_socket.hpp"
 #include <string>
@@ -12,13 +15,21 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
 
 namespace network::discovery {
 
 /**
  * @brief 发现的节点信息
  */
-struct discovered_node {
+struct DSWY_API discovered_node {
     std::string name;
     std::string host;
     int port;
@@ -29,7 +40,7 @@ struct discovered_node {
 /**
  * @brief 组播发现配置
  */
-struct multicast_config {
+struct DSWY_API multicast_config {
     std::string multicast_group = "239.255.0.1";  // 组播地址
     uint16_t multicast_port = 11312;              // 组播端口
     int announcement_interval_ms = 1000;          // 公告间隔
@@ -50,7 +61,7 @@ struct multicast_config {
  * 使用 UDP 组播在局域网内自动发现其他节点。
  * 每个节点定期广播自己的存在，同时监听其他节点的公告。
  */
-class multicast_discovery {
+class DSWY_API multicast_discovery {
 public:
     explicit multicast_discovery(const multicast_config& config = {});
     ~multicast_discovery();
@@ -92,7 +103,7 @@ public:
      * @brief 设置本节点订阅表提供者
      *
      * 公告线程每次广播时调用该回调获取当前订阅 topic 列表，
-     * 附带进公告 JSON 的 `subs` 字段，供对端做无 Master 模式的组播收发。
+     * 附带进公告 JSON 的 subs 字段，供对端做无 Master 模式的组播收发。
      */
     void set_topics_provider(std::function<std::vector<std::string>()> provider);
 

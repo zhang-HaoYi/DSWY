@@ -1,7 +1,7 @@
 # communication / shell 开发手册
 
 > 模块文件：声明 `include/communication/shell.hpp`，实现 `src/communication/core/shell.cpp`
-> 命名空间：`comm`　CMake 目标：`mylib_communication`
+> 命名空间：`comm`　CMake 目标：`dswy_communication`
 > 职责：执行一次性 Shell 命令并返回全部输出，提供窄字符与宽字符两个入口。
 > 交叉：分支约定见 [README.md](./README.md)；adb 子模块**禁用**本模块的文本拼接方式（见 adb.md 命令安全节）。
 
@@ -21,13 +21,13 @@
 ```cpp
 #include <communication/shell.hpp>
 ```
-依赖：`config.hpp`（`MYLIB_API`）、`<stdexcept>`；实现含 `message/print.hpp`、`<cstdio>`、`<cstdlib>`（`std::getenv("SystemRoot")`），Windows 用 `_popen/_wpopen/_pclose` 与 `WideCharToMultiByte`。
+依赖：`config.hpp`（`DSWY_API`）、`<stdexcept>`；实现含 `message/print.hpp`、`<cstdio>`、`<cstdlib>`（`std::getenv("SystemRoot")`），Windows 用 `_popen/_wpopen/_pclose` 与 `WideCharToMultiByte`。
 
 ## 3. API 参考
 
 ```cpp
-MYLIB_API std::string shell(const std::string& cmd);
-MYLIB_API std::string shell_w(const std::wstring& cmd);
+DSWY_API std::string shell(const std::string& cmd);
+DSWY_API std::string shell_w(const std::wstring& cmd);
 ```
 
 | 函数 | 平台/解释器 | 编码 | 返回 | 异常 |

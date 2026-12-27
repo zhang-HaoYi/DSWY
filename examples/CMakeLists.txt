@@ -6,12 +6,12 @@
 # ------------------------------------------------------------------------------
 # 全局存在性宏 MYLIB_RHI_HAS_VULKAN 下，凡触达 force_register_all() /
 # backend_registry::instance() / context_factory::create 的 TU 都会引用
-# rhi::vulkan::register_backend（实现随 mylib_rhi_vulkan、最终 exe 解析）
+# rhi::vulkan::register_backend（实现随 dswy_rhi_vulkan、最终 exe 解析）
 # ⇒ 该 exe 须链接本构建全部已构建后端，否则 LNK2001。
 # 此处目录级 link_libraries 一次性覆盖全部示例目标（等价于逐目标补链，
 # 静态库未触达符号不拉入 obj；各示例既有的 WHOLE_ARCHIVE dx12/opengl 行不动）。
-if(TARGET mylib_rhi_vulkan)
-    link_libraries(mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    link_libraries(dswy_rhi_vulkan)
 endif()
 
 # docker-helper — Docker 容器管理平台（前端+后端架构）

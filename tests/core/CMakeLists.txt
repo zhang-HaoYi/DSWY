@@ -1,8 +1,8 @@
 # ==============================================================================
-# 历史平铺基础模块测试（config/argparse 等轻量模块）
+# 历史平铺基础模块测试（argparse 等轻量模块）
 # 可执行程序统一输出至 build/tests/<构建类型>/core
-# id / file 模块测试已按 STANDARDS §4.3/§4.5/§4.6 归入 tests/id 与 tests/file，
-# 各自的模块级总编译目标为 test_id 与 test_file。
+# id / file / config 模块测试已按 STANDARDS §4.3/§4.5/§4.6 归入 tests/id、
+# tests/file 与 tests/config，各自的模块级总编译目标为 test_id、test_file 与 test_config。
 # 三段结构：CMake 变量声明区 -> 变量别名向后兼容区 -> 正文要求合规区
 # ==============================================================================
 
@@ -20,5 +20,4 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/DSWYDebugConfig.cmake")
 # ------------------------------------------------------------------------------
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/core")
 
-mylib_add_simple_test(test_config       config)
 mylib_add_simple_test(test_argparse     argparse debug_test)

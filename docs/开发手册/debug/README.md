@@ -60,8 +60,8 @@ debug 分支提供两组能力。第一组是运行期调试设施：断言钩�
 | `test/test_registry.cpp` | 并入 [test/test_case.md](test/test_case.md) |
 | `test/test_macros.cpp` | 并入 [test/test_assertions.md](test/test_assertions.md) |
 | `test/test_runner.cpp` | 并入 [test/test_runner.md](test/test_runner.md) |
-| `src/debug/CMakeLists.txt` | 目标 `mylib_debug`，平台源选择与链接配置 |
-| `src/debug/test/CMakeLists.txt` | 目标 `mylib_debug_test`，测试框架可选组件 |
+| `src/debug/CMakeLists.txt` | 目标 `dswy_debug`，平台源选择与链接配置 |
+| `src/debug/test/CMakeLists.txt` | 目标 `dswy_debug_test`，测试框架可选组件 |
 
 `src/debug/CMakeLists.txt` 用 `mylib_add_library(NAME debug ...)` 建目标并追加 `dswy_debug` 别名，`DEPENDS message`，Windows 加链 `dbghelp`，UNIX 加链 `${CMAKE_DL_LIBS}`。测试框架由规范选项 `DSWY_BUILD_TESTING`（默认 `OFF`，与历史入口 `DEBUG_BUILD_TESTING` 双向同步）或 `DSWY_BUILD_TESTS` 控制是否 `add_subdirectory(test)`；统合入口为 `cmake/DSWYDebugConfig.cmake` 与 `include/debug/debug_config.hpp`，`cmake/Variables.cmake` 末尾追加 DSWY_* 派生别名。rhi 侧调试层唯一入口与全部调试/性能旁路开关的统一映射表见 [rhi/debug 统一映射表](../rhi/debug/README.md)。
 

@@ -158,7 +158,7 @@ int main() {
 ```
 communication_module.hpp
     ├── communication.hpp
-    │   └── config.hpp (MYLIB_API 宏定义)
+    │   └── config.hpp (DSWY_API 宏定义)
     ├── process_pipe.hpp
     │   └── config.hpp
     └── shell.hpp

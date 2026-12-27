@@ -1,8 +1,8 @@
 # ==============================================================================
 # rhi::hook 子库构建配置（T2，方案 §6 T2 / C1 / C6 / C14 / C16）
 # ==============================================================================
-# mylib_rhi_hook 是独立 STATIC 库，用统一 mylib_add_library 创建（NAME 前缀由
-# 函数自动加 mylib_，目标真名 mylib_rhi_hook）。
+# dswy_rhi_hook 是独立 STATIC 库，用统一 mylib_add_library 创建（NAME 前缀由
+# 函数自动加 mylib_，目标真名 dswy_rhi_hook）。
 #
 # 依赖纪律（硬约束）：
 #   · 只依赖 rhi（复用 backend_type / context / device / swapchain / backend_registry）

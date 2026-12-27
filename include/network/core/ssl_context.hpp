@@ -5,11 +5,22 @@
  * 基于 OpenSSL 的 SSL 上下文封装，提供跨平台的 TLS 支持
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include "network/platform.hpp"
 #include <string>
 #include <memory>
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
 
 // OpenSSL 前向声明
 struct ssl_st;
@@ -21,7 +32,7 @@ namespace network {
 /**
  * @brief SSL 上下文配置
  */
-struct ssl_config {
+struct DSWY_API ssl_config {
     bool verify_peer = false;           ///< 是否验证对端证书
     bool verify_host = false;           ///< 是否验证主机名
     std::string ca_cert_path;           ///< CA 证书路径（可选）
@@ -34,7 +45,7 @@ struct ssl_config {
  *
  * RAII 方式管理 SSL_CTX，线程安全地创建 SSL 连接
  */
-class ssl_context {
+class DSWY_API ssl_context {
 public:
     /**
      * @brief 获取单例实例

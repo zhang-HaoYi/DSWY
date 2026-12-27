@@ -28,10 +28,10 @@ target_include_directories(phone PRIVATE
 )
 
 target_link_libraries(phone PRIVATE
-    mylib_communication_adb
-    mylib_communication
-    mylib_file
-    mylib_message
+    dswy_communication_adb
+    dswy_communication
+    dswy_file
+    dswy_message
 )
 
 # 输出目录：项目约定 build/bin/<配置>/手机管理/

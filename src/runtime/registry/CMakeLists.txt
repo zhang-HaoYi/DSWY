@@ -24,10 +24,9 @@ mylib_add_library(
 )
 
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（其他模块仍可引用 MYLIB_REGISTRY_SOURCES / mylib_runtime_registry）
+# 变量别名向后兼容区（其他模块仍可引用 MYLIB_REGISTRY_SOURCES / dswy_runtime_registry）
 # ------------------------------------------------------------------------------
 set(MYLIB_REGISTRY_SOURCES "${DSWY_REGISTRY_SOURCES}")
-add_library(dswy_runtime_registry ALIAS mylib_runtime_registry)
 
 # ------------------------------------------------------------------------------
 # 正文要求合规区（仅使用 DSWY_* 变量与 dswy_* 目标名）

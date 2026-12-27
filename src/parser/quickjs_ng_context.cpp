@@ -1,7 +1,7 @@
 /// @file quickjs_ng_context.cpp
 /// @brief QuickJS-ng JS 引擎桥接实现
 
-#ifdef MYLIB_PARSER_JS_ENABLED
+#ifdef DSWY_PARSER_JS_ENABLED
 
 #include <parser/html/quickjs_ng_context.h>
 #include <iostream>
@@ -138,4 +138,4 @@ void quickjs_ng_context::execute_pending_jobs() {
 
 } // namespace parser::html
 
-#endif // MYLIB_PARSER_JS_ENABLED
+#endif // DSWY_PARSER_JS_ENABLED

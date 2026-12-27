@@ -5,13 +5,25 @@
  * 定义 HTTP 协议使用的枚举、常量和基础类型
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include <cstdint>
 #include <string>
 #include <map>
 #include <vector>
-#include "config.hpp"
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 namespace network::http {
 
@@ -31,12 +43,12 @@ enum class method : uint8_t {
 /**
  * @brief 将 HTTP 方法转换为字符串
  */
-MYLIB_API const char* method_to_string(method m);
+DSWY_API const char* method_to_string(method m);
 
 /**
  * @brief 将字符串解析为 HTTP 方法
  */
-MYLIB_API method string_to_method(const std::string& str);
+DSWY_API method string_to_method(const std::string& str);
 
 /**
  * @brief HTTP 版本
@@ -50,7 +62,7 @@ enum class version : uint8_t {
 /**
  * @brief 将 HTTP 版本转换为字符串
  */
-MYLIB_API const char* version_to_string(version v);
+DSWY_API const char* version_to_string(version v);
 
 /**
  * @brief HTTP 状态码分类
@@ -66,7 +78,7 @@ enum class status_class : uint8_t {
 /**
  * @brief 获取状态码所属分类
  */
-MYLIB_API status_class get_status_class(int status_code);
+DSWY_API status_class get_status_class(int status_code);
 
 /**
  * @brief 常用 HTTP 状态码
@@ -94,7 +106,7 @@ namespace status {
 /**
  * @brief 获取状态码对应的默认原因短语
  */
-MYLIB_API const char* default_reason_phrase(int status_code);
+DSWY_API const char* default_reason_phrase(int status_code);
 
 /**
  * @brief 常用 MIME 类型

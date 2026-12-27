@@ -26,11 +26,11 @@ if(TARGET SDL2::SDL2)
 else()
     message(WARNING
         "SDL2 未找到（find_package(SDL2) 未找到 SDL2::SDL2），"
-        "engine r3 桥接层（ui_canvas_bridge.cpp）不编入 mylib_engine。")
+        "engine r3 桥接层（ui_canvas_bridge.cpp）不编入 dswy_engine。")
 endif()
 
 # 引擎核心库：r1 仅头文件层未建 target；r2 宿主带物理池状态与宿主上下文类，
-# 收敛为静态库 mylib_engine（暴露头仍为 include/engine/core/context_host.h）。
+# 收敛为静态库 dswy_engine（暴露头仍为 include/engine/core/context_host.h）。
 # r4 起新增 runtime（线程池/内存令牌/注册表实现）为直接依赖。
 # asset/model 模型层起 +parser（D12：glTF 的 JSON 走自研 parser::json::json_value；
 # 用户授权豁免「DEPENDS 不变」，仅此一项）。
@@ -45,28 +45,28 @@ unset(_ENGINE_SOURCES)
 if(TARGET SDL2::SDL2)
     get_target_property(_ENGINE_SDL2_INCLUDE SDL2::SDL2 INTERFACE_INCLUDE_DIRECTORIES)
     if(_ENGINE_SDL2_INCLUDE)
-        target_include_directories(mylib_engine PRIVATE ${_ENGINE_SDL2_INCLUDE})
+        target_include_directories(dswy_engine PRIVATE ${_ENGINE_SDL2_INCLUDE})
     endif()
     unset(_ENGINE_SDL2_INCLUDE)
     # r4 桥接条目门禁宏：注册表 engine_registry.cpp 与消费方测试按同一宏
     # 判定 engine.ui_canvas_bridge 条目是否登记（与源编入条件逐字一致，
     # PUBLIC 仅传播宏本身，SDL 链接面仍归测试目标携带）。
-    target_compile_definitions(mylib_engine PUBLIC MYLIB_ENGINE_HAS_UI_BRIDGE=1)
+    target_compile_definitions(dswy_engine PUBLIC MYLIB_ENGINE_HAS_UI_BRIDGE=1)
 endif()
 
 # ── 后端补链与 USE_GLFW（与 tests/rhi 同款口径）──────────────────────────────
 # 1) 触达 backend_registry::instance() 的 TU 在全局存在性宏下引用「本构建全部
 #    已构建后端」的 register_backend 符号 ⇒ 逐个补链已存在的后端目标。
-# 2) USE_GLFW 是 mylib_rhi_opengl 的 PRIVATE 定义不传递；本目标编译 gl 隐藏
+# 2) USE_GLFW 是 dswy_rhi_opengl 的 PRIVATE 定义不传递；本目标编译 gl 隐藏
 #    共享窗口分支须自行定义，且条件须与其一致（目标存在 + glfw3 找到），
 #    否则宿主 GL 分支与 rhi_opengl 的 gl_context 实现口径分裂。
-if(TARGET mylib_rhi_opengl)
-    target_link_libraries(mylib_engine PRIVATE mylib_rhi_opengl)
+if(TARGET dswy_rhi_opengl)
+    target_link_libraries(dswy_engine PRIVATE dswy_rhi_opengl)
     find_package(glfw3 QUIET)
     if(glfw3_FOUND)
-        target_compile_definitions(mylib_engine PRIVATE USE_GLFW)
+        target_compile_definitions(dswy_engine PRIVATE USE_GLFW)
     endif()
 endif()
-if(WIN32 AND TARGET mylib_rhi_dx12)
-    target_link_libraries(mylib_engine PRIVATE mylib_rhi_dx12)
+if(WIN32 AND TARGET dswy_rhi_dx12)
+    target_link_libraries(dswy_engine PRIVATE dswy_rhi_dx12)
 endif()

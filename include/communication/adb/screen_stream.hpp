@@ -2,25 +2,25 @@
  * @file screen_stream.hpp
  * @brief adb 屏幕流（screenrecord）后端公共接口
  * @details 屏幕采集三层回退（H.265 → H.264 → PNG 兜底），常驻推流 + 时间上限处理：
- *          - 能力探测：解析 `screenrecord --help` 判定版本/`--size`/`--time-limit 0`
+ *          - 能力探测：解析 screenrecord --help 判定版本/--size/--time-limit 0
  *            支持，再按偏好顺序「试跑 + 首字节校验」确认真实可用编码；
- *          - 时限策略：help 明示「Set to 0 to remove the time limit」时用 `--time-limit 0`
+ *          - 时限策略：help 明示「Set to 0 to remove the time limit」时用 --time-limit 0
  *            无限长 + 看门狗；否则默认 170s（180s 上限减 restart_margin_sec）主动重启；
  *          - 重启：时间到/看门狗（长时间无数据）/EOF/缓冲溢出均触发；重启采用「先停旧进程、
  *            再起新进程（argv 在 spawn 时构建）」的串行策略（实测双录制虽可并存，但串行更稳，
  *            避免设备端编码器冲突）；seq 与 timestamp 继续单调、重启后首帧置 RESTART
  *            标志、参数集随新流正常发出；设备侧实测重启断流约 1.4–4.2s（随设备编码器回收波动）；
- *          - 帧交付：`set_frame_sink` 回调（payload 视图仅在回调期间有效）或
- *            `next_frame(timeout)` 有界队列（帧副本，可长期持有）。
+ *          - 帧交付：set_frame_sink 回调（payload 视图仅在回调期间有效）或
+ *            next_frame(timeout) 有界队列（帧副本，可长期持有）。
  *
  * 线程与并发（C9）：
- * - 一个专用泵线程做阻塞读（`read_output(50)`），字节进入有界环形缓冲后在同线程内
+ * - 一个专用泵线程做阻塞读（read_output(50)），字节进入有界环形缓冲后在同线程内
  *   切 NAL → 封装 envelope；阻塞 IO 不进入 runtime 线程池；
  * - 设置了帧回调时，回调分发优先投递到已初始化的 runtime 线程池，未初始化时
  *   退回专用分发线程（不抛异常），池在关闭窗口内投递失败同样退回专用线程；
- * - `stop()` 返回后不再有回调；`state()/stats()/capability()` 可在任意线程调用。
+ * - stop() 返回后不再有回调；state()/stats()/capability() 可在任意线程调用。
  *
- * 调用约束：`start()`/`stop()` 不能在帧回调线程内调用（回调由本类持有并 join 的线程
+ * 调用约束：start()/stop() 不能在帧回调线程内调用（回调由本类持有并 join 的线程
  * 执行，重入会自我等待）；也不要在线程池 shut_down 之后继续长跑回调分发
  * （池已关闭时投递可能被丢弃，停止流可恢复）。
  *
@@ -29,8 +29,23 @@
  */
 
 #pragma once
-
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
 #include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
+
 #include "adb_error.hpp"
 #include "adb_types.hpp"
 #include "envelope_view.hpp"
@@ -175,7 +190,7 @@ struct stream_capability {
  * @param serial 设备序列号（清除该 serial 名下的缓存）；空串 = 清空全部
  * @details 缓存键为 serial + adb 路径 + 采集尺寸；清除后下次 start 会重新探测。
  */
-MYLIB_API void clear_capability_cache(const std::string& serial = "");
+DSWY_API void clear_capability_cache(const std::string& serial = "");
 
 /**
  * @brief 屏幕流统计快照（只读副本）
@@ -236,9 +251,9 @@ using frame_sink = std::function<void(const frame_envelope&)>;
  *   stream.stop();
  * @endcode
  */
-class MYLIB_API screen_stream {
+class DSWY_API screen_stream {
 public:
-    /// 未绑定 adb 配置（start 时按 显式 > MYLIB_ADB_PATH > PATH 解析 adb，serial 为空）
+    /// 未绑定 adb 配置（start 时按 显式 > DSWY_ADB_PATH > PATH 解析 adb，serial 为空）
     screen_stream();
 
     /**

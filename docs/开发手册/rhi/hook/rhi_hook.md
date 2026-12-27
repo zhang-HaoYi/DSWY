@@ -41,7 +41,7 @@
 
 | 头 | 用途 | 是否受门控 |
 |---|---|---|
-| `rhi_hook_config.h` | 编译开关 `RHI_HOOK_ENABLE`（派生自中立头 `mylib/debug_profile.h`） | 永远编译 |
+| `rhi_hook_config.h` | 编译开关 `RHI_HOOK_ENABLE`（派生自中立头 `debug/debug_config.hpp`） | 永远编译 |
 | `rhi_hook_types.h` | `frame_capture` / `capture_status`（含 `backend_type`，不引 SDK） | 永远编译（数据形态） |
 | `rhi_hook.h` | 原子槽 API + 统一入口；关闭态整头为空 | 整头 `#if RHI_HOOK_ENABLE` |
 | `dx12_present_hook.h` / `gl_present_hook.h` | 平台抓帧函数声明 | 整头 `#if` + 平台/后端门控 |
@@ -126,7 +126,7 @@ runtime 是本库基础全局依赖，但本层只做「租借 + 拷贝 + 归还
 
 | 项 | 值 |
 |---|---|
-| 开关定义 | `RHI_HOOK_ENABLE == MYLIB_DEBUG_PROFILE`（取自中立头 `mylib/debug_profile.h`，缺省 `_DEBUG ? 1 : 0`） |
+| 开关定义 | `RHI_HOOK_ENABLE == MYLIB_DEBUG_PROFILE`（取自中立头 `debug/debug_config.hpp`，缺省 `_DEBUG ? 1 : 0`） |
 | 外部覆盖 | 禁止 `#define RHI_HOOK_ENABLE`，命令行 `-D` 直接编译期 `#error`，须走 `-DMYLIB_DEBUG_LAYER=ON` |
 | 关闭态 | `rhi_hook.h` 整头为空，不产生槽、符号、串联依赖；平台 TU 整段 `#if` 掉 |
 | 平台头门控 | DX12 头 `#if RHI_HOOK_ENABLE && (WIN32)`；GL 头 `#if RHI_HOOK_ENABLE && MYLIB_RHI_HAS_OPENGL` |

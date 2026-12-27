@@ -209,7 +209,7 @@ src/id/uid.cpp
 
 | 项 | 说明 |
 |---|---|
-| 构建目标 | mylib_id，规范别名 dswy_id |
+| 构建目标 | dswy_id |
 | 统合入口 | cmake/DSWYDebugConfig.cmake；C++ 侧条件变量见 include/debug/debug_config.hpp |
 | 导出宏兼容 | DSWY_ID_COMPILE_DEFS（别名 MYLIB_ID_COMPILE_DEFS）统一登记 MYLIB_EXPORTS 与 DSWY_EXPORTS；include/config.hpp 以 DSWY_API 为规范导出宏（兼容别名 MYLIB_API），静态构建优先 |
 | 测试目标 | test_id（tests/id/CMakeLists.txt，源文件 tests/id/test_id.cpp），使用 debug::test 框架；既是 id 模块唯一单测目标，也是模块级总编译目标，输出 build/tests/<配置>/id/test_id.exe |

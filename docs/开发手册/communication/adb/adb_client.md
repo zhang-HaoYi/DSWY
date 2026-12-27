@@ -1,7 +1,7 @@
 # communication / adb adb_client 开发手册
 
 > 模块文件：声明 `include/communication/adb/adb_client.hpp`，实现 `src/communication/adb/adb_client.cpp`
-> 命名空间：`comm::adb`　CMake 目标：`mylib_communication_adb`
+> 命名空间：`comm::adb`　CMake 目标：`dswy_communication_adb`
 > 职责：进程级 adb 管理器——设备发现（`adb devices -l`）、connect/disconnect、会话创建；不绑定具体设备。
 > 交叉：路径/serial 校验 [adb_config.md](./adb_config.md)；会话 [adb_session.md](./adb_session.md)；错误 [adb_error.md](./adb_error.md)；分支总览 [../README.md](../README.md)。
 
@@ -28,7 +28,7 @@
 ```cpp
 #include <communication/adb/adb_client.hpp>
 ```
-依赖 `adb_config.hpp`、`adb_error.hpp`、`adb_session.hpp`（→ 间接 umbrella screen_stream/touch_input/ui_inspector）。链接 `mylib_communication_adb`（PUBLIC `communication`+`runtime`）。
+依赖 `adb_config.hpp`、`adb_error.hpp`、`adb_session.hpp`（→ 间接 umbrella screen_stream/touch_input/ui_inspector）。链接 `dswy_communication_adb`（PUBLIC `communication`+`runtime`）。
 
 ## 3. 类型定义
 
@@ -60,7 +60,7 @@ adb_result<std::string> version();
 
 | API | 说明（与实现一致） |
 |---|---|
-| `list_devices(adb_path, timeout_ms)` | `adb devices -l` 一次性快照；`adb_path` 空=按「MYLIB_ADB_PATH > PATH」解析（不做 client 级缓存）；`timeout_ms<=0` 用 10000 |
+| `list_devices(adb_path, timeout_ms)` | `adb devices -l` 一次性快照；`adb_path` 空=按「DSWY_ADB_PATH > PATH」解析（不做 client 级缓存）；`timeout_ms<=0` 用 10000 |
 | `connect(host_port)` | `adb connect`；host:port 需过 serial 白名单；成功/已连接=success，失败=`device_not_found`（message 含 adb 输出摘要） |
 | `disconnect(host_port)` | `adb disconnect`；空=断开全部 TCP 设备 |
 | `create_session(serial[, options])` | 创建（默认 auto_connect+verify_device）；serial 必过白名单；options 的 adb_path/serial 空时继承 client 配置 |

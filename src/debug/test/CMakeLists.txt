@@ -19,15 +19,14 @@ mylib_add_library(
 )
 
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（保留 mylib_debug_test / mylib_debug_test_asan 目标名）
+# 变量别名向后兼容区（保留 dswy_debug_test / dswy_debug_test_asan 目标名）
 # ------------------------------------------------------------------------------
-add_library(dswy_debug_test ALIAS mylib_debug_test)
 
 # ------------------------------------------------------------------------------
 # 正文要求合规区（仅使用 dswy_* 目标名与 DSWY_* 变量）
 # ------------------------------------------------------------------------------
 # 由 dswy_debug_test 解析真实目标名，规避根 CMakeLists 的 _target_link_libraries ALIAS 限制
-get_target_property(_DSWY_DEBUG_TEST_REAL_TARGET dswy_debug_test ALIASED_TARGET)
+set(_DSWY_DEBUG_TEST_REAL_TARGET dswy_debug_test)
 if(WIN32)
     target_link_libraries(${_DSWY_DEBUG_TEST_REAL_TARGET} PRIVATE dbghelp)
 endif()
@@ -46,5 +45,4 @@ if(DSWY_ENABLE_ASAN)
             debug_test
             communication
     )
-    add_library(dswy_debug_test_asan ALIAS mylib_debug_test_asan)
 endif()

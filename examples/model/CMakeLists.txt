@@ -39,33 +39,33 @@ target_include_directories(model PRIVATE
 
 # 链接面 = 原 yolov8_train 与 run_yolov8 两目标的并集
 target_link_libraries(model PRIVATE
-    mylib_message
-    mylib_ui_terminal
-    mylib_ai_neural_network
-    mylib_runtime
+    dswy_message
+    dswy_ui_terminal
+    dswy_ai_neural_network
+    dswy_runtime
 )
 # WHOLE_ARCHIVE 确保 RHI 后端静态注册
 target_link_libraries(model PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(model PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 # 相机采集/枚举（CV 模块含 OpenCV、MF 预筛等平台依赖）
-target_link_libraries(model PRIVATE mylib_CV)
+target_link_libraries(model PRIVATE dswy_CV)
 # 实时截图流：六 scheme 统一入口（聚合 cv_screenshot + rhi_hook，经 hook 覆盖工厂分派）
 # WHOLE_ARCHIVE 确保 rhi present 钩子后端静态注册符号不被裁剪（参照 rhi 后端先例）
 target_link_libraries(model PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_cv_screenshot_hook>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_cv_screenshot_hook>
 )
 # V3 引擎：前端 / 编译 / 执行器 / 后处理
 target_link_libraries(model PRIVATE
-    mylib_ai_neural_network_v3
-    mylib_ai_neural_network_v3_frontend
-    mylib_ai_neural_network_v3_executor
-    mylib_ai_neural_network_v3_processors
+    dswy_ai_neural_network_v3
+    dswy_ai_neural_network_v3_frontend
+    dswy_ai_neural_network_v3_executor
+    dswy_ai_neural_network_v3_processors
 )
 
 if(MSVC)
@@ -95,7 +95,7 @@ add_custom_command(TARGET model POST_BUILD
 # [T5-B] v3 训练体接线（训练引擎 v1|v3 选择）——末尾纯追加：
 # 只追加源文件与链接面，不改上方源列表、链接面与既有 target 属性
 target_sources(model PRIVATE train/train_v3.cpp)
-target_link_libraries(model PRIVATE mylib_ai_neural_network_v3_train)
+target_link_libraries(model PRIVATE dswy_ai_neural_network_v3_train)
 
 # [T5-C] v3 推理入口判定（ONNX 优先 + 受控回退）——末尾纯追加：
 # 判定逻辑单列一个 TU，供 inference_v3_run.cpp 真实调用；探针可单编译该 TU 取得同一实现

@@ -13,7 +13,7 @@
 // ── 本基准回答什么、不回答什么（硬性口径，读数字前必读）──
 // 回答两件事：
 //   1 该算子本身在 office@640 真实形状下有多快（direct 臂，直接调 forward）；
-//   2 调试层（编译期宏 MYLIB_V3_PROFILE，定义点在 include/mylib/debug_profile.h）
+//   2 调试层（编译期宏 MYLIB_V3_PROFILE，定义点在 include/debug/debug_config.hpp）
 //     给它加了多少开销（session 臂，经 v3 执行器跑单节点计划，比值 = 开态除以关态）。
 // 不回答：整网 CPU 收益或损失。微基准的数字不得外推为整网结论，任何整网读数都
 // 不属于本基准的结论范围。两臂都只改观测，不改任何算子数值实现。
@@ -21,7 +21,7 @@
 // ── 两编译态（开关是编译期宏，所以是两次构建、两个 exe）──
 //   关态：Release 构型缺省（MYLIB_V3_PROFILE 展开为 0），调试层整段代码在预处理期
 //         消失，插桩点在 session 臂上展开为空语句；
-//   开态：在 include/mylib/debug_profile.h 里把 MYLIB_DEBUG_PROFILE_FORCE 置 1 后
+//   开态：在 include/debug/debug_config.hpp 里把 MYLIB_DEBUG_PROFILE_FORCE 置 1 后
 //         重建（不经过 CMake option、不传 -D、不改缓存）。
 //         取证完毕必须逐字还原该头文件。
 // 本程序启动时打印编译态自证行 [MB-RUN]，build_profile 必须与预期一致，否则读数作废。

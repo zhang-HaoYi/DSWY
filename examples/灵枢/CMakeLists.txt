@@ -20,14 +20,14 @@ option(LINGSHU_BUILD_UI "灵枢：编译下阶段声明式窗口 UI 的占位接
 # ---- 门禁：依赖库目标不齐则整体跳过本目标（网关先例，告警不判失败）----
 # T4 起后端常驻需要 http_server/http_client（network）、MES 日志（message）、
 # exe 路径（file）、ctl 令牌（id）、线程池（runtime）；argparse（parser）为 T3 既有。
-if(NOT (TARGET mylib_parser AND TARGET mylib_network AND TARGET mylib_message AND
-        TARGET mylib_file AND TARGET mylib_id AND TARGET mylib_runtime AND
-        TARGET mylib_runtime_device AND TARGET mylib_communication_git AND
-        TARGET mylib_communication_llama))
+if(NOT (TARGET dswy_parser AND TARGET dswy_network AND TARGET dswy_message AND
+        TARGET dswy_file AND TARGET dswy_id AND TARGET dswy_runtime AND
+        TARGET dswy_runtime_device AND TARGET dswy_communication_git AND
+        TARGET dswy_communication_llama))
     message(WARNING
-        "灵枢依赖库目标（mylib_parser/mylib_network/mylib_message/"
-        "mylib_file/mylib_id/mylib_runtime/mylib_runtime_device/"
-        "mylib_communication_git/mylib_communication_llama）未齐备，跳过 ling_shu 构建")
+        "灵枢依赖库目标（dswy_parser/dswy_network/dswy_message/"
+        "dswy_file/dswy_id/dswy_runtime/dswy_runtime_device/"
+        "dswy_communication_git/dswy_communication_llama）未齐备，跳过 ling_shu 构建")
     return()
 endif()
 
@@ -153,23 +153,23 @@ target_include_directories(ling_shu PRIVATE
 # message=MES 运行期日志；file=exe 路径；id=ctl 一次性令牌；runtime=线程池；
 # communication_git=T6 llama clone/pull（PUBLIC 传递 communication=ProcessPipe 与 message）。
 # T7 追加 communication_llama：--run 的 LlamaServer 生命周期 + T1 流式 SSE transport。
-# T3 追加 mylib_UI + mylib_ui_terminal：--TUI 终端 TUI 骨架（lingshu_tui.cpp 用
+# T3 追加 dswy_UI + dswy_ui_terminal：--TUI 终端 TUI 骨架（lingshu_tui.cpp 用
 # terminal_ui_manager / canvas / primitives，控制台 VT 输出与原始输入，无 GUI 依赖）。
-# mylib_UI（INTERFACE）传递 mylib_message/mylib_config/mylib_rhi；mylib_ui_terminal
+# dswy_UI（INTERFACE）传递 dswy_message/dswy_config/dswy_rhi；dswy_ui_terminal
 # （STATIC）提供 console_writer/ansi_optimizer 的非头实现，链接时按真实传递依赖补齐。
-# 不链 mylib_ui_core / mylib_ai_client（旧实现的依赖，已随旧码删除）
+# 不链 dswy_ui_core / dswy_ai_client（旧实现的依赖，已随旧码删除）
 target_link_libraries(ling_shu PRIVATE
-    mylib_parser
-    mylib_network
-    mylib_message
-    mylib_file
-    mylib_id
-    mylib_runtime
-    mylib_runtime_device
-    mylib_communication_git
-    mylib_communication_llama
-    mylib_UI
-    mylib_ui_terminal
+    dswy_parser
+    dswy_network
+    dswy_message
+    dswy_file
+    dswy_id
+    dswy_runtime
+    dswy_runtime_device
+    dswy_communication_git
+    dswy_communication_llama
+    dswy_UI
+    dswy_ui_terminal
 )
 
 # T7：--run 的端口 bind 探测与流式 socket 都直接用 Winsock API（run_plan.cpp），

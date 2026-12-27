@@ -299,7 +299,7 @@ demo 还会把 `stats.plan_hash` 与 `plan.plan_hash()` 现场比对并打印「
 
 | 条件 | 取值 |
 |---|---|
-| `MYLIB_V3_PROFILE`（中立开关 include/mylib/debug_profile.h，经 profile_layer.h 带入） | Release=0、Debug=1 |
+| `MYLIB_V3_PROFILE`（中立开关 include/debug/debug_config.hpp，经 profile_layer.h 带入） | Release=0、Debug=1 |
 | `profile::layer::active()` 非空（调试层实例已声明且存活） | demo 从不声明 ⇒ 恒空 |
 
 ⇒ Release / Debug **两种构型默认都关**；关闭态整段不求值（实参不进 AST、格式串不进二进制，与 profile_layer.h 关闭态同形）。
@@ -544,7 +544,7 @@ build\tests\Release\neural_network\test_v3_acceptance.exe --device dx12 [--fp16]
 
 | 项 | 值 |
 |---|---|
-| 宏 | `MYLIB_V3_E2E_PROFILE`，定义在 `include/mylib/e2e_profile.h`，**缺省 0**（未定义即关闭） |
+| 宏 | `MYLIB_V3_E2E_PROFILE`，定义在 `include/debug/e2e_profile.hpp`，**缺省 0**（未定义即关闭） |
 | 打开方式 | 只在实验 target 的编译定义里置 1；不要在交付 target 或全局 `CMAKE_CXX_FLAGS` 里开 |
 | 实验 target | `run_yolov8_e2e`（`examples/yolov8_demo/CMakeLists.txt`），`EXCLUDE_FROM_ALL`，不进默认构建 |
 | 交付 target | `run_yolov8` **零定义**：工程文件 0 处、exe 内 12 个计时 token 0 命中；符号文本行数与 `E8/E9/0F84/0F85` 计数相同、`EB` +1（局部重排），**非逐字节相同** |
@@ -570,7 +570,7 @@ frame,segment,wall_us,thread_hint
 | `wall_us` | 墙钟微秒（`steady_clock`），不是 CPU 时间 |
 | `thread_hint` | 采样线程提示，仅诊断，**不证明真实执行线程** |
 
-> **`executor` 不在 CSV 里**：执行器 submit→done 的耗时取 demo 退出时的统计行 `帧耗时 p50=…ms`（`[V3 stats]`，不含 letterbox 与后处理）。端到端 = 该 `帧耗时 p50` + `letterbox` + `post_total` 三段；CSV 只记录 letterbox 与后处理各段。头文件注释亦如此约定（`include/mylib/e2e_profile.h` 的段名清单无 `executor`）。
+> **`executor` 不在 CSV 里**：执行器 submit→done 的耗时取 demo 退出时的统计行 `帧耗时 p50=…ms`（`[V3 stats]`，不含 letterbox 与后处理）。端到端 = 该 `帧耗时 p50` + `letterbox` + `post_total` 三段；CSV 只记录 letterbox 与后处理各段。头文件注释亦如此约定（`include/debug/e2e_profile.hpp` 的段名清单无 `executor`）。
 
 ### 14.3 口径注意（读之前先看）
 

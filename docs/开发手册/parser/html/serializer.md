@@ -33,7 +33,7 @@
 #include <parser/html/serializer.h>
 ```
 
-头文件内部引入 `<string>` 与 `dom_node.h`。实现文件额外引入 `message/print.hpp`（`serialize` 写两条日志）。实现编译进 `mylib_parser` 目标。
+头文件内部引入 `<string>` 与 `dom_node.h`。实现文件额外引入 `message/print.hpp`（`serialize` 写两条日志）。实现编译进 `dswy_parser` 目标。
 
 ## 3. 类型定义
 

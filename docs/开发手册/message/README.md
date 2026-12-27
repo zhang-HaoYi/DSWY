@@ -230,14 +230,14 @@ node/node_handle.h
 
 ### 5.1 构建与链接
 
-输出/日志（基础库，无第三方依赖；规范别名 `dswy_message` 与历史目标 `mylib_message` 等价）：
+输出/日志（基础库，无第三方依赖；目标 `dswy_message`）：
 
 ```cmake
 # 库目标由 src/message/CMakeLists.txt 的 mylib_add_library(NAME message …) 生成
 target_link_libraries(your_target PRIVATE dswy_message)
 ```
 
-节点通信（需要 `nlohmann_json`；`DSWY_NODE_ENABLED` 由 `mylib_message_node` 公开定义，规范别名 `dswy_message_node`）：
+节点通信（需要 `nlohmann_json`；`DSWY_NODE_ENABLED` 由 `dswy_message_node` 公开定义）：
 
 ```cmake
 target_link_libraries(your_target PRIVATE dswy_message_node)

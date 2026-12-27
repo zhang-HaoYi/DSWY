@@ -17,16 +17,16 @@ set(DSWY_FILE_PUBLIC_INCLUDE_DIRS
     $<INSTALL_INTERFACE:include>
 )
 
-add_library(mylib_file STATIC ${DSWY_FILE_SOURCES})
+add_library(dswy_file STATIC ${DSWY_FILE_SOURCES})
 
+add_library(mylib_file ALIAS dswy_file)
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（保留 mylib_file 目标名与 MYLIB_EXPORTS 导出条件）
+# 变量别名向后兼容区（保留 dswy_file 目标名与 MYLIB_EXPORTS 导出条件）
 # ------------------------------------------------------------------------------
-add_library(dswy_file ALIAS mylib_file)
 
 # 根 CMakeLists.txt 在 WIN32 下包装了 target_link_libraries，内部 _target_link_libraries
 # 不接受 ALIAS 名；此处解析真实目标名，正文仍以 dswy_* 表达。
-get_target_property(_DSWY_FILE_REAL_TARGET dswy_file ALIASED_TARGET)
+set(_DSWY_FILE_REAL_TARGET dswy_file)
 
 # include/config.hpp 以 DSWY_API 为规范导出宏，消费 DSWY_EXPORTS / MYLIB_EXPORTS，
 # 并保留 MYLIB_API 向后兼容别名；静态构建由 DSWY_STATIC / MYLIB_STATIC 判定
@@ -41,7 +41,7 @@ target_include_directories(${_DSWY_FILE_REAL_TARGET}
 )
 
 target_link_libraries(${_DSWY_FILE_REAL_TARGET}
-    PUBLIC mylib_message
+    PUBLIC dswy_message
 )
 
 set_target_properties(${_DSWY_FILE_REAL_TARGET} PROPERTIES

@@ -53,13 +53,21 @@
 #  endif
 #endif
 
-// 联合调试层主开关：缺省 _DEBUG ? 1 : 0，与 include/mylib/debug_profile.h 一致；
-// 外部 MYLIB_V3_PROFILE 或 MYLIB_DEBUG_PROFILE_FORCE 优先，保证旧入口逐位不变
+// 强制旋钮（存在性语义）：0 = 强制关，1 = 强制开，未定义 = 跟构型 _DEBUG ? 1 : 0
+// 外部 MYLIB_DEBUG_PROFILE_FORCE 优先，保证手改旋钮的旧入口逐位不变
+#ifndef DSWY_DEBUG_PROFILE_FORCE
+#  ifdef MYLIB_DEBUG_PROFILE_FORCE
+#    define DSWY_DEBUG_PROFILE_FORCE MYLIB_DEBUG_PROFILE_FORCE
+#  endif
+#endif
+
+// 联合调试层主开关：缺省 _DEBUG ? 1 : 0；外部 MYLIB_V3_PROFILE 优先，
+// 其余情况由 DSWY_DEBUG_PROFILE_FORCE 决定。外部覆盖优先级最高
 #ifndef DSWY_V3_PROFILE
 #  if defined(MYLIB_V3_PROFILE)
 #    define DSWY_V3_PROFILE MYLIB_V3_PROFILE
-#  elif defined(MYLIB_DEBUG_PROFILE_FORCE)
-#    define DSWY_V3_PROFILE MYLIB_DEBUG_PROFILE_FORCE
+#  elif defined(DSWY_DEBUG_PROFILE_FORCE)
+#    define DSWY_V3_PROFILE DSWY_DEBUG_PROFILE_FORCE
 #  elif defined(_DEBUG)
 #    define DSWY_V3_PROFILE 1
 #  else
@@ -67,7 +75,7 @@
 #  endif
 #endif
 
-// 严格派生，不提供独立覆盖口，与 include/mylib/debug_profile.h 同口径
+// 严格派生，不提供独立覆盖口（与旧中立主开关同口径）
 #ifndef DSWY_DEBUG_PROFILE
 #  define DSWY_DEBUG_PROFILE DSWY_V3_PROFILE
 #endif
@@ -208,11 +216,16 @@
 #ifndef MYLIB_DEBUG_LAYER
 #  define MYLIB_DEBUG_LAYER DSWY_DEBUG_LAYER
 #endif
+#ifndef MYLIB_DEBUG_PROFILE_FORCE
+#  if defined(DSWY_DEBUG_PROFILE_FORCE)
+#    define MYLIB_DEBUG_PROFILE_FORCE DSWY_DEBUG_PROFILE_FORCE
+#  endif
+#endif
 #ifndef MYLIB_V3_PROFILE
 #  define MYLIB_V3_PROFILE DSWY_V3_PROFILE
 #endif
 #ifndef MYLIB_DEBUG_PROFILE
-#  define MYLIB_DEBUG_PROFILE MYLIB_V3_PROFILE
+#  define MYLIB_DEBUG_PROFILE DSWY_DEBUG_PROFILE
 #endif
 #ifndef MYLIB_PERF_FENCE_STATS
 #  define MYLIB_PERF_FENCE_STATS DSWY_PERF_FENCE_STATS
@@ -279,12 +292,24 @@
 
 #define DSWY_DEBUG_CONFIG_LOADED 1
 
+#if defined(DSWY_DEBUG_PROFILE_FORCE) && DSWY_DEBUG_PROFILE_FORCE != 0 && DSWY_DEBUG_PROFILE_FORCE != 1
+#  error "DSWY_DEBUG_PROFILE_FORCE 只允许 0（强制关）或 1（强制开）；不定义表示跟构型"
+#endif
+
 #if DSWY_V3_PROFILE != 0 && DSWY_V3_PROFILE != 1
 #  error "DSWY_V3_PROFILE 只允许 0（关闭）或 1（开启）"
 #endif
 
 #if DSWY_DEBUG_PROFILE != DSWY_V3_PROFILE
 #  error "DSWY_DEBUG_PROFILE 必须由 DSWY_V3_PROFILE 派生，禁止单独覆盖"
+#endif
+
+#if defined(MYLIB_DEBUG_PROFILE) && MYLIB_DEBUG_PROFILE != DSWY_DEBUG_PROFILE
+#  error "MYLIB_DEBUG_PROFILE 禁止单独覆盖，必须与 DSWY_DEBUG_PROFILE 同值"
+#endif
+
+#if DSWY_V3_E2E_PROFILE != 0 && DSWY_V3_E2E_PROFILE != 1
+#  error "DSWY_V3_E2E_PROFILE 只允许 0（关闭）或 1（开启）"
 #endif
 
 #if DSWY_ENABLE_ASAN != 0 && DSWY_ENABLE_ASAN != 1

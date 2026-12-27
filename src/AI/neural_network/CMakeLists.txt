@@ -1,6 +1,6 @@
 # ==============================================================================
 # Neural Network 模块构建配置
-# 生成 mylib_ai_neural_network 静态库
+# 生成 dswy_ai_neural_network 静态库
 # ==============================================================================
 
 # Neural Network 运行时模块
@@ -117,14 +117,14 @@ mylib_add_library(
 # nlohmann_json：配置解析（JSON → NetworkConfig）
 find_package(nlohmann_json QUIET REQUIRED)
 if(nlohmann_json_FOUND)
-    target_link_libraries(mylib_ai_neural_network PUBLIC nlohmann_json::nlohmann_json)
+    target_link_libraries(dswy_ai_neural_network PUBLIC nlohmann_json::nlohmann_json)
 endif()
 
 # OpenCV：detect_dataset 图像加载依赖
 find_package(OpenCV QUIET)
 if(OpenCV_FOUND)
-    target_link_libraries(mylib_ai_neural_network PUBLIC ${OpenCV_LIBS})
-    target_compile_definitions(mylib_ai_neural_network PUBLIC USE_OPENCV)
+    target_link_libraries(dswy_ai_neural_network PUBLIC ${OpenCV_LIBS})
+    target_compile_definitions(dswy_ai_neural_network PUBLIC USE_OPENCV)
     message(STATUS "[Mylib] AI神经网络模块: OpenCV ${OpenCV_VERSION} 已找到，图像加载已启用")
 else()
     message(STATUS "[Mylib] AI神经网络模块: OpenCV 未找到 - detect_dataset 将无法加载真实图像")
@@ -135,12 +135,12 @@ endif()
 # ==============================================================================
 if(MYLIB_ENABLE_AVX)
     if(MSVC)
-        target_compile_options(mylib_ai_neural_network PUBLIC /arch:AVX2)
-        target_compile_definitions(mylib_ai_neural_network PUBLIC MYLIB_HAS_AVX)
+        target_compile_options(dswy_ai_neural_network PUBLIC /arch:AVX2)
+        target_compile_definitions(dswy_ai_neural_network PUBLIC MYLIB_HAS_AVX)
         message(STATUS "AI神经网络模块: AVX2 SIMD加速已启用 (MSVC)")
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(mylib_ai_neural_network PUBLIC -mavx2 -mfma)
-        target_compile_definitions(mylib_ai_neural_network PUBLIC MYLIB_HAS_AVX)
+        target_compile_options(dswy_ai_neural_network PUBLIC -mavx2 -mfma)
+        target_compile_definitions(dswy_ai_neural_network PUBLIC MYLIB_HAS_AVX)
         message(STATUS "AI神经网络模块: AVX2+FMA SIMD加速已启用 (GCC/Clang)")
     endif()
 else()
@@ -175,7 +175,7 @@ mylib_add_library(
 
 # nlohmann_json：规范化 IR 序列化（确定性 dump）
 if(nlohmann_json_FOUND)
-    target_link_libraries(mylib_ai_neural_network_v3 PUBLIC nlohmann_json::nlohmann_json)
+    target_link_libraries(dswy_ai_neural_network_v3 PUBLIC nlohmann_json::nlohmann_json)
 endif()
 
 # ==============================================================================
@@ -204,7 +204,7 @@ mylib_add_library(
 
 # nlohmann_json：canonicalize/诊断文本与 T2 编译链同源（PUBLIC 传递）
 if(nlohmann_json_FOUND)
-    target_link_libraries(mylib_ai_neural_network_v3_frontend PUBLIC nlohmann_json::nlohmann_json)
+    target_link_libraries(dswy_ai_neural_network_v3_frontend PUBLIC nlohmann_json::nlohmann_json)
 endif()
 
 # ==============================================================================
@@ -231,7 +231,7 @@ mylib_add_library(
 
 # nlohmann_json：plan_hash/canonical_json 与 T2 同源（PUBLIC 传递）
 if(nlohmann_json_FOUND)
-    target_link_libraries(mylib_ai_neural_network_v3_executor PUBLIC nlohmann_json::nlohmann_json)
+    target_link_libraries(dswy_ai_neural_network_v3_executor PUBLIC nlohmann_json::nlohmann_json)
 endif()
 
 # ==============================================================================
@@ -259,7 +259,7 @@ mylib_add_library(
 
 # nlohmann_json：结构化候选输出的确定性 JSON 序列化（PUBLIC 传递，供用例解析）
 if(nlohmann_json_FOUND)
-    target_link_libraries(mylib_ai_neural_network_v3_processors PUBLIC nlohmann_json::nlohmann_json)
+    target_link_libraries(dswy_ai_neural_network_v3_processors PUBLIC nlohmann_json::nlohmann_json)
 endif()
 
 # ==============================================================================
@@ -294,7 +294,7 @@ mylib_add_library(
 
 # nlohmann_json：plan params / canonical_json 的序列化同源（PUBLIC 传递，供用例解析）
 if(nlohmann_json_FOUND)
-    target_link_libraries(mylib_ai_neural_network_v3_train PUBLIC nlohmann_json::nlohmann_json)
+    target_link_libraries(dswy_ai_neural_network_v3_train PUBLIC nlohmann_json::nlohmann_json)
 endif()
 
 # ==============================================================================
@@ -320,7 +320,7 @@ mylib_add_library(
 
 # nlohmann_json：NDJSON/COCO 解析与 metadata 序列化同源（PUBLIC 传递，供用例解析）
 if(nlohmann_json_FOUND)
-    target_link_libraries(mylib_ai_neural_network_v3_data PUBLIC nlohmann_json::nlohmann_json)
+    target_link_libraries(dswy_ai_neural_network_v3_data PUBLIC nlohmann_json::nlohmann_json)
 endif()
 
 # ==============================================================================
@@ -329,8 +329,8 @@ endif()
 # mylib_add_library 块（保持既有块逐字不变）；PUBLIC ⇒ 所有链 train 库的目标自动
 # 获得前端库，不需要各自记忆这条隐式依赖。
 # ==============================================================================
-if(TARGET mylib_ai_neural_network_v3_frontend)
-    target_link_libraries(mylib_ai_neural_network_v3_train PUBLIC mylib_ai_neural_network_v3_frontend)
+if(TARGET dswy_ai_neural_network_v3_frontend)
+    target_link_libraries(dswy_ai_neural_network_v3_train PUBLIC dswy_ai_neural_network_v3_frontend)
 endif()
 
 # ==============================================================================
@@ -339,7 +339,7 @@ endif()
 # 空 TU、零符号零字符串；产物独立（v3_train_profile.*），不碰推理 13 字段 schema。
 # 用 target_sources 追加而不改上方既有 mylib_add_library 块（保持既有块逐字不变）。
 # ==============================================================================
-target_sources(mylib_ai_neural_network_v3_train PRIVATE v3/train/train_profile.cpp)
+target_sources(dswy_ai_neural_network_v3_train PRIVATE v3/train/train_profile.cpp)
 
 # ==============================================================================
 # T2（末尾纯追加）：训练产物落盘器（<name>.onnx / _best / _final 快照 +
@@ -349,11 +349,11 @@ target_sources(mylib_ai_neural_network_v3_train PRIVATE v3/train/train_profile.c
 # 追加 PUBLIC 链接——processors 只依赖 v3 IR，无循环依赖。用 target_sources /
 # target_link_libraries 追加，不改上方既有 mylib_add_library 块。
 # ==============================================================================
-target_sources(mylib_ai_neural_network_v3_train PRIVATE v3/train/artifacts.cpp)
-target_link_libraries(mylib_ai_neural_network_v3_train PUBLIC mylib_ai_neural_network_v3_processors)
+target_sources(dswy_ai_neural_network_v3_train PRIVATE v3/train/artifacts.cpp)
+target_link_libraries(dswy_ai_neural_network_v3_train PUBLIC dswy_ai_neural_network_v3_processors)
 
 # ==============================================================================
 # T6（末尾纯追加）：v3 检测评估指标（P/R/mAP50/mAP50-95），纯计算 TU，只被
 # artifacts.cpp 的验证轮诊断表消费；与 artifacts 同库，不改上方既有块。
 # ==============================================================================
-target_sources(mylib_ai_neural_network_v3_train PRIVATE v3/train/validation_metrics.cpp)
+target_sources(dswy_ai_neural_network_v3_train PRIVATE v3/train/validation_metrics.cpp)

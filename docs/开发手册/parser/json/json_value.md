@@ -33,7 +33,7 @@
 #include <parser/json/json_value.h>
 ```
 
-头文件内部引入 `<string>`、`<string_view>`、`<vector>`、`<unordered_map>`、`<variant>`、`<optional>`。实现文件额外使用 `<stdexcept>`、`<sstream>`、`<cmath>`、`<limits>`。实现编译进 `mylib_parser` 目标（见 [README.md §5](../README.md#5-最小开始)）。
+头文件内部引入 `<string>`、`<string_view>`、`<vector>`、`<unordered_map>`、`<variant>`、`<optional>`。实现文件额外使用 `<stdexcept>`、`<sstream>`、`<cmath>`、`<limits>`。实现编译进 `dswy_parser` 目标（见 [README.md §5](../README.md#5-最小开始)）。
 
 ## 3. 类型定义
 

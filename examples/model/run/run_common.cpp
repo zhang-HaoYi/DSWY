@@ -86,12 +86,12 @@
 #include "AI/neural_network/v3/registry/builtin_rules.h"
 #include "AI/neural_network/v3/run/executor.h"
 // [日志降噪] v3 调试层：profile_layer.h 带入中立开关 MYLIB_V3_PROFILE
-//（include/mylib/debug_profile.h，经 profile_switch.h），逐帧日志门 DEMO_TRACE 依赖它。
+//（include/debug/debug_config.hpp，经 profile_switch.h），逐帧日志门 DEMO_TRACE 依赖它。
 // demo 不声明层实例 ⇒ 调试层缺省不跑（开合语义见下方 DEMO_TRACE 定义处）。
 #include "AI/neural_network/v3/run/profile_layer.h"
 // [T12-A] 端到端分段计时：编译期开关 MYLIB_V3_E2E_PROFILE（缺省 0 ⇒ 本文件所有计时宏
 // 展开为空，产物零符号零字符串）。只由探针 target run_yolov8_e2e 以 =1 编译。
-#include "mylib/e2e_profile.h"
+#include "debug/e2e_profile.hpp"
 // [D1-v2] V3 GPU 执行器（T10.3）：设备=DX12 时走它（逐节点路由 + 失败回退 CPU）；
 // 设备=CPU 时仍走 run::Session（与 --v3 原行为逐位一致）。两者消费同一 ExecPlan。
 #include "AI/neural_network/v3/run/gpu_executor.h"
@@ -129,7 +129,7 @@ namespace v1rt = AI::neural_network::runtime;
 //
 // [日志降噪] demo 是交付物，缺省不带调试层跑：V2 滚动性能行与 V3 逐帧/周期行
 // 一律经 DEMO_TRACE 打印，两个条件同时满足才输出：
-//   1) MYLIB_V3_PROFILE == 1（中立开关 include/mylib/debug_profile.h，随构型取值：
+//   1) MYLIB_V3_PROFILE == 1（中立开关 include/debug/debug_config.hpp，随构型取值：
 //      Release=0、Debug=1，经 profile_layer.h → profile_switch.h 带入本文件）；
 //   2) v3 调试层实例已声明且存活（profile::layer::active() 非空）。demo 从不声明
 //      层实例 ⇒ 两种构型都默认关；取证时在 main 所在 TU 加一行

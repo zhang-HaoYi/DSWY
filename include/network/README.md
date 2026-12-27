@@ -53,6 +53,7 @@ Network 模块提供跨平台的网络通信功能，支持 Windows 和 Linux �
 | 文件 | 说明 |
 |------|------|
 | `network.hpp` | 模块主入口，提供初始化和作用域连接管理 |
+| `network_compat.hpp` | DSWY_* 规范宏与 MYLIB_* 向后兼容层（三段结构） |
 | `types.hpp` | 基础类型定义（协议类型、地址族、套接字状态、配置） |
 | `platform.hpp` | 平台抽象层，封装跨平台网络 API |
 | `socket.hpp` | 套接字基类，提供基础套接字操作 |
@@ -71,6 +72,9 @@ Network 模块提供跨平台的网络通信功能，支持 Windows 和 Linux �
 | `core/auth_handler.hpp` | 鉴权处理器 |
 | `core/http_exception.hpp` | HTTP 异常类型 |
 | `core/http_connection.hpp` | HTTP 连接封装与连接池 |
+| `core/http_sse_stream.hpp` | SSE 流式 POST 扩展 |
+| `core/ssl_context.hpp` | SSL/TLS 上下文管理 |
+| `core/multicast_discovery.hpp` | UDP 组播发现 |
 | `api/http_client.hpp` | HTTP 客户端（7 方法、异步、上传下载） |
 | `api/http_server.hpp` | HTTP 服务器（路由、中间件、错误处理） |
 
@@ -373,6 +377,21 @@ network.hpp
 
 **Linux:**
 - POSIX socket API
+
+---
+
+## 构建与测试
+
+| 项 | 声明 |
+|---|---|
+| 库目标 | dswy_network |
+| 导出宏 | DSWY_API（MYLIB_API 为向后兼容别名，定义于 include/config.hpp） |
+| 静态/导出条件 | DSWY_STATIC / DSWY_EXPORTS（MYLIB_STATIC / MYLIB_EXPORTS 兼容别名） |
+| HTTPS 条件宏 | DSWY_SSL_ENABLED（MYLIB_SSL_ENABLED 兼容别名，OpenSSL 找到即定义） |
+| 调试与条件变量 | DSWY_* 由 cmake/DSWYDebugConfig.cmake 与 include/debug/debug_config.hpp 统一调控 |
+| 测试总编译目标 | test_network（聚合 tests/network 下全部测试产物） |
+| 单测目标 | test_network_entry、test_network_api、test_http_server_stream、test_ssl_frame_log、test_network_timeout_split |
+| 测试输出 | build/tests/<Release|Debug>/network/<目标名>.exe |
 
 ---
 

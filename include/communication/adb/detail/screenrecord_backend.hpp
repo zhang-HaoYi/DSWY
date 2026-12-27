@@ -5,22 +5,38 @@
  *
  * - 进程抽象用 std::function 组成的 stream_process_handle（不新增虚基类，C1）；
  *   默认真实实现包 comm::ProcessPipe，测试注入假进程即可离线覆盖全部路径；
- * - 能力探测：`screenrecord --help` 文本解析 + 按偏好顺序试跑首字节校验
+ * - 能力探测：screenrecord --help 文本解析 + 按偏好顺序试跑首字节校验
  *   （h265 → h264 → PNG 兜底），结果可按 serial 缓存；
  * - 命令构造：adb 全局参数 + exec-out + screenrecord 参数（size/bit-rate/time-limit/-）
- *   与 PNG 兜底的 `exec-out screencap -p`；
+ *   与 PNG 兜底的 exec-out screencap -p；
  * - stream_engine：专用泵线程读字节 → 有界字节环形缓冲 → NAL 切分 → envelope →
  *   有界帧队列 / 回调分发（优先 runtime::thread_pool，未初始化退回专用分发线程）；
  *   时间到/看门狗/EOF/缓冲溢出触发重启，seq 与 timestamp 继续单调、重启首帧置
  *   RESTART 标志；PNG 模式每轮一个进程、每帧一个 envelope（codec=png、keyframe=1）。
  *
  * 约束：
- * - 本头（detail 层）不加 MYLIB_API，不 include process_pipe/thread_pool/memory_token；
+ * - 本头（detail 层）不加 DSWY_API，不 include process_pipe/thread_pool/memory_token；
  *   这些实现细节只在 .cpp 中出现；
  * - 一个 stream_engine 实例一个设备一条流；非线程安全的配置只允许在 start 前改。
  */
 
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 #include "../adb_config.hpp"
 #include "../adb_error.hpp"
@@ -137,7 +153,7 @@ stream_capability probe_capability(const adb_config& adb, const stream_config& c
                                    const stream_process_factory& factory);
 
 /**
- * @brief 解析 `screenrecord --help` 文本，填充版本/--size/--time-limit 0 能力
+ * @brief 解析 screenrecord --help 文本，填充版本/--size/--time-limit 0 能力
  * @details 对换行与大小写不敏感（help 文本里 "Set to 0" 与
  *          "to remove the time limit." 被折行，必须先归一化空白）。
  */

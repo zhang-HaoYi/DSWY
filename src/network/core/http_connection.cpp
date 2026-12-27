@@ -9,7 +9,7 @@
 #include "message/print.hpp"
 
 // OpenSSL for SNI
-#ifdef MYLIB_SSL_ENABLED
+#ifdef DSWY_SSL_ENABLED
 #include <openssl/ssl.h>
 #include <openssl/tls1.h>
 #endif

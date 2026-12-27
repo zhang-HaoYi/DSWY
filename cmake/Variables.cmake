@@ -40,14 +40,14 @@ if(MYLIB_ENABLE_ASAN)
 endif()
 
 # Vulkan RHI 后端开关（T3）：默认 ON；OFF 时不定义 MYLIB_RHI_HAS_VULKAN、
-# 不创建 mylib_rhi_vulkan 目标（= 「不带 vk」配置路径）。
+# 不创建 dswy_rhi_vulkan 目标（= 「不带 vk」配置路径）。
 # 即使 ON，仍需 find_package(Vulkan)（vulkan-loader/vulkan-headers）成功才会
 # 启用——依赖缺失自动跳过（C8：非平台门禁，纯开关+依赖门禁）。
 option(MYLIB_RHI_WITH_VULKAN "构建 Vulkan RHI 后端（需 vulkan-loader/vulkan-headers）" ON)
 
 # 联合调试层唯一入口（T2，方案 docs/compose/plans/2026-12-17-debug联合调试层与diag融合.md §6 T2）：
 #   ON  ⇒ 全局下发 -DMYLIB_V3_PROFILE=1，派生链严格同值：
-#          MYLIB_V3_PROFILE → MYLIB_DEBUG_PROFILE（include/mylib/debug_profile.h 严格派生）
+#          MYLIB_V3_PROFILE → MYLIB_DEBUG_PROFILE（include/debug/debug_config.hpp 严格派生）
 #          → RHI_DEBUG_ENABLE（include/rhi/debug/rhi_debug_config.h 无条件派生）
 #          ⇒ rhi 追踪层与 NN v3 profile 层一处同开，两层不存在取值分叉。
 #   OFF ⇒ 不下发任何定义，沿用头文件缺省（_DEBUG ? 1 : 0：Debug 开、Release 关）。
@@ -78,7 +78,7 @@ endif()
 # MYLIB_V3_E2E_PROFILE=1）；显式改为非缺省值时才经 add_compile_definitions
 # 全局下发。两个头文件的 #ifndef 缺省必须与本处登记值逐字一致：
 #   MYLIB_PERF_FENCE_STATS = 1（定义点 include/rhi/types.h）
-#   MYLIB_V3_E2E_PROFILE   = 0（定义点 include/mylib/e2e_profile.h）
+#   MYLIB_V3_E2E_PROFILE   = 0（定义点 include/debug/e2e_profile.hpp）
 # 全部调试/性能旁路开关见统一映射表 docs/开发手册/rhi/debug/README.md。
 set(MYLIB_PERF_FENCE_STATS "1" CACHE STRING "rhi fence wait 埋点（1=记账开；0=零开销关闭态）")
 set(MYLIB_V3_E2E_PROFILE "0" CACHE STRING "v3 端到端分段计时（0=关；1=开）")
@@ -276,18 +276,12 @@ set(MYLIB_MODULES_ADVANCED
     UI/rhi
 )
 
-# 第五层：模块加载器
-set(MYLIB_MODULES_LOADER
-    module_loader
-)
-
-# 所有模块列表
+# 所有模块列表（原 module_loader 层因无人使用于二期删除）
 set(MYLIB_ALL_MODULES
     ${MYLIB_MODULES_BASE}
     ${MYLIB_MODULES_SYSTEM}
     ${MYLIB_MODULES_BUSINESS}
     ${MYLIB_MODULES_ADVANCED}
-    ${MYLIB_MODULES_LOADER}
 )
 
 # ==============================================================================

@@ -8,15 +8,38 @@
  * 使 config 模块统一使用 mylib::result<T, config::error> 作为返回值。
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与依赖引入）
+// ==============================================================================
+
 #include <string>
-#include "../mylib/result.hpp"
+
+#include "../config.hpp"
+
+#if __has_include("../dswy/result.hpp")
+#  include "../dswy/result.hpp"
+#else
+#  include "../mylib/result.hpp"
+#endif
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_API -> DSWY_API；mylib::result 保持兼容）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 
 namespace config {
 
 /**
  * @brief 配置模块领域错误枚举
  *
- * 第一项必须为 success = 0，以符合 mylib::result<T, E> 的成功判定约定。
+ * 第一项必须为 success = 0，以符合统一 result<T, E> 的成功判定约定。
  */
 enum class error {
     success = 0,          // 成功
@@ -41,7 +64,7 @@ using config_result = mylib::result<T, config::error>;
 /**
  * @brief config::error 的文字描述（ADL）
  *
- * 该重载位于 config 命名空间内，mylib::result 的 error_string() 会通过 ADL
+ * 该重载位于 config 命名空间内，result 的 error_string() 会通过 ADL
  * 优先找到此函数，从而输出模块级精确错误描述。
  */
 inline std::string error_message(error e) {

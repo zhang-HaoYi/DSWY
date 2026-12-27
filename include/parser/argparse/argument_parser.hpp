@@ -20,6 +20,11 @@
 /// bool verbose = args.has("verbose");
 /// @endcode
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <string>
 #include <vector>
 #include <map>
@@ -34,6 +39,18 @@
 #include <optional>
 #include "../parser_error.hpp"
 
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 namespace parser {
 namespace argparse {
 
@@ -42,14 +59,14 @@ namespace argparse {
 // ============================================================================
 
 /// @brief 参数解析异常
-class argument_error : public std::runtime_error {
+class DSWY_API argument_error : public std::runtime_error {
 public:
     explicit argument_error(const std::string& msg)
         : std::runtime_error(msg) {}
 };
 
 /// @brief 参数值转换异常
-class conversion_error : public argument_error {
+class DSWY_API conversion_error : public argument_error {
 public:
     conversion_error(const std::string& name, const std::string& value, const std::string& type)
         : argument_error("参数 '" + name + "' 的值 '" + value + "' 无法转换为 " + type) {}
@@ -98,8 +115,8 @@ struct type_converter<std::string> {
 // 前向声明
 // ============================================================================
 
-class Argument;
-class Args;
+class DSWY_API Argument;
+class DSWY_API Args;
 
 // ============================================================================
 // 参数类型枚举
@@ -116,7 +133,7 @@ enum class argument_type {
 // ============================================================================
 
 /// @brief 参数定义类，支持链式调用
-class Argument {
+class DSWY_API Argument {
 public:
     /// @brief 构造函数（位置参数）
     explicit Argument(const std::string& name)
@@ -225,7 +242,7 @@ private:
 // ============================================================================
 
 /// @brief 解析结果类，提供参数值获取
-class Args {
+class DSWY_API Args {
 public:
     /// @brief 检查参数是否存在
     bool has(const std::string& name) const {
@@ -303,7 +320,7 @@ private:
 // ============================================================================
 
 /// @brief 参数解析器类
-class ArgumentParser {
+class DSWY_API ArgumentParser {
 public:
     /// @brief 构造函数
     explicit ArgumentParser(const std::string& program_name)

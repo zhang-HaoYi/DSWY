@@ -3,18 +3,45 @@
 /// @file nlohmann_compat.h
 /// @brief nlohmann::json 与 parser::json::json_value 的兼容适配层
 ///
-/// 当定义 MYLIB_USE_NLOHMANN_JSON_COMPAT 宏时，提供双向转换支持。
+/// 当定义 DSWY_USE_NLOHMANN_JSON_COMPAT 宏（兼容旧名 MYLIB_USE_NLOHMANN_JSON_COMPAT）时，提供双向转换支持。
 /// 旧代码可通过此层平滑过渡到自研 JSON 库。
 
-#ifdef MYLIB_USE_NLOHMANN_JSON_COMPAT
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 
 #include <parser/json/json_value.h>
 #include <nlohmann/json.hpp>
 
+#ifndef DSWY_USE_NLOHMANN_JSON_COMPAT
+#  ifdef MYLIB_USE_NLOHMANN_JSON_COMPAT
+#    define DSWY_USE_NLOHMANN_JSON_COMPAT MYLIB_USE_NLOHMANN_JSON_COMPAT
+#  endif
+#endif
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+#if defined(DSWY_USE_NLOHMANN_JSON_COMPAT) && DSWY_USE_NLOHMANN_JSON_COMPAT && !defined(MYLIB_USE_NLOHMANN_JSON_COMPAT)
+#  define MYLIB_USE_NLOHMANN_JSON_COMPAT 1
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
+#ifdef DSWY_USE_NLOHMANN_JSON_COMPAT
 namespace nlohmann {
 
 template<>
-struct adl_serializer<parser::json::json_value> {
+struct DSWY_API adl_serializer<parser::json::json_value> {
     static void to_json(json& j, const parser::json::json_value& val) {
         switch (val.type()) {
             case parser::json::value_type::null:
@@ -94,4 +121,4 @@ struct adl_serializer<parser::json::json_value> {
 
 } // namespace nlohmann
 
-#endif // MYLIB_USE_NLOHMANN_JSON_COMPAT
+#endif // DSWY_USE_NLOHMANN_JSON_COMPAT

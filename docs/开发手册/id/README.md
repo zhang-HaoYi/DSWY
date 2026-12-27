@@ -85,11 +85,11 @@ id 分支提供进程内的「UUID 字符串 ↔ 数值 ID」映射与 sk-32 安
 
 ### 5.1 构建与链接
 
-`src/id/CMakeLists.txt` 定义静态库 `mylib_id`（规范别名 `dswy_id`），以 `PUBLIC` 导出 `include/` 头路径并 `PUBLIC` 链接 `mylib_message`。消费方只需链接一次：
+`src/id/CMakeLists.txt` 定义静态库 `dswy_id`，以 `PUBLIC` 导出 `include/` 头路径并 `PUBLIC` 链接 `dswy_message`。消费方只需链接一次：
 
 ```cmake
 add_executable(demo main.cpp)
-target_link_libraries(demo PRIVATE mylib_id)   # 或规范别名 dswy_id，二者等价
+target_link_libraries(demo PRIVATE dswy_id)
 ```
 
 编译标准 C++20（仓库变量 `MYLIB_CXX_STANDARD`）。实现侧 `PRIVATE` 定义 `DSWY_ID_COMPILE_DEFS`（`MYLIB_EXPORTS` 与 `DSWY_EXPORTS`），消费方无需额外宏；`DSWY_API` 定义于 `include/config.hpp`（兼容别名 `MYLIB_API`）。构建脚本采用三段结构，统合入口为 [cmake/DSWYDebugConfig.cmake](../../../cmake/DSWYDebugConfig.cmake)，C++ 侧条件变量见 [include/debug/debug_config.hpp](../../../include/debug/debug_config.hpp)。
@@ -141,11 +141,11 @@ token_equal: true
 
 | 项 | 口径 |
 |---|---|
-| 库目标 | `mylib_id`（`src/id/CMakeLists.txt`，源 `uid.cpp` + `window_id.cpp`）；规范别名 `dswy_id`（`ALIAS mylib_id`） |
+| 库目标 | `dswy_id`（`src/id/CMakeLists.txt`，源 `uid.cpp` + `window_id.cpp`） |
 | 统合入口 | [cmake/DSWYDebugConfig.cmake](../../../cmake/DSWYDebugConfig.cmake)（三段结构：CMake 变量声明区 → 变量别名向后兼容区 → 正文要求合规区）；C++ 侧条件变量见 [include/debug/debug_config.hpp](../../../include/debug/debug_config.hpp) |
-| 编译定义兼容 | `DSWY_ID_COMPILE_DEFS` = `MYLIB_EXPORTS` + `DSWY_EXPORTS`，`PRIVATE` 施加于 `mylib_id`；`MYLIB_ID_COMPILE_DEFS` 为 `DSWY_ID_COMPILE_DEFS` 的向后兼容别名；`include/config.hpp` 同时消费 `DSWY_EXPORTS` 与 `MYLIB_EXPORTS`（静态构建看 `DSWY_STATIC` / `MYLIB_STATIC`），两者兼容保留 |
+| 编译定义兼容 | `DSWY_ID_COMPILE_DEFS` = `MYLIB_EXPORTS` + `DSWY_EXPORTS`，`PRIVATE` 施加于 `dswy_id`；`MYLIB_ID_COMPILE_DEFS` 为 `DSWY_ID_COMPILE_DEFS` 的向后兼容别名；`include/config.hpp` 同时消费 `DSWY_EXPORTS` 与 `MYLIB_EXPORTS`（静态构建看 `DSWY_STATIC` / `MYLIB_STATIC`），两者兼容保留 |
 | 导出宏 | `DSWY_API` 定义于 `include/config.hpp`（`MYLIB_API` 为向后兼容别名）；未迁移 `uid::` / `ui::` 命名空间 |
-| 目标属性 | `PUBLIC` 头路径 `include/`、`PUBLIC` 链接 `mylib_message`；`POSITION_INDEPENDENT_CODE ON`、`CXX_VISIBILITY_PRESET hidden`、`VISIBILITY_INLINES_HIDDEN ON`；WIN32 下经 `get_target_property(_DSWY_ID_REAL_TARGET dswy_id ALIASED_TARGET)` 解析真实目标名后再设属性与链接 |
+| 目标属性 | `PUBLIC` 头路径 `include/`、`PUBLIC` 链接 `dswy_message`；`POSITION_INDEPENDENT_CODE ON`、`CXX_VISIBILITY_PRESET hidden`、`VISIBILITY_INLINES_HIDDEN ON` |
 | 测试目标 | `test_id`（`tests/id/CMakeLists.txt` 中 `mylib_add_simple_test(test_id id debug_test)`）——**唯一单测兼 id 模块总编译目标**；不存在 `test_uid` / `test_core` |
 | 测试框架 | `debug/test.hpp`；`debug::test::init(&argc, argv)` 取 runner_config，`debug::test::run_all_tests(config)` 执行；退出码 0 = 全过，1 = 存在失败或崩溃 |
 | 用例数 | 9 个 `debug::test` 用例（清单见 [uid.md §7](uid.md) 与 [tests/id/test_id.cpp](../../../tests/id/test_id.cpp)） |

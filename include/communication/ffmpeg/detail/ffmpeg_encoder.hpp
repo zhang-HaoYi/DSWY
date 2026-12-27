@@ -5,6 +5,22 @@
  */
 
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 #include <string>
 #include <vector>
@@ -14,7 +30,6 @@
 #include <memory>
 #include <atomic>
 
-#include "../../../config.hpp"
 
 namespace ffmpeg::detail {
 
@@ -22,7 +37,7 @@ namespace ffmpeg::detail {
 class probe;
 
 /// 进度信息
-struct MYLIB_API ProgressInfo {
+struct DSWY_API ProgressInfo {
     int percent = 0;              ///< 进度百分比
     double speed = 0.0;           ///< 处理速度
     std::string frame;            ///< 当前帧号
@@ -32,7 +47,7 @@ struct MYLIB_API ProgressInfo {
 };
 
 /// 任务结果
-struct MYLIB_API TaskResult {
+struct DSWY_API TaskResult {
     bool success = false;          ///< 是否成功
     int exit_code = -1;            ///< 退出码
     std::string output_file;       ///< 输出文件路径
@@ -46,7 +61,7 @@ using ProgressCallback = std::function<void(const ProgressInfo&)>;
 using OutputCallback = std::function<void(const std::string&)>;
 
 /// 编码器：构建 ffmpeg 参数并执行编码任务
-class MYLIB_API encoder {
+class DSWY_API encoder {
 public:
     encoder() = default;
     ~encoder() = default;

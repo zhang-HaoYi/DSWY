@@ -23,10 +23,10 @@ target_include_directories(dataset_annotator PRIVATE
 )
 
 target_link_libraries(dataset_annotator PRIVATE
-    mylib_ui_core
-    mylib_file
-    mylib_parser
-    mylib_message
+    dswy_ui_core
+    dswy_file
+    dswy_parser
+    dswy_message
 )
 
 # 视频帧解码底座：cv::VideoCapture（C4，不引 FFmpeg CLI）。
@@ -50,8 +50,8 @@ set_target_properties(dataset_annotator PROPERTIES
 # SDL2 后端：WHOLE_ARCHIVE 保证静态注册不被链接器丢弃（同 灵枢）
 if(TARGET SDL2::SDL2)
     target_link_libraries(dataset_annotator PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_sdl2>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_rhi>
         SDL2::SDL2
         $<IF:$<TARGET_EXISTS:SDL2::SDL2main>,SDL2::SDL2main,>
         $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,>

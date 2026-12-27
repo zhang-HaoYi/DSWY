@@ -5,11 +5,28 @@
 ///
 /// 定义 HTML 文档对象模型的节点类型，支持树形结构表示。
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <string>
 #include <vector>
 #include <map>
 #include <memory>
 #include <optional>
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 
 namespace parser::html {
 
@@ -22,7 +39,7 @@ enum class node_type {
 };
 
 // 表示HTML文档中的一个DOM节点，支持共享指针以管理内存
-class dom_node : public std::enable_shared_from_this<dom_node> {
+class DSWY_API dom_node : public std::enable_shared_from_this<dom_node> {
 public:
     // 使用shared_ptr和weak_ptr来管理节点的生命周期
     using ptr = std::shared_ptr<dom_node>;

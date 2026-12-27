@@ -133,7 +133,7 @@ CombinedHash compute_all(const cv::Mat& image);
 
 | 失败点 | 表现 |
 |---|---|
-| 线程池未初始化 | 由 `thread::pool` 自身行为决定（本函数不检查）；若池未就绪，`submit` 语义见 thread 分支手册 |
+| 线程池未初始化 | 由 `thread::pool` 自身行为决定（本函数不检查）；若池未就绪，`submit` 语义见 runtime 分支手册（docs/开发手册/runtime/03_api_thread_pool.md） |
 | 空输入 | 异常在任务线程内抛出，`get()` 时重新抛出 |
 
 <a id="5"></a>

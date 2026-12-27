@@ -43,13 +43,16 @@ function(mylib_add_library)
     endif()
 
     # 创建库目标
-    set(target_name "mylib_${ARG_NAME}")
+    set(target_name "dswy_${ARG_NAME}")
 
     if(lib_type STREQUAL "INTERFACE")
         add_library(${target_name} INTERFACE)
     else()
         add_library(${target_name} ${lib_type} ${ARG_SOURCES} ${ARG_HEADERS})
     endif()
+
+    # 变量别名向后兼容区（mylib_<模块> 为 dswy_<模块> 的 ALIAS）
+    add_library(mylib_${ARG_NAME} ALIAS ${target_name})
 
     # 设置头文件目录
     if(lib_type STREQUAL "INTERFACE")
@@ -73,9 +76,9 @@ function(mylib_add_library)
     if(ARG_DEPENDS)
         foreach(dep ${ARG_DEPENDS})
             if(lib_type STREQUAL "INTERFACE")
-                target_link_libraries(${target_name} INTERFACE mylib_${dep})
+                target_link_libraries(${target_name} INTERFACE dswy_${dep})
             else()
-                target_link_libraries(${target_name} ${ARG_LINK_SCOPE} mylib_${dep})
+                target_link_libraries(${target_name} ${ARG_LINK_SCOPE} dswy_${dep})
             endif()
         endforeach()
     endif()
@@ -92,7 +95,7 @@ function(mylib_add_library)
 
     # 设置导出宏（非接口库）
     if(NOT lib_type STREQUAL "INTERFACE")
-        target_compile_definitions(${target_name} PRIVATE MYLIB_EXPORTS)
+        target_compile_definitions(${target_name} PRIVATE MYLIB_EXPORTS DSWY_EXPORTS)
 
         # 设置符号可见性
         set_target_properties(${target_name} PROPERTIES
@@ -174,7 +177,7 @@ function(mylib_add_executable)
     # 链接内部依赖
     if(ARG_DEPENDS)
         foreach(dep ${ARG_DEPENDS})
-            target_link_libraries(${ARG_NAME} PRIVATE mylib_${dep})
+            target_link_libraries(${ARG_NAME} PRIVATE dswy_${dep})
         endforeach()
     endif()
 
@@ -242,7 +245,7 @@ function(mylib_link_whole_archive)
 
     foreach(lib ${ARG_LIBS})
         target_link_libraries(${ARG_TARGET} PRIVATE
-            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_${lib}>
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_${lib}>
         )
     endforeach()
 endfunction()

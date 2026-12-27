@@ -15,7 +15,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/engine")
 
 # ------------------------------------------------------------------------------
 # r1 坐标层测试（glm：坐标层唯一第三方依赖，vcpkg 提供 CMake 包）
-# 仅头文件层，不建 mylib_engine 库 target；测试目标显式链接 glm 以获得其
+# 仅头文件层，不建 dswy_engine 库 target；测试目标显式链接 glm 以获得其
 # include 路径。缺失时仅告警并跳过该用例（r2 目标不受 glm 门禁影响）。
 # ------------------------------------------------------------------------------
 find_package(glm CONFIG QUIET)
@@ -89,10 +89,10 @@ endif()
 # （与 tests/rhi 的 fallback 补链同款）。
 # ------------------------------------------------------------------------------
 set(_ENGINE_HOST_DEPS engine rhi debug_test message)
-if(TARGET mylib_rhi_opengl)
+if(TARGET dswy_rhi_opengl)
     list(APPEND _ENGINE_HOST_DEPS rhi_opengl)
 endif()
-if(WIN32 AND TARGET mylib_rhi_dx12)
+if(WIN32 AND TARGET dswy_rhi_dx12)
     list(APPEND _ENGINE_HOST_DEPS rhi_dx12)
 endif()
 mylib_add_executable(
@@ -101,9 +101,9 @@ mylib_add_executable(
     DEPENDS ${_ENGINE_HOST_DEPS}
 )
 unset(_ENGINE_HOST_DEPS)
-# USE_GLFW 口径须与 mylib_engine 逐字一致（目标存在 + glfw3 找到），
+# USE_GLFW 口径须与 dswy_engine 逐字一致（目标存在 + glfw3 找到），
 # 否则同一 gl_context 头在两侧 TU 的分支口径分裂。
-if(TARGET mylib_rhi_opengl AND glfw3_FOUND)
+if(TARGET dswy_rhi_opengl AND glfw3_FOUND)
     target_compile_definitions(test_context_host PRIVATE USE_GLFW)
 endif()
 add_test(NAME test_context_host COMMAND test_context_host)
@@ -116,13 +116,13 @@ add_test(NAME test_context_host COMMAND test_context_host)
 # 本测试 TU 不含 SDL/GL/UI 头（桥接头 PIMPL）⇒ 普通 main，不链 SDL2main；
 # 亦不定义 USE_GLFW（TU 不含 gl_context.h，无口径分裂面）。
 # ------------------------------------------------------------------------------
-if(TARGET SDL2::SDL2 AND TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND
-   TARGET mylib_ui_core AND OpenGL_FOUND AND GLEW_FOUND)
+if(TARGET SDL2::SDL2 AND TARGET dswy_ui_rhi AND TARGET dswy_ui_sdl2 AND
+   TARGET dswy_ui_core AND OpenGL_FOUND AND GLEW_FOUND)
     set(_ENGINE_BRIDGE_DEPS engine rhi debug_test message ui_core)
-    if(TARGET mylib_rhi_opengl)
+    if(TARGET dswy_rhi_opengl)
         list(APPEND _ENGINE_BRIDGE_DEPS rhi_opengl)
     endif()
-    if(WIN32 AND TARGET mylib_rhi_dx12)
+    if(WIN32 AND TARGET dswy_rhi_dx12)
         list(APPEND _ENGINE_BRIDGE_DEPS rhi_dx12)
     endif()
     mylib_add_executable(
@@ -134,8 +134,8 @@ if(TARGET SDL2::SDL2 AND TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND
     # ui 后端整库链接（静态注册器不被剥除）+ rhi_ui_context 引用的 OpenGL/GLEW
     # 补链 + SDL2 图像/字体（目标存在才链，兼容式同 tests/ui）
     target_link_libraries(test_ui_canvas_bridge PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_sdl2>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_rhi>
         SDL2::SDL2
         OpenGL::GL
         GLEW::GLEW
@@ -166,7 +166,7 @@ endif()
 # 本 TU 不含 gl_context.h ⇒ 不定义 USE_GLFW（同 bridge 口径，无分裂面）。
 #
 # 【P2-2 修复】目标创建条件与测试自身补链条件对齐（择「条件不足不建目标」）：
-# mylib_engine 侧桥接门禁（MYLIB_ENGINE_HAS_UI_BRIDGE）=仅 SDL2::SDL2，一旦
+# dswy_engine 侧桥接门禁（MYLIB_ENGINE_HAS_UI_BRIDGE）=仅 SDL2::SDL2，一旦
 # 桥接源编入，engine_registry.o 即引用 uiCanvasBridge 符号 ⇒ 本测试必须携带
 # 完整 ui/SDL/GL 链接面；SDL2 有而 ui 后端/OpenGL/GLEW 不齐的构型下无法补链，
 # 若仍创建目标必然链接失败——故参照 r3 bridge 的 else WARNING 模式，条件
@@ -176,7 +176,7 @@ set(_ENGINE_RT_CAN_BUILD TRUE)
 if(TARGET SDL2::SDL2)
     # 补链条件（与下方 target_link_libraries 的 if 逐字同源）：四项齐备才算完整
     set(_ENGINE_RT_FULL_UI FALSE)
-    if(TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND TARGET mylib_ui_core AND
+    if(TARGET dswy_ui_rhi AND TARGET dswy_ui_sdl2 AND TARGET dswy_ui_core AND
        OpenGL_FOUND AND GLEW_FOUND)
         set(_ENGINE_RT_FULL_UI TRUE)
     endif()
@@ -188,14 +188,14 @@ endif()
 
 if(_ENGINE_RT_CAN_BUILD)
     set(_ENGINE_RT_DEPS engine rhi runtime debug_test message)
-    if(TARGET mylib_rhi_opengl)
+    if(TARGET dswy_rhi_opengl)
         list(APPEND _ENGINE_RT_DEPS rhi_opengl)
     endif()
-    if(WIN32 AND TARGET mylib_rhi_dx12)
+    if(WIN32 AND TARGET dswy_rhi_dx12)
         list(APPEND _ENGINE_RT_DEPS rhi_dx12)
     endif()
-    if(TARGET SDL2::SDL2 AND TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND
-       TARGET mylib_ui_core AND OpenGL_FOUND AND GLEW_FOUND)
+    if(TARGET SDL2::SDL2 AND TARGET dswy_ui_rhi AND TARGET dswy_ui_sdl2 AND
+       TARGET dswy_ui_core AND OpenGL_FOUND AND GLEW_FOUND)
         list(APPEND _ENGINE_RT_DEPS ui_core)
     endif()
     mylib_add_executable(
@@ -204,14 +204,14 @@ if(_ENGINE_RT_CAN_BUILD)
         DEPENDS ${_ENGINE_RT_DEPS}
     )
     unset(_ENGINE_RT_DEPS)
-    # 渲染管线条目（MYLIB_ENGINE_HAS_UI_BRIDGE，随 mylib_engine PUBLIC 传播）触达
+    # 渲染管线条目（MYLIB_ENGINE_HAS_UI_BRIDGE，随 dswy_engine PUBLIC 传播）触达
     # ui_canvas_bridge.o ⇒ 与 test_ui_canvas_bridge 同款携带 ui/SDL/GL 链接面
     # （WHOLE_ARCHIVE 保 ui 静态注册器 + SDL2 图像/字体兼容式目标名）。
-    if(TARGET SDL2::SDL2 AND TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND
-       TARGET mylib_ui_core AND OpenGL_FOUND AND GLEW_FOUND)
+    if(TARGET SDL2::SDL2 AND TARGET dswy_ui_rhi AND TARGET dswy_ui_sdl2 AND
+       TARGET dswy_ui_core AND OpenGL_FOUND AND GLEW_FOUND)
         target_link_libraries(test_engine_runtime PRIVATE
-            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
-            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_sdl2>
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_rhi>
             SDL2::SDL2
             OpenGL::GL
             GLEW::GLEW
@@ -249,12 +249,12 @@ add_test(NAME test_ecs COMMAND test_ecs)
 # 而桥接源编入时（MYLIB_ENGINE_HAS_UI_BRIDGE）该对象引用 uiCanvasBridge 符号
 # ⇒ 按 test_engine_runtime 先例条件携带 ui/SDL/GL 链接面。测试代码本身仍为
 # 纯 CPU、无运行期 GUI/GPU 门禁（区别于 r4 的「条件不足不建目标」）。
-if(TARGET SDL2::SDL2 AND TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND
-   TARGET mylib_ui_core AND OpenGL_FOUND AND GLEW_FOUND)
+if(TARGET SDL2::SDL2 AND TARGET dswy_ui_rhi AND TARGET dswy_ui_sdl2 AND
+   TARGET dswy_ui_core AND OpenGL_FOUND AND GLEW_FOUND)
     target_link_libraries(test_ecs PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
-        mylib_ui_core
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_sdl2>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_rhi>
+        dswy_ui_core
         SDL2::SDL2
         OpenGL::GL
         GLEW::GLEW
@@ -275,13 +275,13 @@ endif()
 # 到 tests/cv——测试的归属由被测单元决定，不由链接面决定。
 #
 # 链接面：本 TU 必须看见 CV::CameraIntrinsics（定义在 CV/camera/camera_base.h）与
-# glm，故目标显式链接 mylib_CV（PUBLIC 传递 OpenCV include 路径与 glm 无关部分）
-# 并补 glm::glm。C8「engine 对 CV 零依赖」只约束 mylib_engine 库目标本身，不约束
-# 测试目标：mylib_engine 的 DEPENDS 与源文件一行不改，本头在库内不被编译。
+# glm，故目标显式链接 dswy_CV（PUBLIC 传递 OpenCV include 路径与 glm 无关部分）
+# 并补 glm::glm。C8「engine 对 CV 零依赖」只约束 dswy_engine 库目标本身，不约束
+# 测试目标：dswy_engine 的 DEPENDS 与源文件一行不改，本头在库内不被编译。
 # 缺 CV 或 glm 时告警跳过（不阻断全仓配置，与 test_coordinate 的 glm 门禁同款）。
 # ------------------------------------------------------------------------------
 find_package(OpenCV QUIET)
-if(TARGET glm::glm AND TARGET mylib_CV AND OpenCV_FOUND)
+if(TARGET glm::glm AND TARGET dswy_CV AND OpenCV_FOUND)
     mylib_add_executable(
         NAME test_depth_backproject_cv
         SOURCES test_depth_backproject_cv.cpp
@@ -291,7 +291,7 @@ if(TARGET glm::glm AND TARGET mylib_CV AND OpenCV_FOUND)
     add_test(NAME test_depth_backproject_cv COMMAND test_depth_backproject_cv)
 else()
     message(WARNING
-        "glm 或 OpenCV/mylib_CV 未齐备，engine T7 CV 内参适配头测试被跳过："
+        "glm 或 OpenCV/dswy_CV 未齐备，engine T7 CV 内参适配头测试被跳过："
         "tests/engine 不配置 test_depth_backproject_cv 目标。")
 endif()
 

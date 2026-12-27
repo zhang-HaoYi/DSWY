@@ -17,11 +17,12 @@ if(NOT SDL2_image_FOUND OR NOT SDL2_ttf_FOUND)
     return()
 endif()
 
-add_library(mylib_ui_sdl2 STATIC
+add_library(dswy_ui_sdl2 STATIC
     sdl2_backend_register.cpp
 )
+add_library(mylib_ui_sdl2 ALIAS dswy_ui_sdl2)
 
-target_include_directories(mylib_ui_sdl2
+target_include_directories(dswy_ui_sdl2
     PUBLIC
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
@@ -30,31 +31,31 @@ target_include_directories(mylib_ui_sdl2
 # 获取SDL2包含路径并导出
 get_target_property(SDL2_INCLUDE_DIRS SDL2::SDL2 INTERFACE_INCLUDE_DIRECTORIES)
 if(SDL2_INCLUDE_DIRS)
-    target_include_directories(mylib_ui_sdl2 PUBLIC ${SDL2_INCLUDE_DIRS})
+    target_include_directories(dswy_ui_sdl2 PUBLIC ${SDL2_INCLUDE_DIRS})
 endif()
 
-target_link_libraries(mylib_ui_sdl2
-    PUBLIC mylib_UI
-    PRIVATE mylib_message
+target_link_libraries(dswy_ui_sdl2
+    PUBLIC dswy_UI
+    PRIVATE dswy_message
     SDL2::SDL2
     SDL2::SDL2main
 )
 
 # SDL2_image 目标名兼容（vcpkg 静态库使用 -static 后缀）
 if(TARGET SDL2_image::SDL2_image)
-    target_link_libraries(mylib_ui_sdl2 PRIVATE SDL2_image::SDL2_image)
+    target_link_libraries(dswy_ui_sdl2 PRIVATE SDL2_image::SDL2_image)
 elseif(TARGET SDL2_image::SDL2_image-static)
-    target_link_libraries(mylib_ui_sdl2 PRIVATE SDL2_image::SDL2_image-static)
+    target_link_libraries(dswy_ui_sdl2 PRIVATE SDL2_image::SDL2_image-static)
 endif()
 
 # SDL2_ttf 目标名兼容
 if(TARGET SDL2_ttf::SDL2_ttf)
-    target_link_libraries(mylib_ui_sdl2 PRIVATE SDL2_ttf::SDL2_ttf)
+    target_link_libraries(dswy_ui_sdl2 PRIVATE SDL2_ttf::SDL2_ttf)
 elseif(TARGET SDL2_ttf::SDL2_ttf-static)
-    target_link_libraries(mylib_ui_sdl2 PRIVATE SDL2_ttf::SDL2_ttf-static)
+    target_link_libraries(dswy_ui_sdl2 PRIVATE SDL2_ttf::SDL2_ttf-static)
 endif()
 
-set_target_properties(mylib_ui_sdl2 PROPERTIES
+set_target_properties(dswy_ui_sdl2 PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )
 

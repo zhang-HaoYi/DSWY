@@ -3,18 +3,35 @@
 /// @file serializer.h
 /// @brief DOM 树序列化为 HTML 字符串
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <string>
 #include "dom_node.h"
 
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 namespace parser::html {
 
-struct serialize_options {
+struct DSWY_API serialize_options {
     bool format = true;
     int indent_size = 2;
     bool self_closing = false;
 };
 
-class serializer {
+class DSWY_API serializer {
 public:
     serializer();
     explicit serializer(const serialize_options& options);

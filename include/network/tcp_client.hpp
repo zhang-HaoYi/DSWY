@@ -8,18 +8,29 @@
  * - 连接管理
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include "socket.hpp"
 #include "platform.hpp"
 #include <cstring>
+#include "../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
 
 namespace network {
 
 /**
  * @brief TCP客户端类
  */
-class MYLIB_API tcp_client : public socket {
+class DSWY_API tcp_client : public socket {
 public:
     tcp_client();
     explicit tcp_client(const socket_config& config);

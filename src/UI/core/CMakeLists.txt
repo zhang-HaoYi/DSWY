@@ -3,7 +3,7 @@
 
 find_package(SDL2 QUIET)
 
-add_library(mylib_ui_core STATIC
+add_library(dswy_ui_core STATIC
     window_context.cpp
     window_manager.cpp
     window_titlebar.cpp
@@ -20,33 +20,34 @@ add_library(mylib_ui_core STATIC
     declarative/js_binding.cpp
     declarative/frameless_window.cpp
 )
+add_library(mylib_ui_core ALIAS dswy_ui_core)
 
-target_include_directories(mylib_ui_core
+target_include_directories(dswy_ui_core
     PUBLIC
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
 
-target_link_libraries(mylib_ui_core
-    PUBLIC mylib_UI mylib_id
-    PRIVATE mylib_message mylib_parser mylib_runtime
+target_link_libraries(dswy_ui_core
+    PUBLIC dswy_UI dswy_id
+    PRIVATE dswy_message dswy_parser dswy_runtime
 )
 
 if(SDL2_FOUND)
-    target_link_libraries(mylib_ui_core PRIVATE SDL2::SDL2)
-    target_compile_definitions(mylib_ui_core PRIVATE MYLIB_SDL2_FOUND)
+    target_link_libraries(dswy_ui_core PRIVATE SDL2::SDL2)
+    target_compile_definitions(dswy_ui_core PRIVATE MYLIB_SDL2_FOUND)
 endif()
 
 # MSVC: 强制同步 PDB 写入，配合 /MP 多进程编译防止 C1041 竞争
 if(MSVC)
-    target_compile_options(mylib_ui_core PRIVATE /FS)
+    target_compile_options(dswy_ui_core PRIVATE /FS)
 endif()
 
 # 设置导出宏
-target_compile_definitions(mylib_ui_core PRIVATE MYLIB_EXPORTS)
+target_compile_definitions(dswy_ui_core PRIVATE MYLIB_EXPORTS)
 
 # 设置符号可见性
-set_target_properties(mylib_ui_core PROPERTIES
+set_target_properties(dswy_ui_core PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON

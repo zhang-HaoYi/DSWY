@@ -8,10 +8,27 @@
  * 当前实现委托给 nlohmann-json，后续可平滑替换。
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <string>
 #include <string_view>
 #include <memory>
 #include "../parser_error.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 
 namespace parser::json {
 
@@ -33,7 +50,7 @@ enum class value_type {
  * 为后续自研 JSON 解析器预留的值类型接口。
  * 当前版本可选择性实现或委托给现有库。
  */
-class json_value {
+class DSWY_API json_value {
 public:
     virtual ~json_value() = default;
 
@@ -56,7 +73,7 @@ public:
 /**
  * @brief JSON 解析器接口
  */
-class json_parser {
+class DSWY_API json_parser {
 public:
     /**
      * @brief 解析 JSON 字符串

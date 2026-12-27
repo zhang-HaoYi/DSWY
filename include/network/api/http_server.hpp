@@ -11,6 +11,9 @@
  * - 优雅关闭
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include "network/core/http_request.hpp"
@@ -28,7 +31,16 @@
 #include <thread>
 #include <unordered_set>
 #include <optional>
-#include "config.hpp"
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 namespace network::api {
 
@@ -56,7 +68,7 @@ using error_handler_fn = std::function<network::http::response(const network::ht
  * 由服务器在调用流式处理器时构造；每次 write 生成一个 HTTP chunked 分帧。
  * 处理器返回后服务器自动写出结束分帧（0\r\n\r\n）。
  */
-class MYLIB_API stream_writer {
+class DSWY_API stream_writer {
 public:
     stream_writer(const stream_writer&) = delete;
     stream_writer& operator=(const stream_writer&) = delete;
@@ -107,7 +119,7 @@ using stream_handler_fn = std::function<void(const network::http::request& req,
 /**
  * @brief 流式响应配置
  */
-struct MYLIB_API stream_response {
+struct DSWY_API stream_response {
     int status_code = 200;
     std::string reason_phrase;
     std::string content_type = "text/event-stream";
@@ -127,7 +139,7 @@ enum class route_match_type : uint8_t {
 /**
  * @brief 路由条目
  */
-struct route_entry {
+struct DSWY_API route_entry {
     std::string pattern;                    ///< 匹配模式
     route_match_type match_type;            ///< 匹配类型
     network::http::method method;           ///< HTTP 方法（get 表示任意方法）
@@ -137,7 +149,7 @@ struct route_entry {
 /**
  * @brief 流式路由条目
  */
-struct route_stream_entry {
+struct DSWY_API route_stream_entry {
     std::string pattern;
     route_match_type match_type;
     network::http::method method;
@@ -147,7 +159,7 @@ struct route_stream_entry {
 /**
  * @brief HTTP 服务器配置
  */
-struct MYLIB_API http_server_config {
+struct DSWY_API http_server_config {
     std::string host = "0.0.0.0";   ///< 绑定地址
     uint16_t port = 8080;           ///< 监听端口
     int backlog = 128;              ///< 等待队列长度
@@ -158,7 +170,7 @@ struct MYLIB_API http_server_config {
 /**
  * @brief 轻量级 HTTP 服务器
  */
-class MYLIB_API http_server {
+class DSWY_API http_server {
 public:
     /**
      * @brief 构造函数

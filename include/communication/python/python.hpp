@@ -1,4 +1,20 @@
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 /**
  * @file python.hpp
@@ -22,7 +38,6 @@
  * @endcode
  */
 
-#include "../../config.hpp"
 #include "../communication_error.hpp"
 #include <string>
 #include <filesystem>
@@ -41,7 +56,7 @@ using python_result = comm::comm_result<T>;
  * 
  * 可用于检查当前设置的 Python 路径
  */
-MYLIB_API std::filesystem::path get_python_path();
+DSWY_API std::filesystem::path get_python_path();
 
 /**
  * @brief 检测 Python 环境
@@ -49,7 +64,7 @@ MYLIB_API std::filesystem::path get_python_path();
  * 
  * 通过执行 python -h 命令检测环境是否可用
  */
-MYLIB_API bool check_python();
+DSWY_API bool check_python();
 
 /**
  * @brief 设置 Python 环境
@@ -64,7 +79,7 @@ MYLIB_API bool check_python();
  * python::set_python("python3");  // 使用系统 PATH 中的 Python
  * @endcode
  */
-MYLIB_API python_result<void> set_python(std::filesystem::path python_path);
+DSWY_API python_result<void> set_python(std::filesystem::path python_path);
 
 /**
  * @brief 执行 Python 脚本
@@ -78,6 +93,6 @@ MYLIB_API python_result<void> set_python(std::filesystem::path python_path);
  * print(MES::_inf, "输出: " + output);
  * @endcode
  */
-MYLIB_API std::string python_run(std::filesystem::path py_path);
+DSWY_API std::string python_run(std::filesystem::path py_path);
 
 } // namespace python

@@ -37,10 +37,9 @@ mylib_add_library(
 )
 
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（其他模块仍可引用 MYLIB_RUNTIME_SOURCES / mylib_runtime）
+# 变量别名向后兼容区（其他模块仍可引用 MYLIB_RUNTIME_SOURCES / dswy_runtime）
 # ------------------------------------------------------------------------------
 set(MYLIB_RUNTIME_SOURCES "${DSWY_RUNTIME_SOURCES}")
-add_library(dswy_runtime ALIAS mylib_runtime)
 
 # ------------------------------------------------------------------------------
 # 正文要求合规区（仅使用 DSWY_* 变量与 dswy_* 目标名）

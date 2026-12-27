@@ -1,7 +1,7 @@
 # communication / shared_detail 开发手册
 
 > 模块文件：声明 `include/communication/shared_detail.hpp`，实现 `src/communication/shared_detail.cpp`
-> 命名空间：`comm::detail`　CMake 目标：`mylib_communication`
+> 命名空间：`comm::detail`　CMake 目标：`dswy_communication`
 > 职责：从 aria2_rpc 与 ffmpeg_wrapper 的 detail 命名空间提取的跨子模块公共工具。
 > 交叉：被 [aria2_rpc.md](./aria2/aria2_rpc.md)、[ffmpeg_wrapper.md](./ffmpeg/ffmpeg_wrapper.md) 复用。
 
@@ -14,16 +14,16 @@
 ```cpp
 #include <communication/shared_detail.hpp>
 ```
-依赖：`config.hpp`（`MYLIB_API`）、`<string>`、`<filesystem>`、`<stdexcept>`；实现含 `message/print.hpp`。
+依赖：`config.hpp`（`DSWY_API`）、`<string>`、`<filesystem>`、`<stdexcept>`；实现含 `message/print.hpp`。
 
 ## 3. API 参考
 
 ```cpp
 namespace comm::detail {
-MYLIB_API char get_path_separator();
-MYLIB_API bool is_executable_exists(const std::filesystem::path& path);
-[[noreturn]] MYLIB_API void throw_error(const std::string& message);
-MYLIB_API std::string base64_encode(const std::string& data);
+DSWY_API char get_path_separator();
+DSWY_API bool is_executable_exists(const std::filesystem::path& path);
+[[noreturn]] DSWY_API void throw_error(const std::string& message);
+DSWY_API std::string base64_encode(const std::string& data);
 }
 ```
 

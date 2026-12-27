@@ -16,7 +16,6 @@
 #include "debug/test.hpp"
 
 #include "rhi/debug/rhi_debug_config.h"
-#include "mylib/debug_profile.h"
 #include "AI/neural_network/v3/run/profile_layer.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 

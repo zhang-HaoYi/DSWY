@@ -26,7 +26,7 @@ rhi 调试层的头分两层（R0 修复审查轮实验裁定，方案 §4）：
 | **重头** | `profiler.h`、`statistics.h`、`frame_history.h`、`debug_device.h`、`debug_resource.h`、`debug_layer.h`、`resource_viewer.h`、`buffer_inspector.h`、`texture_preview.h`、`gpu_timer.h`、`metrics_timer.h` | **整头包裹**（R1b 落地） |
 | 例外 | `perf_timeline.h` | **不包裹**，由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约；被 `dx12_perf_timeline.h`、`dx12_backend_register.cpp`、`profile_layer.cpp` 真实包含，叠加包裹会在 `MYLIB_PERF_TIMELINE=1 && RHI_DEBUG_ENABLE=0` 时把其 `#if` 段打残成 C2039） |
 
-宏层允许四类依赖：标准库 + `../../message/print.hpp` + 中立头 `../../mylib/debug_profile.h` + 零依赖纯头 `../../debug/env.hpp`（T3 统一 env 解析，仅开启态包含）。
+宏层允许四类依赖：标准库 + `../../message/print.hpp` + 中立头 `../../debug/debug_config.hpp` + 零依赖纯头 `../../debug/env.hpp`（T3 统一 env 解析，仅开启态包含）。
 **不含任何 `AI/` 头**（C1），`RHI_DEBUG_ENABLE` 也不由 AI 头派生。
 
 ## 2. 引入方式与依赖
@@ -37,7 +37,7 @@ rhi 调试层的头分两层（R0 修复审查轮实验裁定，方案 §4）：
 
 | 构型 | 拉入的 include |
 |---|---|
-| `RHI_DEBUG_ENABLE=0` | `../../mylib/debug_profile.h`（中立头，零依赖）+ 标准头 —— **不拉 `print.hpp`** |
+| `RHI_DEBUG_ENABLE=0` | `../../debug/debug_config.hpp`（中立头，零依赖）+ 标准头 —— **不拉 `print.hpp`** |
 | `RHI_DEBUG_ENABLE=1` | 上者 + `<atomic>` `<chrono>` `<cstdint>` `<sstream>` `<string>` `<string_view>` + `../../debug/env.hpp` + `../../message/print.hpp`（T3 起多拉统一 env 纯头；R4 起多拉三个标准头：`<atomic>`/`<chrono>`/`<cstdint>`） |
 
 ## 3. 缺省派生链
@@ -45,7 +45,7 @@ rhi 调试层的头分两层（R0 修复审查轮实验裁定，方案 §4）：
 ```
 cmake/Variables.cmake（T2 唯一入口）
     MYLIB_DEBUG_LAYER=ON ⇒ 全局 -DMYLIB_V3_PROFILE=1
-include/mylib/debug_profile.h      中立主开关（唯一定义点）
+include/debug/debug_config.hpp      中立主开关（唯一定义点）
     #ifndef MYLIB_V3_PROFILE
     #  define MYLIB_V3_PROFILE   _DEBUG ? 1 : 0     ← 沿用 AI 旧名（缺省）
     #define MYLIB_DEBUG_PROFILE  MYLIB_V3_PROFILE    ← 严格派生，无覆盖口
@@ -56,7 +56,7 @@ include/rhi/debug/rhi_debug_config.h
     #define RHI_DEBUG_ENABLE  MYLIB_DEBUG_PROFILE    ← 无条件派生
 ```
 
-- 改 `include/mylib/debug_profile.h` **一处**，AI 侧调试层与 rhi 调试层同时开/关；
+- 改 `include/debug/debug_config.hpp` **一处**，AI 侧调试层与 rhi 调试层同时开/关；
 - **覆盖口已封死（T2，C2 联动不变量）**：原 `#ifndef RHI_DEBUG_ENABLE` 允许命令行
   `-DRHI_DEBUG_ENABLE=0|1` 覆盖，会造成本宏与 `MYLIB_DEBUG_PROFILE` 取值分叉（ODR 混态）；
   现在外部一旦定义本宏（命令行 -D 或上层头私带）即编译期 `#error`，报错文本提示改走

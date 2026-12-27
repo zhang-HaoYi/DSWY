@@ -37,11 +37,11 @@ find_package(glfw3 QUIET)
 find_package(SDL2 QUIET)
 
 # ------------------------------------------------------------------------------
-# 便捷函数：创建链接 mylib_debug_test 的可执行测试并注册到 CTest
+# 便捷函数：创建链接 dswy_debug_test 的可执行测试并注册到 CTest
 # ------------------------------------------------------------------------------
 function(debug_add_test TARGET_NAME)
     add_executable(${TARGET_NAME} ${ARGN})
-    target_link_libraries(${TARGET_NAME} PRIVATE mylib_debug_test)
+    target_link_libraries(${TARGET_NAME} PRIVATE dswy_debug_test)
     add_test(NAME ${TARGET_NAME} COMMAND ${TARGET_NAME})
 endfunction()
 
@@ -87,12 +87,12 @@ set(MYCLOUD_SERVER_DATABASE_SRC
 function(_mycloud_link_ui_backend TARGET_NAME)
     if(SDL2_FOUND OR TARGET SDL2::SDL2)
         target_link_libraries(${TARGET_NAME} PRIVATE
-            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_sdl2>
         )
         target_compile_definitions(${TARGET_NAME} PRIVATE MYLIB_UI_SDL2_ENABLED)
-    elseif(TARGET mylib_ui_rhi)
+    elseif(TARGET dswy_ui_rhi)
         target_link_libraries(${TARGET_NAME} PRIVATE
-            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_rhi>
         )
         target_compile_definitions(${TARGET_NAME} PRIVATE MYLIB_UI_RHI_ENABLED)
     endif()
@@ -173,22 +173,22 @@ set(LINGSHU_RESOURCE_API_SRC
 # 全局存在性宏 MYLIB_RHI_HAS_VULKAN 下，凡触达 force_register_all() /
 # ensure_backends_registered() / backend_registry::instance() /
 # context_factory::create 的 TU 都会引用 rhi::vulkan::register_backend
-# （符号声明在 include/rhi/backend_registry.h、实现随 mylib_rhi_vulkan、
+# （符号声明在 include/rhi/backend_registry.h、实现随 dswy_rhi_vulkan、
 # 最终 exe 解析）⇒ 该 exe 须链接本构建全部已构建后端，否则 LNK2001。
 # tests/rhi 内部另有逐目标 foreach 补链（dx12/opengl/vulkan，见其 CMakeLists
 # 末段）；此处以目录级 link_libraries 一次性兜底 tests/ 其余子目录——语义等价
 # 于对每个目标逐条补链（静态库未触达的符号不会拉入任何 obj，零运行时开销）。
-if(TARGET mylib_rhi_vulkan)
-    link_libraries(mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    link_libraries(dswy_rhi_vulkan)
 endif()
 
 # ------------------------------------------------------------------------------
 # T6 ASAN 自拉起管道（C10）：启用态以 WHOLE_ARCHIVE 挂入独立目标
-# mylib_debug_test_asan，令其静态初始化注册父实例拉起钩子；测试 main 零修改。
+# dswy_debug_test_asan，令其静态初始化注册父实例拉起钩子；测试 main 零修改。
 # 关闭态该目标不存在，链接集与现状一致。
 # ------------------------------------------------------------------------------
-if(TARGET mylib_debug_test_asan)
-    link_libraries($<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_debug_test_asan>)
+if(TARGET dswy_debug_test_asan)
+    link_libraries($<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_debug_test_asan>)
 endif()
 
 # ------------------------------------------------------------------------------
@@ -209,6 +209,7 @@ add_subdirectory(ling_shu)
 add_subdirectory(core)
 add_subdirectory(id)
 add_subdirectory(file)
+add_subdirectory(config)
 add_subdirectory(misc)
 add_subdirectory(debug)   # debug 分支测试（tests/debug/，聚合目标 test_debug）
 add_subdirectory(engine)

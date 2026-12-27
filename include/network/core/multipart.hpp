@@ -5,6 +5,9 @@
  * 构建 multipart/form-data 请求体，用于文件上传场景
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include <string>
@@ -12,14 +15,23 @@
 #include <cstdint>
 #include <fstream>
 #include <functional>
-#include "config.hpp"
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 namespace network::http {
 
 /**
  * @brief Multipart 字段
  */
-struct MYLIB_API multipart_field {
+struct DSWY_API multipart_field {
     std::string name;               ///< 字段名
     std::string value;              ///< 字段值（文本字段）
     std::string filename;           ///< 文件名（文件字段，为空则为文本字段）
@@ -50,7 +62,7 @@ struct MYLIB_API multipart_field {
 /**
  * @brief Multipart 编码器
  */
-class MYLIB_API multipart_encoder {
+class DSWY_API multipart_encoder {
 public:
     /**
      * @brief 设置边界字符串

@@ -31,11 +31,11 @@ mylib_add_executable(
 
 # RHI 多后端（GPU 推理符号需要 WHOLE_ARCHIVE 强链保证注册入口生效）
 target_link_libraries(yolov8_demo PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(yolov8_demo PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 

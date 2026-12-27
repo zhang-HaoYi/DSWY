@@ -1,7 +1,7 @@
 # communication / adb adb_session 开发手册
 
 > 模块文件：声明 `include/communication/adb/adb_session.hpp`，实现 `src/communication/adb/adb_session.cpp`
-> 命名空间：`comm::adb`　CMake 目标：`mylib_communication_adb`
+> 命名空间：`comm::adb`　CMake 目标：`dswy_communication_adb`
 > 职责：一台设备一条会话——生命周期状态机 + 命令直传（shell/exec-out/exec-in）安全 + push/pull/install + 惰性组件访问（screen/touch/ui）。
 > 交叉：[adb_config.md](./adb_config.md)、[adb_error.md](./adb_error.md)、[screen_stream.md](./screen_stream.md)、[touch_input.md](./touch_input.md)、[ui_inspector.md](./ui_inspector.md)、[detail/transport.md](./detail/transport.md)。
 
@@ -28,7 +28,7 @@
 ```cpp
 #include <communication/adb/adb_session.hpp>   // umbrella：含 screen_stream/touch_input/ui_inspector
 ```
-依赖 `adb_config.hpp`/`adb_error.hpp`/`adb_types.hpp` 及三个组件头。链接 `mylib_communication_adb`（PUBLIC `communication`+`runtime`）。
+依赖 `adb_config.hpp`/`adb_error.hpp`/`adb_types.hpp` 及三个组件头。链接 `dswy_communication_adb`（PUBLIC `communication`+`runtime`）。
 
 ## 3. 类型定义
 
@@ -40,7 +40,7 @@
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `adb_path` | "" | 空=「显式 > MYLIB_ADB_PATH > PATH」 |
+| `adb_path` | "" | 空=「显式 > DSWY_ADB_PATH > PATH」 |
 | `serial` | "" | 空=不追加 `-s` |
 | `command_timeout_ms` | 10000 | 控制类命令（get-state/connect/version/devices）超时 |
 | `io_timeout_ms` | 15000 | IO 类（shell 批 ack / exec-out / exec-in / push / pull / install）超时 |

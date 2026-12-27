@@ -10,6 +10,7 @@
 #include "communication/adb/adb_config.hpp"
 #include "detail/path_text.hpp"
 #include "message/print.hpp"
+#include "debug/env.hpp"
 
 #include <cstdlib>
 #include <exception>
@@ -94,14 +95,17 @@ std::vector<std::filesystem::path> search_path_entries() {
     return entries;
 }
 
-/// 读取 MYLIB_ADB_PATH（UTF-8）；未设置返回空串
+/// 读取 DSWY_ADB_PATH（UTF-8），未设置或空值时回退 MYLIB_ADB_PATH 旧键；未设置返回空串
 std::string read_adb_path_env() {
 #ifdef _WIN32
-    const wchar_t* raw = _wgetenv(L"MYLIB_ADB_PATH");
+    const wchar_t* raw = _wgetenv(L"DSWY_ADB_PATH");
+    if (raw == nullptr || raw[0] == L'\0') {
+        raw = _wgetenv(L"MYLIB_ADB_PATH");
+    }
     return raw == nullptr ? std::string() : detail::path_text::to_utf8(std::wstring(raw));
 #else
-    const char* raw = std::getenv(k_adb_path_env_var);
-    return raw == nullptr ? std::string() : std::string(raw);
+    std::string value;
+    return mylib::debug::env_on(k_adb_path_env_var, value) ? value : std::string();
 #endif
 }
 
@@ -160,27 +164,27 @@ adb_result<std::string> resolve_adb_path(const std::string& explicit_path) {
             return adb_result<std::string>::success(resolved);
         }
 
-        // 2) 环境变量 MYLIB_ADB_PATH
+        // 2) 环境变量 DSWY_ADB_PATH
         const std::string env_path = read_adb_path_env();
         if (!env_path.empty()) {
             const std::filesystem::path fs_path = detail::path_text::from_utf8(env_path);
             if (fs_path.empty()) {
                 return adb_result<std::string>::failure(
                     adb_error::adb_path_invalid,
-                    "环境变量 MYLIB_ADB_PATH 指向的路径编码非法: " + env_path);
+                    "环境变量 DSWY_ADB_PATH 指向的路径编码非法: " + env_path);
             }
             if (!is_regular_file_path(fs_path)) {
                 return adb_result<std::string>::failure(
                     adb_error::adb_path_invalid,
-                    "环境变量 MYLIB_ADB_PATH 指向的路径无效: " + env_path);
+                    "环境变量 DSWY_ADB_PATH 指向的路径无效: " + env_path);
             }
             const std::string resolved = detail::path_text::to_utf8(fs_path);
             if (resolved.empty()) {
                 return adb_result<std::string>::failure(
                     adb_error::adb_path_invalid,
-                    "环境变量 MYLIB_ADB_PATH 路径无法转换为 UTF-8: " + env_path);
+                    "环境变量 DSWY_ADB_PATH 路径无法转换为 UTF-8: " + env_path);
             }
-            print(MES::_log, "<adb> 使用环境变量 MYLIB_ADB_PATH: " + resolved);
+            print(MES::_log, "<adb> 使用环境变量 DSWY_ADB_PATH: " + resolved);
             return adb_result<std::string>::success(resolved);
         }
 
@@ -210,7 +214,7 @@ adb_result<std::string> resolve_adb_path(const std::string& explicit_path) {
 
     return adb_result<std::string>::failure(
         adb_error::adb_not_found,
-        "未找到 adb 可执行文件（显式路径/MYLIB_ADB_PATH/PATH 均未命中）");
+        "未找到 adb 可执行文件（显式路径/DSWY_ADB_PATH/PATH 均未命中）");
 }
 
 adb_result<void> validate_serial(const std::string& serial) {

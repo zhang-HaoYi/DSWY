@@ -68,13 +68,13 @@ mylib_add_executable(
 )
 # 补接线（同 test_operators/test_trainer）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_cqglw_taa_targeted PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）：
     # WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001
     target_link_libraries(test_cqglw_taa_targeted PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_cqglw_taa_targeted COMMAND test_cqglw_taa_targeted)
@@ -91,13 +91,13 @@ mylib_add_executable(
 )
 # 补接线（同 test_cqglw_taa_targeted）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_cqglw_taa_churn_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）：
     # WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001
     target_link_libraries(test_cqglw_taa_churn_probe PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_cqglw_taa_churn_probe COMMAND test_cqglw_taa_churn_probe)
@@ -116,7 +116,7 @@ if(nlohmann_json_FOUND)
     )
 # 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_config_parser PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
     target_link_libraries(test_config_parser PRIVATE nlohmann_json::nlohmann_json)
     target_include_directories(test_config_parser PRIVATE ${CMAKE_SOURCE_DIR}/include)
@@ -152,18 +152,18 @@ mylib_add_executable(
     SOURCES test_operators.cpp
     DEPENDS ai_neural_network debug_test
 )
-# 补接线（复审修复轮 M6）：mylib_ai_neural_network 含 GPU 专属 TU compute_context_vram.cpp
+# 补接线（复审修复轮 M6）：dswy_ai_neural_network 含 GPU 专属 TU compute_context_vram.cpp
 # （引用 __imp_glewIsSupported / __imp_glGetIntegerv），纯 CPU 测试目标也会被连带拉入，
 # 故与 test_gpu_c2f 同款补链 GL 后端解析 GLEW 符号，否则 LNK2001×2 + LNK1120
 target_link_libraries(test_operators PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # 符号面补链（全局存在性宏口径，同 test_async_inference）：WHOLE_ARCHIVE opengl 的
 # ensure_backends_registered 引本构建全部后端 register_backend，WIN32 需 dx12 解析
 # （2026-10-10 RHI 注册显式化的存量 LNK2001，本刀跑 conv2d CPU 反向回归时恢复）
 if(WIN32)
     target_link_libraries(test_operators PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_operators COMMAND test_operators)
@@ -180,11 +180,11 @@ mylib_add_executable(
 # T8-4：补链 GL/DX12 后端解析 GLEW 符号（compute_context_vram TU 的存量 LNK2001，
 # 同 test_bn_op / test_conv_bn_silu_fusion 先例，与该测试的算子断言无关）
 target_link_libraries(test_conv2d_op PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_conv2d_op PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_conv2d_op COMMAND test_conv2d_op)
@@ -200,11 +200,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test
 )
 target_link_libraries(test_bn_op PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_bn_op PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_bn_op COMMAND test_bn_op)
@@ -337,10 +337,10 @@ mylib_add_executable(
     SOURCES test_trainer.cpp
     DEPENDS ai_neural_network debug_test
 )
-# 补接线（Task 6 回归）：mylib_ai_neural_network 含 GPU 专属 TU compute_context_vram.cpp
+# 补接线（Task 6 回归）：dswy_ai_neural_network 含 GPU 专属 TU compute_context_vram.cpp
 # （引用 __imp_glewIsSupported / __imp_glGetIntegerv），纯 CPU 测试目标也会被连带拉入
 target_link_libraries(test_trainer PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_trainer COMMAND test_trainer)
 
@@ -354,13 +354,13 @@ mylib_add_executable(
 )
 # 补接线（Task 6 回归）：同 test_operators/test_trainer —— 库内 GPU 专属 TU 引 GLEW 符号
 target_link_libraries(test_dag_trainer PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # RHI 全局存在性宏符号面补链（2026-10-10 口径，同 test_yolov8_config 等 8 目标先例）：
 # WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001 register_backend
 if(WIN32)
     target_link_libraries(test_dag_trainer PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_dag_trainer COMMAND test_dag_trainer)
@@ -376,7 +376,7 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_detection_loss PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_detection_loss COMMAND test_detection_loss)
 
@@ -391,12 +391,12 @@ mylib_add_executable(
 )
 # 补接线（Task 6 回归）：同 test_operators/test_trainer —— 库内 GPU 专属 TU 引 GLEW 符号
 target_link_libraries(test_yolov8_loss PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
     target_link_libraries(test_yolov8_loss PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_yolov8_loss COMMAND test_yolov8_loss)
@@ -412,12 +412,12 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_loss_targeted PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
     target_link_libraries(test_yolov8_loss_targeted PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 # 4.ndjson 标注文本定位（专项3 真实双图数据路径；只读标注不读图片）
@@ -434,13 +434,13 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_loss_targeted）：库内 GPU 专属 TU 引 GLEW 符号
 target_link_libraries(test_yolov8_ciou_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # RHI 全局存在性宏符号面补链（2026-10-10 口径，同 test_yolov8_config 等先例）：
 # WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001 register_backend
 if(WIN32)
     target_link_libraries(test_yolov8_ciou_probe PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_yolov8_ciou_probe COMMAND test_yolov8_ciou_probe)
@@ -456,12 +456,12 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_loss_targeted）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_size_weighted_loss_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
     target_link_libraries(test_yolov8_size_weighted_loss_probe PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_yolov8_size_weighted_loss_probe COMMAND test_yolov8_size_weighted_loss_probe)
@@ -476,12 +476,12 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_inference PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # RHI 全局存在性宏符号面补链（2026-10-10 口径，同 test_checkpoint）：opengl 须配 dx12 否则 LNK2001
 if(WIN32)
     target_link_libraries(test_inference PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_inference COMMAND test_inference)
@@ -497,11 +497,11 @@ mylib_add_executable(
 # 补接线：AsyncInferenceEngine 经 InferenceEngine 触达 compute_context 符号面
 #（同 test_inference 配方：GLEW + 全局存在性宏下 opengl/dx12 双补链）
 target_link_libraries(test_async_inference PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_async_inference PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 # T3（C）：GL 真机位级对拍 + 无饿死/无死锁 + grep 断言（推理路径无 make_current_on_thread）。
@@ -524,11 +524,11 @@ mylib_add_executable(
 # 补接线（同 test_async_inference）：AsyncParallelEngine 经 IInferenceEngine 触达
 # compute_context 符号面（GLEW + 全局存在性宏下 opengl/dx12 双补链）
 target_link_libraries(test_async_parallel PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_async_parallel PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 # 引擎工厂头按方案落在 src/AI/neural_network/inference/（内部头），测试需 src 根
@@ -548,11 +548,11 @@ mylib_add_executable(
 )
 # 补接线（同 test_inference）：V2 引擎经算子触达 compute_context 符号面
 target_link_libraries(test_parallel_inference PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_parallel_inference PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_include_directories(test_parallel_inference PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -574,11 +574,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_v2_dx12_parallel PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v2_dx12_parallel PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_include_directories(test_v2_dx12_parallel PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -599,11 +599,11 @@ mylib_add_executable(
 )
 # 补接线（同 test_operators）：算子 forward 经 compute_context 触达 GPU 符号面
 target_link_libraries(test_intra_op_parallel PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_intra_op_parallel PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_include_directories(test_intra_op_parallel PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -625,11 +625,11 @@ mylib_add_executable(
 )
 # 补接线（同 test_intra_op_parallel）：算子 forward 经 compute_context 触达 GPU 符号面
 target_link_libraries(test_intraop_scheduler PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_intraop_scheduler PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_include_directories(test_intraop_scheduler PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -652,19 +652,19 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test parser
 )
 target_link_libraries(bench_inference_v1v2 PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(bench_inference_v1v2 PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
         dxgi   # 打印适配器驱动版本（DXGI CheckInterfaceSupport）
     )
 endif()
 target_include_directories(bench_inference_v1v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # T4：V3 三臂（JSON/ONNX 前端 + 并行执行器）——只追加链接，不改既有 target 内容
 target_link_libraries(bench_inference_v1v2 PRIVATE
-    mylib_ai_neural_network_v3_executor
-    mylib_ai_neural_network_v3_frontend
+    dswy_ai_neural_network_v3_executor
+    dswy_ai_neural_network_v3_frontend
 )
 # 仓内真实模型路径定位（office 配对产物 / 官方直出 yolov8n.onnx，只读）
 target_compile_definitions(bench_inference_v1v2 PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -697,13 +697,13 @@ mylib_add_executable(
 )
 # 补接线：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号（同 test_operators）
 target_link_libraries(test_detect_head PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # 符号面补链（全局存在性宏口径，同 test_async_inference）：WHOLE_ARCHIVE opengl 的
 # ensure_backends_registered 引本构建全部后端 register_backend，WIN32 需 dx12 解析
 if(WIN32)
     target_link_libraries(test_detect_head PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_detect_head COMMAND test_detect_head)
@@ -718,12 +718,12 @@ mylib_add_executable(
 )
 # 补接线：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号（同 test_operators/test_trainer）
 target_link_libraries(test_checkpoint PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # RHI 全局存在性宏符号面补链（2026-10-10 口径，同文件 8 目标先例）：opengl 须配 dx12 否则 LNK2001
 if(WIN32)
     target_link_libraries(test_checkpoint PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_checkpoint COMMAND test_checkpoint)
@@ -740,12 +740,12 @@ mylib_add_executable(
 )
 # 补接线（同 test_checkpoint）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_onnx_format PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，同文件 test_checkpoint 先例）
     target_link_libraries(test_onnx_format PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_onnx_format COMMAND test_onnx_format)
@@ -763,12 +763,12 @@ mylib_add_executable(
 )
 # 补接线（同 test_onnx_format）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_onnx_standard_export PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，同文件 test_checkpoint 先例）
     target_link_libraries(test_onnx_standard_export PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 # 仓内样板路径定位（examples/…/yolov8n-office-old 配对产物与 tests/ai/demo/…/yolov8n.onnx 只读）
@@ -792,12 +792,12 @@ mylib_add_executable(
 )
 # 补接线（同 test_onnx_standard_export）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_ultralytics_recognizer PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，同文件 test_checkpoint 先例）
     target_link_libraries(test_ultralytics_recognizer PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 # 仓内样板路径定位（tests/ai/demo/…/yolov8n.onnx 与 examples/…/yolov8n-office-old 配对产物只读）
@@ -819,7 +819,7 @@ if(nlohmann_json_FOUND)
     )
 # 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(new_test_yolov8 PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
     target_link_libraries(new_test_yolov8 PRIVATE nlohmann_json::nlohmann_json)
     add_test(NAME new_test_yolov8 COMMAND new_test_yolov8)
@@ -836,7 +836,7 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_train PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_yolov8_train COMMAND test_yolov8_train)
 
@@ -857,12 +857,12 @@ if(nlohmann_json_FOUND)
     )
 # 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_config PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
     target_link_libraries(test_yolov8_config PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
     target_link_libraries(test_yolov8_config PRIVATE nlohmann_json::nlohmann_json)
@@ -884,14 +884,14 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_overfit_single_image PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # 符号面补链（全局存在性宏口径，同 test_operators/test_trainer 等先例）：
 # WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，WIN32 需 dx12 解析
 # register_backend，否则 LNK2001。此为存量链接缺口，非本轮 DSWY 改动引入。
 if(WIN32)
     target_link_libraries(test_overfit_single_image PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 set_target_properties(test_overfit_single_image PROPERTIES
@@ -915,11 +915,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_activation PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_activation PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_activation PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -934,11 +934,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_dx12_cbs_silu PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_dx12_cbs_silu PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_dx12_cbs_silu PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -953,11 +953,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_pooling PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_pooling PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_pooling PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -972,11 +972,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_pooling_general PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_pooling_general PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_pooling_general PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -991,11 +991,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_pooling_backward PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_pooling_backward PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_pooling_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1010,11 +1010,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_upsample PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_upsample PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_upsample PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1029,11 +1029,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_detect_head PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_detect_head PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_detect_head PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1048,11 +1048,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_dense PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_dense PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_dense PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1068,11 +1068,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test
 )
 target_link_libraries(test_conv_bn_silu_fusion PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_conv_bn_silu_fusion PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_conv_bn_silu_fusion COMMAND test_conv_bn_silu_fusion)
@@ -1086,11 +1086,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_batch_norm PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_batch_norm PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_batch_norm PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1105,11 +1105,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_batch_norm_inference PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_batch_norm_inference PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_batch_norm_inference PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1125,11 +1125,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_batch_norm_fp16 PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_batch_norm_fp16 PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_batch_norm_fp16 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1145,11 +1145,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_bn_batch_crosssample PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_bn_batch_crosssample PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_bn_batch_crosssample PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1164,11 +1164,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_conv2d PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_conv2d PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_conv2d PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1184,11 +1184,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_conv2d_gemm PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_conv2d_gemm PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_conv2d_gemm PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1203,11 +1203,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_conv2d_benchmark PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_conv2d_benchmark PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_conv2d_benchmark PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1223,13 +1223,13 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_e2e PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # RHI 全局存在性宏符号面补链（2026-10-10 口径，同 test_yolov8_config 等 8 目标先例）：
 # WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001 register_backend
 if(WIN32)
     target_link_libraries(test_yolov8_e2e PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 # 退出阶段间歇 AV 取证：生成 PDB 供 llvm-symbolizer 符号化崩溃帧（诊断用，可后续移除）
@@ -1246,7 +1246,7 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_real_train PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_yolov8_real_train COMMAND test_yolov8_real_train)
 
@@ -1261,12 +1261,12 @@ mylib_add_executable(
 # 补接线（R1 修复轮实测）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号，
 # 无此链接则 LNK2001×10（同 test_operators/test_trainer 既有补线）
 target_link_libraries(test_yolov8_batch_train PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10）：触达 backend_registry 须链全部已构建后端
     target_link_libraries(test_yolov8_batch_train PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_yolov8_batch_train COMMAND test_yolov8_batch_train)
@@ -1283,7 +1283,7 @@ mylib_add_executable(
 # 补接线（同 test_yolov8_batch_train/test_operators）：库内 GPU 专属 TU
 # （compute_context_vram）引 GLEW 符号，无此链接则 LNK2001
 target_link_libraries(test_batch4_operator_targeted PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_batch4_operator_targeted COMMAND test_batch4_operator_targeted)
 
@@ -1296,11 +1296,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test parser rhi
 )
 target_link_libraries(test_gpu_cpu_benchmark PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_cpu_benchmark PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_cpu_benchmark PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1323,11 +1323,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test parser rhi
 )
 target_link_libraries(test_gpu_cpu_benchmark_dx12 PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_cpu_benchmark_dx12 PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_cpu_benchmark_dx12 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1341,7 +1341,7 @@ set_tests_properties(test_gpu_cpu_benchmark_dx12 PROPERTIES
 # ------------------------------------------------------------------------------
 # 训练期显存水位+缓冲池统计逐 epoch 基线探针（GL/DX12 各 30 轮，[vram-baseline] 行）
 # 补链照抄 test_gpu_cpu_benchmark 条目（含其口径）：
-#   - 库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号 → WHOLE_ARCHIVE mylib_rhi_opengl
+#   - 库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号 → WHOLE_ARCHIVE dswy_rhi_opengl
 #   - RHI 全局存在性宏符号面补链（2026-10-10 口径，见 tests/rhi/CMakeLists.txt 注释段）：
 #     触达 backend_registry::instance()/create 的 TU 在 WIN32 须链全部已构建后端 → dx12
 # ------------------------------------------------------------------------------
@@ -1351,11 +1351,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test parser rhi
 )
 target_link_libraries(test_vram_pool_baseline PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_vram_pool_baseline PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_vram_pool_baseline PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1371,11 +1371,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test parser rhi
 )
 target_link_libraries(test_epoch_event_cost PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_epoch_event_cost PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_epoch_event_cost PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1431,11 +1431,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_batch_recording PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_batch_recording PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_batch_recording PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1450,11 +1450,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_training_e2e PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_training_e2e PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_training_e2e PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1489,11 +1489,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_concat_layout PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_concat_layout PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_concat_layout PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1508,11 +1508,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_channel_slice PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_channel_slice PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_channel_slice PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1527,11 +1527,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_elementwise_add PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_elementwise_add PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_elementwise_add PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1547,11 +1547,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_backward_tensor PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_backward_tensor PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_backward_tensor PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1567,11 +1567,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_c2f PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_c2f PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_c2f PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1587,11 +1587,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_sppf PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_sppf PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_sppf PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -1608,7 +1608,7 @@ mylib_add_executable(
 )
 target_compile_definitions(test_yolov8_clsneg_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(test_yolov8_clsneg_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_yolov8_clsneg_probe COMMAND test_yolov8_clsneg_probe)
 
@@ -1623,12 +1623,12 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_loss/test_dag_trainer）：库内 GPU 专属 TU 引 GLEW 符号
 target_link_libraries(test_batch_grad_scale PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
     target_link_libraries(test_batch_grad_scale PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_batch_grad_scale COMMAND test_batch_grad_scale)
@@ -1644,12 +1644,12 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_assign_state PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
     target_link_libraries(test_yolov8_assign_state PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_yolov8_assign_state COMMAND test_yolov8_assign_state)
@@ -1668,13 +1668,13 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_assign_state）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_soft_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # RHI 全局存在性宏符号面补链（2026-10-10 口径，同 test_yolov8_config 等先例）：
 # WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001 register_backend
 if(WIN32)
     target_link_libraries(test_yolov8_soft_probe PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_yolov8_soft_probe COMMAND test_yolov8_soft_probe)
@@ -1691,7 +1691,7 @@ mylib_add_executable(
 target_compile_definitions(test_yolov8_multivis_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_clsneg_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_multivis_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_yolov8_multivis_probe COMMAND test_yolov8_multivis_probe)
 
@@ -1707,7 +1707,7 @@ mylib_add_executable(
 target_compile_definitions(test_yolov8_gen_gap_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_multivis_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_gen_gap_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_yolov8_gen_gap_probe COMMAND test_yolov8_gen_gap_probe)
 
@@ -1724,7 +1724,7 @@ mylib_add_executable(
 target_compile_definitions(test_yolov8_falloff_ablation PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_falloff_ablation PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_yolov8_falloff_ablation COMMAND test_yolov8_falloff_ablation)
 
@@ -1741,7 +1741,7 @@ mylib_add_executable(
 target_compile_definitions(test_yolov8_lr_ablation PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_lr_ablation PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_yolov8_lr_ablation COMMAND test_yolov8_lr_ablation)
 
@@ -1759,7 +1759,7 @@ mylib_add_executable(
 target_compile_definitions(test_yolov8_collapse_window_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_collapse_window_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_yolov8_collapse_window_probe COMMAND test_yolov8_collapse_window_probe)
 
@@ -1777,18 +1777,18 @@ mylib_add_executable(
 target_compile_definitions(test_yolov8_train_side_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_train_side_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # C11 续作补链（T1 实现轮）：工作区并行 rhi 改动后 rhi_opengl 注册 TU 引
 # rhi::directx12::register_backend，本目标缺 dx12 符号面无法链接——按本文件
 # test_postprocess_decode 同配方补 WIN32 dx12 + vulkan 补链，仅修链接不改测试语义
 if(WIN32)
     target_link_libraries(test_yolov8_train_side_probe PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_yolov8_train_side_probe PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_yolov8_train_side_probe PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_yolov8_train_side_probe COMMAND test_yolov8_train_side_probe)
 
@@ -1805,17 +1805,17 @@ mylib_add_executable(
 )
 target_compile_definitions(test_vis_per_sample_dump PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_postprocess_decode 配方）：WHOLE_ARCHIVE opengl/dx12 符号面
-# + if(TARGET mylib_rhi_vulkan) 补链
+# + if(TARGET dswy_rhi_vulkan) 补链
 target_link_libraries(test_vis_per_sample_dump PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_vis_per_sample_dump PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_vis_per_sample_dump PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_vis_per_sample_dump PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_vis_per_sample_dump COMMAND test_vis_per_sample_dump)
 set_tests_properties(test_vis_per_sample_dump PROPERTIES TIMEOUT 300)
@@ -1833,7 +1833,7 @@ mylib_add_executable(
 target_compile_definitions(test_yolov8_t_monitor_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_t_monitor_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_yolov8_t_monitor_probe COMMAND test_yolov8_t_monitor_probe)
 
@@ -1851,12 +1851,12 @@ mylib_add_executable(
 target_compile_definitions(test_yolov8_wgeo_monitor_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_wgeo_monitor_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # device=RHI/DX12 复现关键：须链 DX12 后端（同 test_yolov8_train_attrib_probe 写法）
     target_link_libraries(test_yolov8_wgeo_monitor_probe PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_yolov8_wgeo_monitor_probe COMMAND test_yolov8_wgeo_monitor_probe)
@@ -1875,7 +1875,7 @@ mylib_add_executable(
 target_compile_definitions(test_yolov8_cls_decouple_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_t_monitor_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_cls_decouple_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_yolov8_cls_decouple_probe COMMAND test_yolov8_cls_decouple_probe)
 
@@ -1893,7 +1893,7 @@ mylib_add_executable(
 target_compile_definitions(test_yolov8_pos_denom_fix_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_cls_decouple_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_pos_denom_fix_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 add_test(NAME test_yolov8_pos_denom_fix_probe COMMAND test_yolov8_pos_denom_fix_probe)
 
@@ -1911,12 +1911,12 @@ mylib_add_executable(
 target_compile_definitions(test_yolov8_train_eval_diff_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_train_eval_diff_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # RHI 全局存在性宏符号面补链（2026-10-10 口径）：opengl 须配 dx12 否则 LNK2001 register_backend
 if(WIN32)
     target_link_libraries(test_yolov8_train_eval_diff_probe PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_yolov8_train_eval_diff_probe COMMAND test_yolov8_train_eval_diff_probe)
@@ -1932,12 +1932,12 @@ mylib_add_executable(
 )
 # 补接线（同 test_operators/test_trainer）：库内 GPU 专属 TU 引 GLEW 符号
 target_link_libraries(test_batch_visualizer PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # 补接线（同 test_v3_batch_preview）：opengl/vulkan 后端注册符号引 DX12 register_backend
 if(WIN32)
     target_link_libraries(test_batch_visualizer PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_batch_visualizer COMMAND test_batch_visualizer)
@@ -1955,12 +1955,12 @@ mylib_add_executable(
 target_compile_definitions(test_yolov8_train_attrib_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_train_attrib_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # device=RHI/DX12 复现关键：须链 DX12 后端（同 test_conv_bn_silu_fusion 写法）
     target_link_libraries(test_yolov8_train_attrib_probe PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_yolov8_train_attrib_probe COMMAND test_yolov8_train_attrib_probe)
@@ -1979,12 +1979,12 @@ mylib_add_executable(
 target_compile_definitions(test_assigner_multigt_dose PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_cqglw_taa_targeted）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_assigner_multigt_dose PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
     target_link_libraries(test_assigner_multigt_dose PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_assigner_multigt_dose COMMAND test_assigner_multigt_dose)
@@ -2002,13 +2002,13 @@ mylib_add_executable(
 )
 # 补接线（同 test_yolov8_loss_targeted）：库内 GPU 专属 TU 引 GLEW 符号
 target_link_libraries(test_yolov8_loss_multigt_dose PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # RHI 全局存在性宏符号面补链（2026-10-10 口径，同 test_yolov8_config 等先例）：
 # WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001 register_backend
 if(WIN32)
     target_link_libraries(test_yolov8_loss_multigt_dose PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_yolov8_loss_multigt_dose COMMAND test_yolov8_loss_multigt_dose)
@@ -2027,13 +2027,13 @@ mylib_add_executable(
 )
 # 补接线（同 test_cqglw_taa_targeted）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_cqglw_taa_cand_pool_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10）：触达 backend_registry::instance()
     # 的目标须链本构建全部已构建后端，否则 LNK2001 register_backend
     target_link_libraries(test_cqglw_taa_cand_pool_probe PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_cqglw_taa_cand_pool_probe COMMAND test_cqglw_taa_cand_pool_probe)
@@ -2052,13 +2052,13 @@ mylib_add_executable(
 )
 # 补接线（同 test_cqglw_taa_targeted）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_cqglw_taa_size_select_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10）：触达 backend_registry::instance()
     # 的目标须链本构建全部已构建后端，否则 LNK2001 register_backend
     target_link_libraries(test_cqglw_taa_size_select_probe PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_cqglw_taa_size_select_probe COMMAND test_cqglw_taa_size_select_probe)
@@ -2076,12 +2076,12 @@ mylib_add_executable(
 )
 # 补接线（同 test_cqglw_taa_targeted）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_fp16_convert PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
     target_link_libraries(test_fp16_convert PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_fp16_convert COMMAND test_fp16_convert)
@@ -2114,12 +2114,12 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_fp16_ops PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
     target_link_libraries(test_fp16_ops PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_fp16_ops PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -2144,12 +2144,12 @@ target_compile_definitions(test_fp16_lowconf_realdataset PRIVATE
 )
 # 补接线（同 test_fp16_ops）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_fp16_lowconf_realdataset PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
     target_link_libraries(test_fp16_lowconf_realdataset PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_fp16_lowconf_realdataset COMMAND test_fp16_lowconf_realdataset)
@@ -2175,12 +2175,12 @@ target_compile_definitions(test_yolov8_fp16_e2e PRIVATE
 # 补接线（同 test_fp16_ops/test_fp16_lowconf_realdataset）：库内 GPU 专属 TU
 # （compute_context_vram）引 GLEW 符号
 target_link_libraries(test_yolov8_fp16_e2e PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists.txt 注释段）
     target_link_libraries(test_yolov8_fp16_e2e PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_yolov8_fp16_e2e COMMAND test_yolov8_fp16_e2e)
@@ -2204,12 +2204,12 @@ target_compile_definitions(test_fp16_perf_ab PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 target_link_libraries(test_fp16_perf_ab PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists.txt 注释段）
     target_link_libraries(test_fp16_perf_ab PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_fp16_perf_ab COMMAND test_fp16_perf_ab)
@@ -2242,11 +2242,11 @@ add_test(NAME test_tensor_add_inplace COMMAND test_tensor_add_inplace)
 # 补接线（tensor_router → compute_context 链触达 GLEW/RHI 符号）：同
 # test_dag_trainer 口径——WHOLE_ARCHIVE opengl + WIN32 dx12 符号面补链
 target_link_libraries(test_tensor_add_inplace PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_tensor_add_inplace PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 
@@ -2266,12 +2266,12 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test
 )
 target_link_libraries(test_conv2d_half_cache PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     # 符号面补链口径（RHI 全局存在性宏，见 tests/rhi/CMakeLists 注释段）
     target_link_libraries(test_conv2d_half_cache PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_conv2d_half_cache COMMAND test_conv2d_half_cache)
@@ -2309,11 +2309,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test parser
 )
 target_link_libraries(test_batch_prefetch PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_batch_prefetch PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_batch_prefetch COMMAND test_batch_prefetch)
@@ -2337,11 +2337,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test parser
 )
 target_link_libraries(test_taa_pipeline PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_taa_pipeline PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_taa_pipeline COMMAND test_taa_pipeline)
@@ -2391,11 +2391,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_compile_passes PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_compile_passes PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_compile_passes COMMAND test_compile_passes)
@@ -2407,11 +2407,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_plan_repro PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_plan_repro PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 # 跨进程 plan_hash 取证：用例以本 exe 自身派生子进程（--emit-plan-hash）
@@ -2427,11 +2427,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_interpreter_vs_v1 PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_interpreter_vs_v1 PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 # office 配对资产（config + onnx）路径定位（只读；res/ 被 .gitignore 忽略）
@@ -2456,11 +2456,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_frontend_json PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_frontend_json PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_definitions(test_frontend_json PRIVATE
@@ -2478,11 +2478,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_frontend_onnx_parity PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_frontend_onnx_parity PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 # 官方 ONNX + 手写 JSON + 老融合 ONNX 三资产（只读；res/ 被 .gitignore 忽略）
@@ -2502,11 +2502,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_frontend_onnx_failures PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_frontend_onnx_failures PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_definitions(test_frontend_onnx_failures PRIVATE
@@ -2526,11 +2526,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_executor_parity PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_executor_parity PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_definitions(test_executor_parity PRIVATE
@@ -2549,11 +2549,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_executor_stress PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_executor_stress PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_executor_stress COMMAND test_executor_stress)
@@ -2566,11 +2566,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_executor_delivery_stats PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_executor_delivery_stats PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_executor_delivery_stats COMMAND test_executor_delivery_stats)
@@ -2582,16 +2582,16 @@ set_tests_properties(test_executor_delivery_stats PROPERTIES TIMEOUT 300)
 # 背景：include/rhi/force_register_all.h 在 MYLIB_RHI_HAS_VULKAN 下新增
 # `vulkan::register_backend()` 引用，顶层 CMakeLists 已全局定义该宏。凡触达
 # backend_registry::instance()/force_register_all 且已链 rhi 后端库的目标，会由
-# mylib_rhi_opengl / mylib_rhi_dx12 的注册 TU 引入 `rhi::vulkan::register_backend`
-# 符号 ⇒ 未补链 mylib_rhi_vulkan 的目标 LNK2001。tests/rhi 已按 `if(TARGET
-# mylib_rhi_vulkan)` 补链；本目录同款补链，**只对实际链了 rhi 后端库的目标生效**
+# dswy_rhi_opengl / dswy_rhi_dx12 的注册 TU 引入 `rhi::vulkan::register_backend`
+# 符号 ⇒ 未补链 dswy_rhi_vulkan 的目标 LNK2001。tests/rhi 已按 `if(TARGET
+# dswy_rhi_vulkan)` 补链；本目录同款补链，**只对实际链了 rhi 后端库的目标生效**
 # （保持纯追加、可重复执行：每个 CONFIGURE 只跑一次本段，不会重复追加）。
-if(TARGET mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
     get_property(_ai_nn_local_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
     foreach(_ai_nn_t IN LISTS _ai_nn_local_targets)
         get_target_property(_ai_nn_libs ${_ai_nn_t} LINK_LIBRARIES)
-        if(_ai_nn_libs AND _ai_nn_libs MATCHES "mylib_rhi")
-            target_link_libraries(${_ai_nn_t} PRIVATE mylib_rhi_vulkan)
+        if(_ai_nn_libs AND _ai_nn_libs MATCHES "dswy_rhi")
+            target_link_libraries(${_ai_nn_t} PRIVATE dswy_rhi_vulkan)
         endif()
     endforeach()
 endif()
@@ -2607,15 +2607,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_multitask_head_spec PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_multitask_head_spec PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_multitask_head_spec PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_multitask_head_spec PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_multitask_head_spec COMMAND test_multitask_head_spec)
 set_tests_properties(test_multitask_head_spec PROPERTIES TIMEOUT 300)
@@ -2626,15 +2626,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_frontend_onnx_matcher PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_frontend_onnx_matcher PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_frontend_onnx_matcher PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_frontend_onnx_matcher PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_frontend_onnx_matcher PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -2651,15 +2651,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_onnx_roundtrip PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_onnx_roundtrip PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_onnx_roundtrip PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_onnx_roundtrip PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_onnx_roundtrip COMMAND test_onnx_roundtrip)
 set_tests_properties(test_onnx_roundtrip PROPERTIES TIMEOUT 300)
@@ -2667,7 +2667,7 @@ set_tests_properties(test_onnx_roundtrip PROPERTIES TIMEOUT 300)
 # ==============================================================================
 # V3 T6：后处理注册化 + 无状态七步管线（只追加，不改既有 target）
 # 配方沿用 T2/T3/T5：v3 processors 库 + v3 库 + ai_neural_network（含 GPU TU）⇒
-# 补 WHOLE_ARCHIVE opengl/dx12 符号面 + if(TARGET mylib_rhi_vulkan) 补链。
+# 补 WHOLE_ARCHIVE opengl/dx12 符号面 + if(TARGET dswy_rhi_vulkan) 补链。
 # ==============================================================================
 mylib_add_executable(
     NAME test_postprocess_decode
@@ -2675,15 +2675,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_processors ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_postprocess_decode PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_postprocess_decode PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_postprocess_decode PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_postprocess_decode PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_postprocess_decode COMMAND test_postprocess_decode)
 set_tests_properties(test_postprocess_decode PROPERTIES TIMEOUT 300)
@@ -2694,15 +2694,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_processors ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_postprocess_safety PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_postprocess_safety PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_postprocess_safety PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_postprocess_safety PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_postprocess_safety COMMAND test_postprocess_safety)
 set_tests_properties(test_postprocess_safety PROPERTIES TIMEOUT 300)
@@ -2713,15 +2713,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_processors ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_postprocess_veto PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_postprocess_veto PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_postprocess_veto PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_postprocess_veto PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_postprocess_veto COMMAND test_postprocess_veto)
 set_tests_properties(test_postprocess_veto PROPERTIES TIMEOUT 300)
@@ -2729,7 +2729,7 @@ set_tests_properties(test_postprocess_veto PROPERTIES TIMEOUT 300)
 # ==============================================================================
 # V3 T6 第二阶段：时序状态处理器（per-stream 状态 / 生命周期 / 并发契约）—— 只追加
 # 配方照抄上面 T6 第一阶段三个块：v3 processors 库 + v3 库 + ai_neural_network ⇒
-# 补 WHOLE_ARCHIVE opengl/dx12 符号面 + if(TARGET mylib_rhi_vulkan) 补链。
+# 补 WHOLE_ARCHIVE opengl/dx12 符号面 + if(TARGET dswy_rhi_vulkan) 补链。
 # ==============================================================================
 mylib_add_executable(
     NAME test_postprocess_temporal
@@ -2737,21 +2737,21 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_processors ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_postprocess_temporal PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_postprocess_temporal PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_postprocess_temporal PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_postprocess_temporal PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_postprocess_temporal COMMAND test_postprocess_temporal)
 set_tests_properties(test_postprocess_temporal PROPERTIES TIMEOUT 300)# ==============================================================================
 # V3 T7：训练计划 + 多输出损失编排 + CPU 收敛用例（末尾纯追加）
 # 配方照抄既有 v3 块：v3 train 库 + v3 库 + ai_neural_network ⇒ 补 WHOLE_ARCHIVE
-# opengl/dx12 符号面 + if(TARGET mylib_rhi_vulkan) 补链 + add_test + TIMEOUT。
+# opengl/dx12 符号面 + if(TARGET dswy_rhi_vulkan) 补链 + add_test + TIMEOUT。
 # ==============================================================================
 mylib_add_executable(
     NAME test_train_plan
@@ -2759,22 +2759,22 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_train_plan PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_train_plan PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_train_plan PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_train_plan PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_train_plan COMMAND test_train_plan)
 set_tests_properties(test_train_plan PROPERTIES TIMEOUT 300)
 # ==============================================================================
 # V3 T8：数据层用例（解析/schema 校验 + 点级几何 + mask + 合成生成器）—— 末尾纯追加
 # 配方照抄既有 v3 块：数据层库 + v3 库 + ai_neural_network ⇒ 补 WHOLE_ARCHIVE
-# opengl/dx12 符号面 + if(TARGET mylib_rhi_vulkan) 补链 + add_test + TIMEOUT。
+# opengl/dx12 符号面 + if(TARGET dswy_rhi_vulkan) 补链 + add_test + TIMEOUT。
 # ==============================================================================
 mylib_add_executable(
     NAME test_data_parse
@@ -2783,15 +2783,15 @@ mylib_add_executable(
             ai_neural_network debug_test
 )
 target_link_libraries(test_data_parse PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_data_parse PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_data_parse PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_data_parse PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_data_parse COMMAND test_data_parse)
 set_tests_properties(test_data_parse PROPERTIES TIMEOUT 300)
@@ -2802,15 +2802,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_data ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_data_geometry PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_data_geometry PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_data_geometry PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_data_geometry PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_data_geometry COMMAND test_data_geometry)
 set_tests_properties(test_data_geometry PROPERTIES TIMEOUT 300)
@@ -2824,15 +2824,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_fusion_weights PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_fusion_weights PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_fusion_weights PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_fusion_weights PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_fusion_weights COMMAND test_fusion_weights)
 set_tests_properties(test_fusion_weights PROPERTIES TIMEOUT 300)
@@ -2852,7 +2852,7 @@ set_tests_properties(test_target_adapter PROPERTIES TIMEOUT 300)
 # ==============================================================================
 # V3 T9 主轮：算子对拍框架（parity）——注册算子全覆盖 + 位级门 + 统一报告。
 # 末尾纯追加，配方照抄既有 v3 测试块（DEPENDS + WHOLE_ARCHIVE opengl + WIN32 dx12
-# + if(TARGET mylib_rhi_vulkan) 补链 + add_test + TIMEOUT）。
+# + if(TARGET dswy_rhi_vulkan) 补链 + add_test + TIMEOUT）。
 # ==============================================================================
 mylib_add_executable(
     NAME test_op_parity_operators
@@ -2860,15 +2860,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_op_parity_operators PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_op_parity_operators PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_op_parity_operators PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_op_parity_operators PRIVATE dswy_rhi_vulkan)
 endif()
 # office 资产（inline_intraop 诊断档只读；缺失时该档自行跳过）
 target_compile_definitions(test_op_parity_operators PRIVATE
@@ -2884,15 +2884,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_executor ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_op_parity_fusion PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_op_parity_fusion PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_op_parity_fusion PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_op_parity_fusion PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_op_parity_fusion PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -2907,7 +2907,7 @@ set_tests_properties(test_op_parity_fusion PROPERTIES
 # ==============================================================================
 # V3 T12 收口前置：多任务模型 → 单 ONNX + 外部可解析（复合算子自定义域 + 标注协议）
 # 末尾纯追加，配方照抄既有 v3 块（DEPENDS + WHOLE_ARCHIVE opengl + WIN32 dx12
-# + if(TARGET mylib_rhi_vulkan) 补链 + SOURCE_DIR + add_test + TIMEOUT + SKIP 77）。
+# + if(TARGET dswy_rhi_vulkan) 补链 + SOURCE_DIR + add_test + TIMEOUT + SKIP 77）。
 # ==============================================================================
 mylib_add_executable(
     NAME test_onnx_export_multitask
@@ -2915,15 +2915,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3_processors ai_neural_network_v3 ai_neural_network parser debug_test
 )
 target_link_libraries(test_onnx_export_multitask PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_onnx_export_multitask PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_onnx_export_multitask PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_onnx_export_multitask PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_onnx_export_multitask PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -2960,7 +2960,7 @@ add_subdirectory(v3/probe)
 #       build\tests\Release\neural_network\test_v3_acceptance.exe --multitask --frames 3
 #       build\tests\Release\neural_network\test_v3_acceptance.exe --device dx12 [--fp16]
 #   - 链接配方照抄 v3/probe 的 t10_3_gpu_exec 块（DEPENDS + WHOLE_ARCHIVE opengl +
-#     WIN32 dx12 + if(TARGET mylib_rhi_vulkan) + SOURCE_DIR + MSVC /bigobj）。
+#     WIN32 dx12 + if(TARGET dswy_rhi_vulkan) + SOURCE_DIR + MSVC /bigobj）。
 # ==============================================================================
 mylib_add_executable(
     NAME test_v3_acceptance
@@ -2972,15 +2972,15 @@ mylib_add_executable(
 set_target_properties(test_v3_acceptance PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 target_link_libraries(test_v3_acceptance PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_acceptance PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_acceptance PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_acceptance PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_v3_acceptance PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -3006,11 +3006,11 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_backward_routing PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_backward_routing PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_backward_routing PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -3019,7 +3019,7 @@ add_test(NAME test_gpu_backward_routing COMMAND test_gpu_backward_routing)
 # ==============================================================================
 # V3 T10.4 第 2 部分：每算子 GPU 对拍 + fp16 双轨 + 回退三条遗留 + dense 反向长期回归
 # （末尾纯追加；配方照邻近 test_op_parity_operators / t10_3_gpu_exec：
-#  DEPENDS + WHOLE_ARCHIVE opengl + WIN32 dx12 + if(TARGET mylib_rhi_vulkan) +
+#  DEPENDS + WHOLE_ARCHIVE opengl + WIN32 dx12 + if(TARGET dswy_rhi_vulkan) +
 #  SOURCE_DIR + /bigobj + add_test + SKIP_RETURN_CODE 77。）
 #
 # 方案：docs/compose/plans/2026-11-18-t10-dx12-gpu-execplan.md §1 G2 / §6 T10.4；
@@ -3033,15 +3033,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_gpu_parity_ops PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_parity_ops PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_gpu_parity_ops PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_gpu_parity_ops PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_gpu_parity_ops PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -3064,15 +3064,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_gpu_parity_fp16 PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_parity_fp16 PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_gpu_parity_fp16 PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_gpu_parity_fp16 PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_gpu_parity_fp16 PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -3095,15 +3095,15 @@ mylib_add_executable(
             ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_gpu_parity_fallback PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_parity_fallback PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_gpu_parity_fallback PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_gpu_parity_fallback PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_gpu_parity_fallback PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -3128,15 +3128,15 @@ mylib_add_executable(
             ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_gpu_net_fusion_parity PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_net_fusion_parity PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_gpu_net_fusion_parity PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_gpu_net_fusion_parity PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_gpu_net_fusion_parity PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -3159,15 +3159,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test rhi
 )
 target_link_libraries(test_gpu_dense_backward_dx12 PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_dense_backward_dx12 PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_gpu_dense_backward_dx12 PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_gpu_dense_backward_dx12 PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_gpu_dense_backward_dx12 PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -3185,12 +3185,12 @@ set_tests_properties(test_gpu_dense_backward_dx12 PROPERTIES
 # WHOLE_ARCHIVE opengl/dx12 符号面（缺它 LNK2001），并按本目录既有习惯补
 # Vulkan（若目标存在）。
 # 开关是编译期宏 MYLIB_V3_PROFILE（缺省 `_DEBUG ? 1 : 0`：Debug 构型开、Release
-# 构型关；定义点在 include/mylib/debug_profile.h，profile_switch.h 只剩兼容 include）：
+# 构型关；定义点在 include/debug/debug_config.hpp，profile_switch.h 只剩兼容 include）：
 # **本 target 不加任何 COMPILE_DEFS**，因此本用例按构型走缺省分支 —— Release 缺省关
 # （位级门 + 输出指纹），Debug 缺省开（逐算子行 / 并发度 / CSV-JSON 交叉校验）；
 # 用例内 `#if MYLIB_V3_PROFILE` 两态分支兜底，两种缺省构型下都能编译并通过。
 # 把该宏显式改成 0/1 重建可强制切换。
-# nlohmann_json 由执行器库 PUBLIC 传递（mylib_ai_neural_network_v3_executor 已链）。
+# nlohmann_json 由执行器库 PUBLIC 传递（dswy_ai_neural_network_v3_executor 已链）。
 # ==============================================================================
 mylib_add_executable(
     NAME test_v3_profile_layer
@@ -3198,15 +3198,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_v3_profile_layer PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_profile_layer PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_profile_layer PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_profile_layer PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_v3_profile_layer COMMAND test_v3_profile_layer)
 # 2 帧 @96×16ch（conv 32×88×88×144）+ 调试层：几秒级；留足余量
@@ -3231,15 +3231,15 @@ mylib_add_executable(
             debug_test
 )
 target_link_libraries(test_pose_e2e PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_pose_e2e PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_pose_e2e PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_pose_e2e PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_pose_e2e PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -3263,7 +3263,7 @@ set_tests_properties(test_pose_e2e PROPERTIES
 #
 # 覆盖 office@640 的 37 个节点真实形状；两臂：direct（算子本体，调试层无插桩点）
 # 与 session（经 v3 执行器跑单节点计划，调试层只在这里有插桩点）。
-# 调试层是编译期宏（定义点在 include/mylib/debug_profile.h）⇒ 开态/关态是两次
+# 调试层是编译期宏（定义点在 include/debug/debug_config.hpp）⇒ 开态/关态是两次
 # 构建、两个 exe；同一 exe 连跑 3 次取散度验证复现性。
 #
 # 本目标不设 SKIP_RETURN_CODE：不依赖 res/ 下的外部资产（形状与权重都在源码内），
@@ -3276,18 +3276,18 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_executor ai_neural_network debug_test
 )
 target_link_libraries(bench_cpu_operator_microbench PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # 补接线（同 bench_inference_v1v2 / test_v3_profile_layer）：算子 forward 经
 # compute_context 触达 GPU 符号面；WHOLE_ARCHIVE opengl 的 ensure_backends_registered
 # 引本构建全部后端 register_backend，WIN32 需 dx12 才能解析。
 if(WIN32)
     target_link_libraries(bench_cpu_operator_microbench PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(bench_cpu_operator_microbench PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(bench_cpu_operator_microbench PRIVATE dswy_rhi_vulkan)
 endif()
 # 13 轮 x 37 节点 x 2 臂 + 各 3 次预热：本机十几秒级（c2f 是唯一的百毫秒级算子），
 # 留足余量给慢机与开态构建（开态每次取样多两条 steady_clock 与采样本体）。
@@ -3298,7 +3298,7 @@ set_tests_properties(bench_cpu_operator_microbench PROPERTIES TIMEOUT 900)
 # V3 T1：训练执行体 TrainSession（driver/pool 两层前向 + plan 反向序）—— 末尾纯追加
 # 配方照抄 test_train_plan：v3 train 库（TrainSession 在 AI_NN_V3_TRAIN_SOURCES）+
 # v3 库 + ai_neural_network ⇒ 补 WHOLE_ARCHIVE opengl/dx12 符号面 +
-# if(TARGET mylib_rhi_vulkan) 补链 + add_test + TIMEOUT。
+# if(TARGET dswy_rhi_vulkan) 补链 + add_test + TIMEOUT。
 # ==============================================================================
 mylib_add_executable(
     NAME test_train_session
@@ -3306,15 +3306,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_train_session PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_train_session PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_train_session PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_train_session PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_train_session COMMAND test_train_session)
 set_tests_properties(test_train_session PROPERTIES TIMEOUT 300)
@@ -3322,7 +3322,7 @@ set_tests_properties(test_train_session PROPERTIES TIMEOUT 300)
 # V3 T2：v1 语义桥（Yolov8Loss + CQGLW-TAA + batch 分母两遍协议）—— 末尾纯追加
 # 配方照抄 test_train_plan/test_train_session 块：v3 train 库 + v3 库 +
 # ai_neural_network（v1 损失注册表）⇒ 补 WHOLE_ARCHIVE opengl/dx12 符号面 +
-# if(TARGET mylib_rhi_vulkan) 补链 + add_test + TIMEOUT；真实 det 图用例需要
+# if(TARGET dswy_rhi_vulkan) 补链 + add_test + TIMEOUT；真实 det 图用例需要
 # SOURCE_DIR 定位 examples/model/res 下的数据集。
 # ==============================================================================
 mylib_add_executable(
@@ -3332,15 +3332,15 @@ mylib_add_executable(
 )
 target_compile_definitions(test_train_loss_bridge PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(test_train_loss_bridge PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_train_loss_bridge PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_train_loss_bridge PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_train_loss_bridge PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_train_loss_bridge COMMAND test_train_loss_bridge)
 # 真实 det 标注资产缺失统一跳过语义（见 ../asset_skip.h）：main 返回 77 ⇒ CTest 记
@@ -3351,7 +3351,7 @@ set_tests_properties(test_train_loss_bridge PROPERTIES TIMEOUT 300 SKIP_RETURN_C
 # V3 T3：生产训练器（配置→IR→train 计划→TrainSession+LossBridge 编排；epoch/batch/
 # LR/验证/检查点）—— 末尾纯追加。配方照抄 test_train_loss_bridge 块：v3 train 库 +
 # v3 库 + ai_neural_network（v1 损失/优化器/调度器/DataLoader）⇒ 补 WHOLE_ARCHIVE
-# opengl/dx12 符号面 + if(TARGET mylib_rhi_vulkan) 补链 + add_test + TIMEOUT +
+# opengl/dx12 符号面 + if(TARGET dswy_rhi_vulkan) 补链 + add_test + TIMEOUT +
 # SKIP_RETURN_CODE 77（真实 det 数据集资产缺失时统一跳过语义）。
 # ==============================================================================
 mylib_add_executable(
@@ -3361,15 +3361,15 @@ mylib_add_executable(
 )
 target_compile_definitions(test_v3_trainer PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(test_v3_trainer PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_trainer PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_trainer PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_trainer PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_v3_trainer COMMAND test_v3_trainer)
 set_tests_properties(test_v3_trainer PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
@@ -3386,15 +3386,15 @@ mylib_add_executable(
             ai_neural_network debug_test
 )
 target_link_libraries(test_trainer_onnx_export PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_trainer_onnx_export PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_trainer_onnx_export PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_trainer_onnx_export PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_trainer_onnx_export COMMAND test_trainer_onnx_export)
 set_tests_properties(test_trainer_onnx_export PROPERTIES TIMEOUT 300)
@@ -3435,15 +3435,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_v3_train_profile PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_train_profile PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_train_profile PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_train_profile PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_v3_train_profile COMMAND test_v3_train_profile)
 set_tests_properties(test_v3_train_profile PROPERTIES TIMEOUT 300)
@@ -3454,15 +3454,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_v3_train_profile_off PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_train_profile_off PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_train_profile_off PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_train_profile_off PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_v3_train_profile_off COMMAND test_v3_train_profile_off)
 set_tests_properties(test_v3_train_profile_off PROPERTIES TIMEOUT 300)
@@ -3482,15 +3482,15 @@ mylib_add_executable(
             ai_neural_network
 )
 target_link_libraries(bench_train_baseline PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(bench_train_baseline PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(bench_train_baseline PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(bench_train_baseline PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME bench_train_baseline COMMAND bench_train_baseline)
 set_tests_properties(bench_train_baseline PROPERTIES TIMEOUT 60)
@@ -3498,7 +3498,7 @@ set_tests_properties(bench_train_baseline PROPERTIES TIMEOUT 60)
 # ==============================================================================
 # V3 T8 一期：训练执行体的计算设备路由（DX12）—— 末尾纯追加
 # 配方照抄 test_train_session 块：v3 train 库 + v3 库 + ai_neural_network ⇒ 补
-# WHOLE_ARCHIVE opengl/dx12 符号面 + if(TARGET mylib_rhi_vulkan) 补链 + add_test + TIMEOUT。
+# WHOLE_ARCHIVE opengl/dx12 符号面 + if(TARGET dswy_rhi_vulkan) 补链 + add_test + TIMEOUT。
 # 用例在无 DX12 设备时跳过设备相关两例（打印 skip 行），CPU 缺省用例恒跑。
 # ==============================================================================
 mylib_add_executable(
@@ -3507,15 +3507,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_v3_train_gpu PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_train_gpu PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_train_gpu PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_train_gpu PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_v3_train_gpu COMMAND test_v3_train_gpu)
 set_tests_properties(test_v3_train_gpu PROPERTIES TIMEOUT 600)
@@ -3531,15 +3531,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_v3_train_batch PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_train_batch PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_train_batch PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_train_batch PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_v3_train_batch COMMAND test_v3_train_batch)
 set_tests_properties(test_v3_train_batch PROPERTIES TIMEOUT 600)
@@ -3559,15 +3559,15 @@ mylib_add_executable(
             ai_neural_network_v3_processors ai_neural_network debug_test
 )
 target_link_libraries(test_v3_save_artifacts PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_save_artifacts PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_save_artifacts PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_save_artifacts PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_v3_save_artifacts COMMAND test_v3_save_artifacts)
 set_tests_properties(test_v3_save_artifacts PROPERTIES TIMEOUT 300)
@@ -3585,15 +3585,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_v3_batch_parity PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_batch_parity PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_batch_parity PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_batch_parity PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_v3_batch_parity COMMAND test_v3_batch_parity)
 set_tests_properties(test_v3_batch_parity PROPERTIES TIMEOUT 600)
@@ -3610,15 +3610,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_v3_batch_preview PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_batch_preview PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_batch_preview PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_batch_preview PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_v3_batch_preview PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_v3_batch_preview COMMAND test_v3_batch_preview)
@@ -3636,15 +3636,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_v3_train_cmd_epilogue PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_train_cmd_epilogue PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_train_cmd_epilogue PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_train_cmd_epilogue PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_v3_train_cmd_epilogue COMMAND test_v3_train_cmd_epilogue)
 set_tests_properties(test_v3_train_cmd_epilogue PROPERTIES TIMEOUT 600)
@@ -3660,15 +3660,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network
 )
 target_link_libraries(bench_train_perf PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(bench_train_perf PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(bench_train_perf PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(bench_train_perf PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME bench_train_perf COMMAND bench_train_perf)
 set_tests_properties(bench_train_perf PROPERTIES TIMEOUT 60)
@@ -3685,15 +3685,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_validation_metrics PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_validation_metrics PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_validation_metrics PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_validation_metrics PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_validation_metrics COMMAND test_validation_metrics)
 set_tests_properties(test_validation_metrics PROPERTIES TIMEOUT 300)
@@ -3710,15 +3710,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
 )
 target_link_libraries(test_v3_train_fp16 PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_train_fp16 PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_train_fp16 PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_train_fp16 PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_v3_train_fp16 COMMAND test_v3_train_fp16)
 set_tests_properties(test_v3_train_fp16 PROPERTIES TIMEOUT 600)
@@ -3736,11 +3736,11 @@ if(nlohmann_json_FOUND)
         DEPENDS ai_neural_network debug_test
     )
     target_link_libraries(test_pose_config PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
     )
     if(WIN32)
         target_link_libraries(test_pose_config PRIVATE
-            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
         )
     endif()
     target_link_libraries(test_pose_config PRIVATE nlohmann_json::nlohmann_json)
@@ -3765,15 +3765,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network parser debug_test
 )
 target_link_libraries(test_v3_pose_train PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_v3_pose_train PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_v3_pose_train PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_v3_pose_train PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_v3_pose_train PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_v3_pose_train COMMAND test_v3_pose_train)
@@ -3788,15 +3788,15 @@ mylib_add_executable(
     DEPENDS ai_neural_network debug_test
 )
 target_link_libraries(test_pose_head_train PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_pose_head_train PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_pose_head_train PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_pose_head_train PRIVATE dswy_rhi_vulkan)
 endif()
 add_test(NAME test_pose_head_train COMMAND test_pose_head_train)
 set_tests_properties(test_pose_head_train PROPERTIES TIMEOUT 300)
@@ -3824,11 +3824,11 @@ target_link_libraries(test_model_linkage PRIVATE nlohmann_json::nlohmann_json)
 target_compile_definitions(test_model_linkage PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 补接线（同 test_yolov8_config）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
 target_link_libraries(test_model_linkage PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_model_linkage PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 add_test(NAME test_model_linkage COMMAND test_model_linkage)
@@ -3851,15 +3851,15 @@ mylib_add_executable(
 )
 target_link_libraries(test_pose_head_export PRIVATE nlohmann_json::nlohmann_json)
 target_link_libraries(test_pose_head_export PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_pose_head_export PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(test_pose_head_export PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(test_pose_head_export PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(test_pose_head_export PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_pose_head_export COMMAND test_pose_head_export)

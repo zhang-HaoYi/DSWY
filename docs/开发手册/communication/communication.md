@@ -1,7 +1,7 @@
 # communication / communication 开发手册
 
 > 模块文件：声明 `include/communication/communication.hpp`，实现 `src/communication/core/communication.cpp`
-> 命名空间：`comm`　CMake 目标：`mylib_communication`
+> 命名空间：`comm`　CMake 目标：`dswy_communication`
 > 职责：基础进程通信类，子进程创建 + 标准输入/输出管道双向通信 + 超时读取。
 > 交叉：返回值 `comm_result<void>` 见 [communication_error.md](./communication_error.md)；高级用法请用 [process_pipe.md](./process_pipe.md)。
 
@@ -41,7 +41,7 @@
 ```text
 communication.hpp
 ├── <string> <functional>                       标准库
-├── ../config.hpp                               → MYLIB_API
+├── ../config.hpp                               → DSWY_API
 └── communication_error.hpp                     → comm_result<void>（write 返回）
 ```
 

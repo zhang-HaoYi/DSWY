@@ -37,10 +37,18 @@
 #  define DSWY_PATH_SEPARATOR '/'
 #endif
 
+#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+#  define DSWY_PLATFORM_UNIX
+#endif
+
 #if defined(_WIN64) || defined(__x86_64__) || defined(__aarch64__)
 #  define DSWY_64BIT
 #else
 #  define DSWY_32BIT
+#endif
+
+#ifndef DSWY_CONFIG_LOADED
+#  define DSWY_CONFIG_LOADED 1
 #endif
 
 // ==============================================================================
@@ -65,6 +73,10 @@
 #  endif
 #endif
 
+#if defined(DSWY_PLATFORM_UNIX) && !defined(MYLIB_PLATFORM_UNIX)
+#  define MYLIB_PLATFORM_UNIX DSWY_PLATFORM_UNIX
+#endif
+
 #ifndef MYLIB_PATH_SEPARATOR
 #  define MYLIB_PATH_SEPARATOR DSWY_PATH_SEPARATOR
 #endif
@@ -76,8 +88,14 @@
 #  define MYLIB_32BIT DSWY_32BIT
 #endif
 
+#ifndef MYLIB_CONFIG_LOADED
+#  define MYLIB_CONFIG_LOADED DSWY_CONFIG_LOADED
+#endif
+
 // ==============================================================================
 // 正文要求合规区（仅使用 DSWY_* 规范名）
 // ==============================================================================
 
-#define DSWY_CONFIG_LOADED 1
+#if DSWY_CONFIG_LOADED != 1
+#  error "DSWY_CONFIG_LOADED 必须为 1"
+#endif

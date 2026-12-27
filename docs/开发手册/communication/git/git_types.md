@@ -27,7 +27,7 @@
 
 | 字段 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `git_path` | `std::string` | "" | git 路径；空=「显式 > `MYLIB_GIT_PATH` > PATH」解析 |
+| `git_path` | `std::string` | "" | git 路径；空=「显式 > `DSWY_GIT_PATH` > PATH」解析 |
 | `exec_timeout_ms` | `int` | 120000 | 单次 git 命令默认超时（clone 大仓库需较长预算） |
 | `max_output_bytes` | `std::size_t` | 8 MiB | 单次命令输出上限 |
 

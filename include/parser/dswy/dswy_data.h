@@ -7,11 +7,28 @@
 /// keypoint_types、generic_keypoints，以及 segmentation 的 polygon 与 RLE 双形态。
 /// 所有结构体仅承载数据，不含解析逻辑；未知字段由读写器以 json_value 原样透传。
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "parser/json/json_value.h"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 
 namespace parser::dswy {
 
@@ -36,7 +53,7 @@ enum class segmentation_kind {
 };
 
 /// 分割描述符（§5.8）：两种 COCO 原生表示二选一
-struct segmentation {
+struct DSWY_API segmentation {
     segmentation_kind kind = segmentation_kind::none;
 
     /// polygon 形态：每个多边形为扁平的 x1,y1,x2,y2,... 数值序列
@@ -59,7 +76,7 @@ struct segmentation {
 };
 
 /// info 表（§5.1）：协议标识与数据集元数据
-struct info {
+struct DSWY_API info {
     std::string protocol;
     std::string protocol_version;
     std::string description;
@@ -74,7 +91,7 @@ struct info {
 };
 
 /// categories 表条目（§5.2）：框类别
-struct category {
+struct DSWY_API category {
     int id = 0;
     std::string name;
     std::string supercategory;
@@ -86,7 +103,7 @@ struct category {
 };
 
 /// videos 表条目（§5.3）：视频元数据
-struct video {
+struct DSWY_API video {
     int id = 0;
     std::string file_name;
     int width = 0;
@@ -98,7 +115,7 @@ struct video {
 };
 
 /// images 表条目（§5.4）：图片与视频帧（帧即图片）
-struct image {
+struct DSWY_API image {
     int id = 0;
     std::string file_name;
     int width = 0;
@@ -112,7 +129,7 @@ struct image {
 };
 
 /// annotations 表条目（§5.5）：标注
-struct annotation {
+struct DSWY_API annotation {
     int id = 0;
     int image_id = 0;
     int category_id = 0;
@@ -129,14 +146,14 @@ struct annotation {
 };
 
 /// keypoint_types 表条目（§5.6）：通识关键点类型登记
-struct keypoint_type {
+struct DSWY_API keypoint_type {
     int id = 0;
     std::string name;
     json::json_value extra = json::json_value(json::json_value::object_type{});
 };
 
 /// generic_keypoints 表条目（§5.7）：通识关键点表（两级挂载统一存放）
-struct generic_keypoint {
+struct DSWY_API generic_keypoint {
     int id = 0;
     int image_id = 0;
     int annotation_id = 0;
@@ -151,7 +168,7 @@ struct generic_keypoint {
 };
 
 /// 顶层数据集（§4.2）
-struct dataset {
+struct DSWY_API dataset {
     info info_data;
     std::vector<category> categories;
     std::vector<image> images;
@@ -182,7 +199,7 @@ struct dataset {
 };
 
 /// 推导 annotation 的有效保护标记（§6.2）：框级覆盖类别级
-bool effective_protect(const annotation& ann, const dataset& data);
+DSWY_API bool effective_protect(const annotation& ann, const dataset& data);
 
 /// 读取文件的模式描述
 enum class read_mode {

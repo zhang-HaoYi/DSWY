@@ -1,7 +1,7 @@
 # communication / communication_module 开发手册
 
 > 模块文件：`include/communication/communication_module.hpp`（header-only，无对应 `.cpp`）
-> 命名空间：`comm`　CMake 目标：`mylib_communication`
+> 命名空间：`comm`　CMake 目标：`dswy_communication`
 > 职责：聚合入口头，一次包含核心通信 + whisper + docker。
 > 交叉：分支总览 [README.md](./README.md)。
 
@@ -42,7 +42,7 @@ communication_module.hpp
 └── docker/docker_ipc.hpp    → docker_ipc::docker_client（含 nlohmann/json.hpp）
 ```
 
-> ⚠️ **本头会间接拉入 `nlohmann/json`**：`docker_ipc.hpp` 经 `docker_types.hpp` 包含 `nlohmann/json.hpp`。因此 core 目标 `mylib_communication` 在 CMake 里 PUBLIC 传递 `nlohmann_json::nlohmann_json`，否则消费者找不到 json 头（见 `src/communication/core/CMakeLists.txt` 注释）。不想引入 json 时，请直接 include `communication.hpp`/`process_pipe.hpp`/`shell.hpp`，不要用本伞头。
+> ⚠️ **本头会间接拉入 `nlohmann/json`**：`docker_ipc.hpp` 经 `docker_types.hpp` 包含 `nlohmann/json.hpp`。因此 core 目标 `dswy_communication` 在 CMake 里 PUBLIC 传递 `nlohmann_json::nlohmann_json`，否则消费者找不到 json 头（见 `src/communication/core/CMakeLists.txt` 注释）。不想引入 json 时，请直接 include `communication.hpp`/`process_pipe.hpp`/`shell.hpp`，不要用本伞头。
 
 ## 3. API 参考
 

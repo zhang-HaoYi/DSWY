@@ -76,7 +76,7 @@
 | `include/rhi/event_test.h` | [event_test](event_test.md) | 提供 run_event_test_sdl2、window、run_event_test_glfw、run_event_test、print 等函数。 |
 | `include/rhi/force_register_all.h` | [force_register_all](force_register_all.md) | 提供 force_register_all 等函数。 |
 | `include/rhi/hook/rhi_hook.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：present 抓帧钩子公共入口（原子槽 install/get/capture，默认透明、显式安装）。整头 `#if RHI_HOOK_ENABLE`。 |
-| `include/rhi/hook/rhi_hook_config.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：编译开关 RHI_HOOK_ENABLE（派生自中立头 mylib/debug_profile.h）。 |
+| `include/rhi/hook/rhi_hook_config.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：编译开关 RHI_HOOK_ENABLE（派生自中立头 debug/debug_config.hpp）。 |
 | `include/rhi/hook/rhi_hook_types.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：frame_capture / capture_status 数据形态，复用 rhi::backend_type。 |
 | `include/rhi/hook/dx12_present_hook.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：DX12 present 前抓帧声明（平台 `#if` 门控）。 |
 | `include/rhi/hook/gl_present_hook.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：GL glReadPixels 抓帧声明（平台 `#if` 门控）。 |

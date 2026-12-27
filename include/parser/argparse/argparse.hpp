@@ -14,6 +14,11 @@
  * - 长选项缩写匹配
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28,6 +33,18 @@
 #include <functional>
 #include <iostream>  // for std::cout in print_help
 
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 namespace parser::argparse {
 
 // ============================================================================
@@ -35,7 +52,7 @@ namespace parser::argparse {
 // ============================================================================
 
 /// 参数值包装类
-class argument_value {
+class DSWY_API argument_value {
 public:
     argument_value() : has_value_(false) {}
     
@@ -85,7 +102,7 @@ enum class arg_type {
 };
 
 /// 参数定义类（支持链式调用）
-class Argument {
+class DSWY_API Argument {
 public:
     friend class ArgumentParser;
     
@@ -163,7 +180,7 @@ private:
 // ============================================================================
 
 /// 解析结果类
-class Args {
+class DSWY_API Args {
 public:
     /// 检查参数是否存在
     bool has(const std::string& name) const {
@@ -229,7 +246,7 @@ private:
 // ============================================================================
 
 /// 参数解析器类
-class ArgumentParser {
+class DSWY_API ArgumentParser {
 public:
     /// 构造函数
     ArgumentParser(const std::string& program_name) 

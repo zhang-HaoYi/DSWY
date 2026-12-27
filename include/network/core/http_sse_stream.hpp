@@ -1,3 +1,6 @@
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 /**
@@ -7,14 +10,21 @@
  * 用于 LLM 流式输出等 Server-Sent Events 场景
  */
 
-#include "config.hpp"
 #include "http_connection.hpp"
 #include <string>
 #include <functional>
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
 
 namespace network::http {
 
-struct MYLIB_API sse_event {
+struct DSWY_API sse_event {
     std::string event_type;   // SSE event: 字段 (默认 "message")
     std::string data;         // SSE data: 字段 (可能多行拼接)
     std::string id;           // SSE id: 字段 (可选)
@@ -22,7 +32,7 @@ struct MYLIB_API sse_event {
 
 using sse_event_callback = std::function<bool(const sse_event&)>;
 
-class MYLIB_API http_sse_stream {
+class DSWY_API http_sse_stream {
 public:
     explicit http_sse_stream(http_connection& conn);
     ~http_sse_stream() = default;

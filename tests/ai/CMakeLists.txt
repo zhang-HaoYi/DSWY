@@ -57,7 +57,7 @@ mylib_add_simple_test(test_ndjson         ai_network network parser debug_test)
 
 # 流式数据集测试
 add_executable(test_streaming_dataset test_streaming_dataset.cpp)
-target_link_libraries(test_streaming_dataset PRIVATE mylib_ai_network mylib_debug_test mylib_message mylib_parser)
+target_link_libraries(test_streaming_dataset PRIVATE dswy_ai_network dswy_debug_test dswy_message dswy_parser)
 target_include_directories(test_streaming_dataset PRIVATE ${CMAKE_SOURCE_DIR}/include)
 
 # ------------------------------------------------------------------------------
@@ -73,11 +73,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug_test network parser
 )
 target_link_libraries(test_yolov8 PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_yolov8 PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_yolov8 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -95,11 +95,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug_test network parser runtime_memory
 )
 target_link_libraries(test_yolov8_memory PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_yolov8_memory PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_yolov8_memory PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -149,11 +149,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug
 )
 target_link_libraries(test_gpu_backward PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_backward PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -167,11 +167,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug_test
 )
 target_link_libraries(test_gl_layer_consistency PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gl_layer_consistency PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gl_layer_consistency PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -189,11 +189,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug_test
 )
 target_link_libraries(test_gl_command_batch PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gl_command_batch PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gl_command_batch PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -208,11 +208,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug_test
 )
 target_link_libraries(test_rhi_buffer_pool PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_rhi_buffer_pool PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_rhi_buffer_pool PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -226,14 +226,14 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug_test
 )
 target_link_libraries(test_gpu_backward_tiling PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 # T10.4：补 DX12 WHOLE_ARCHIVE 链接（与其他 test_gpu_* 同配方）。
 # 缺这一段时 Release 链接报 LNK2001：`rhi::directx12::register_backend` 未解析
-# （mylib_rhi_opengl/vulkan/ai_network_gpu 都引用该注册入口，G4/R10 的 WHOLE_ARCHIVE 拉注册）。
+# （dswy_rhi_opengl/vulkan/ai_network_gpu 都引用该注册入口，G4/R10 的 WHOLE_ARCHIVE 拉注册）。
 if(WIN32)
     target_link_libraries(test_gpu_backward_tiling PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_backward_tiling PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -247,11 +247,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug
 )
 target_link_libraries(test_bias_shader PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_bias_shader PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_bias_shader PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -265,7 +265,7 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug_test
 )
 target_link_libraries(test_shader_individual PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 target_compile_options(test_shader_individual PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 target_compile_definitions(test_shader_individual PRIVATE USE_GLFW)
@@ -278,11 +278,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug_test
 )
 target_link_libraries(test_all_gpu PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_all_gpu PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_all_gpu PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -296,11 +296,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug_test network parser
 )
 target_link_libraries(test_gpu_data_flow PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_data_flow PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_data_flow PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -318,11 +318,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug_test
 )
 target_link_libraries(test_gpu_forward PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_forward PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_forward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -336,11 +336,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug_test
 )
 target_link_libraries(test_gpu_sppf_conflict PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_gpu_sppf_conflict PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_gpu_sppf_conflict PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -357,11 +357,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug_test network parser
 )
 target_link_libraries(test_yolov8_batch_nan PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_yolov8_batch_nan PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_yolov8_batch_nan PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
@@ -541,11 +541,11 @@ mylib_add_executable(
     DEPENDS ai_network ai_network_gpu rhi debug
 )
 target_link_libraries(test_backward_batch_split PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(test_backward_batch_split PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
 target_compile_options(test_backward_batch_split PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)

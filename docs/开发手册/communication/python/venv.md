@@ -34,10 +34,10 @@
 ## 3. API 参考（新 API）
 
 ```cpp
-MYLIB_API bool venv_check(const std::filesystem::path& path);
-MYLIB_API venv_env venv_create(const std::filesystem::path& path, const std::string& python_version = "");
-MYLIB_API bool venv_install_deps(const venv_env& env, const std::vector<std::string>& dependencies);
-MYLIB_API std::string venv_run(const venv_env& env, const std::string& script_path, const std::vector<std::string>& args = {});
+DSWY_API bool venv_check(const std::filesystem::path& path);
+DSWY_API venv_env venv_create(const std::filesystem::path& path, const std::string& python_version = "");
+DSWY_API bool venv_install_deps(const venv_env& env, const std::vector<std::string>& dependencies);
+DSWY_API std::string venv_run(const venv_env& env, const std::string& script_path, const std::vector<std::string>& args = {});
 ```
 
 | API | 行为（与实现一致） |

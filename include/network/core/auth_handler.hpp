@@ -5,12 +5,24 @@
  * 提供可插拔的鉴权接口，支持 Basic 和 Bearer Token 认证方式
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include "http_request.hpp"
 #include <string>
 #include <memory>
-#include "config.hpp"
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 namespace network::http {
 
@@ -27,7 +39,7 @@ enum class auth_type : uint8_t {
 /**
  * @brief 鉴权处理器基类
  */
-class MYLIB_API auth_handler {
+class DSWY_API auth_handler {
 public:
     virtual ~auth_handler() = default;
 
@@ -51,7 +63,7 @@ public:
 /**
  * @brief Basic 鉴权处理器
  */
-class MYLIB_API basic_auth : public auth_handler {
+class DSWY_API basic_auth : public auth_handler {
 public:
     /**
      * @brief 构造函数
@@ -77,7 +89,7 @@ private:
 /**
  * @brief Bearer Token 鉴权处理器
  */
-class MYLIB_API bearer_auth : public auth_handler {
+class DSWY_API bearer_auth : public auth_handler {
 public:
     /**
      * @brief 构造函数
@@ -96,7 +108,7 @@ private:
 /**
  * @brief 自定义鉴权处理器（使用用户提供的回调）
  */
-class MYLIB_API custom_auth : public auth_handler {
+class DSWY_API custom_auth : public auth_handler {
 public:
     /**
      * @brief 鉴权应用函数类型

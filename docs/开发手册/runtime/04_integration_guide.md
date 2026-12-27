@@ -163,7 +163,7 @@ mylib_add_simple_test(test_my_module runtime debug_test)
 | `DSWY_MEMORY_SOURCES` | `MYLIB_MEMORY_SOURCES` | `dswy_runtime_memory` → `mylib_runtime_memory` |
 | `DSWY_REGISTRY_SOURCES` | `MYLIB_REGISTRY_SOURCES` | `dswy_runtime_registry` → `mylib_runtime_registry` |
 
-链接 ALIAS 名时须先 `get_target_property(<var> <alias> ALIASED_TARGET)` 解析真实目标名；根 CMakeLists.txt 在 WIN32 下包装的 `target_link_libraries` 不接受 ALIAS 名。DXGI 系统库链接条件由 `DSWY_DEVICE_DXGI_LINK` 控制（声明区按 `WIN32` 赋值，别名区同步 `MYLIB_DEVICE_DXGI_LINK`）。CPU 架构宏 `DSWY_DEVICE_X86` / `DSWY_DEVICE_ARM` 统一由 `include/debug/debug_config.hpp` 声明并派生旧名别名，`src/runtime/device/cpu_info.cpp` 不再散落 `#ifndef` 缺省定义。
+库目标以 dswy_* 为真实构建名，mylib_* 为 ALIAS 兼容别名；链接处直接使用 dswy_*，根 CMakeLists.txt 在 WIN32 下包装的 `target_link_libraries` 不接受 ALIAS 名。DXGI 系统库链接条件由 `DSWY_DEVICE_DXGI_LINK` 控制（声明区按 `WIN32` 赋值，别名区同步 `MYLIB_DEVICE_DXGI_LINK`）。CPU 架构宏 `DSWY_DEVICE_X86` / `DSWY_DEVICE_ARM` 统一由 `include/debug/debug_config.hpp` 声明并派生旧名别名，`src/runtime/device/cpu_info.cpp` 不再散落 `#ifndef` 缺省定义。
 
 ### 运行期诊断环境变量
 

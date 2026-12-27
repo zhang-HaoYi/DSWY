@@ -1,14 +1,14 @@
 /// @file js_bridge.cpp
 /// @brief JS 桥接接口实现
 ///
-/// 通过 MYLIB_PARSER_JS_ENABLED 宏控制条件编译：
+/// 通过 DSWY_PARSER_JS_ENABLED 宏控制条件编译：
 /// - 启用时：使用 QuickJS-ng 引擎实现
 /// - 未启用时：提供 null 实现（所有操作返回 false）
 
 #include "parser/html/js_bridge.h"
 #include "message/print.hpp"
 
-#ifdef MYLIB_PARSER_JS_ENABLED
+#ifdef DSWY_PARSER_JS_ENABLED
     #include <parser/html/quickjs_ng_context.h>
 
 namespace parser::html {
@@ -40,4 +40,4 @@ std::unique_ptr<js_context> create_js_context() {
 
 } // namespace parser::html
 
-#endif // MYLIB_PARSER_JS_ENABLED
+#endif // DSWY_PARSER_JS_ENABLED

@@ -1,7 +1,7 @@
 # communication / process_pipe 开发手册
 
 > 模块文件：声明 `include/communication/process_pipe.hpp`，实现 `src/communication/core/process_pipe.cpp`（Windows + Linux 双实现）
-> 命名空间：`comm`　CMake 目标：`mylib_communication`
+> 命名空间：`comm`　CMake 目标：`dswy_communication`
 > 职责：高级进程管道类，支持异步读写、回调、stdout/stderr 多路复用，是 communication 分支所有外部程序封装的传输底座。
 > 交叉：错误码见 [communication_error.md](./communication_error.md)；分支约定见 [README.md](./README.md)。
 
@@ -45,11 +45,11 @@
 ```text
 process_pipe.hpp
 ├── <string> <vector> <thread> <mutex> <atomic> <memory> <functional>   标准库
-├── config.hpp                  → MYLIB_API 导出宏
+├── config.hpp                  → DSWY_API 导出宏
 └── communication_error.hpp     → comm_result<void>（start 返回类型）
 ```
 
-实现依赖：Windows 用 `Windows.h`（`CreatePipe`/`CreateProcessW`/`WaitForMultipleObjects`/`PeekNamedPipe`），Linux 用 `unistd.h`/`sys/wait.h`/`poll.h`/`fcntl.h`；日志经 `message/print.hpp` 的 `print(MES::_*, ...)`。链接目标 `mylib_communication`（PUBLIC 依赖 `mylib_message`）。
+实现依赖：Windows 用 `Windows.h`（`CreatePipe`/`CreateProcessW`/`WaitForMultipleObjects`/`PeekNamedPipe`），Linux 用 `unistd.h`/`sys/wait.h`/`poll.h`/`fcntl.h`；日志经 `message/print.hpp` 的 `print(MES::_*, ...)`。链接目标 `dswy_communication`（PUBLIC 依赖 `mylib_message`）。
 
 ## 3. 类型定义
 
@@ -257,7 +257,7 @@ if (n < 0) std::cerr << "写入失败（进程可能已退出）\n";
 - **进程停不掉**：`stop()` 等 1s 后 `TerminateProcess` 强杀；若调用前已 `detach()`，则 `stop()` 不会杀进程（设计如此）。要杀已脱离的进程，需自行用 `get_process_handle()` 拿到句柄（但 `detach()` 会关闭句柄，故脱离后无法再杀）。
 - **中文输出乱码**：`read_output` 返回的是子进程原始字节；Windows 控制台代码页（GBK）下 `cmd.exe`/`dir` 等输出非 UTF-8。要让子进程输出 UTF-8，启动它前先设控制台 `chcp 65001` 或在子进程内处理编码。
 - **高频输出丢数据**：见 §4.3 缓冲溢出整块清空。改用回调，或调大 `set_max_buffer_size`。
-- **数据事件日志刷屏**：默认关闭；置环境变量 `MYLIB_PIPE_TRACE=1` 打开逐事件 DBG，且同类 ≥1s 限流（`pipe_trace_gate`）。`WAIT_TIMEOUT` 的 ~5s 一条日志与错误日志不受该开关影响。
+- **数据事件日志刷屏**：默认关闭；置环境变量 `DSWY_PIPE_TRACE=1` 打开逐事件 DBG，且同类 ≥1s 限流（`pipe_trace_gate`）。`WAIT_TIMEOUT` 的 ~5s 一条日志与错误日志不受该开关影响。
 
 ## 待确认清单
 

@@ -1,7 +1,7 @@
 # communication 分支开发手册
 
 > 适用范围：`My_lib/include/communication/` 与 `My_lib/src/communication/`
-> 模块分工：进程通信核心（Communication / ProcessPipe / shell）+ 八个外部程序集成子模块（adb、aria2、docker、ffmpeg、python、whisper、git、llama），共 58 个对外头文件、约 9 个 CMake 目标。
+> 模块分工：进程通信核心（Communication / ProcessPipe / shell）+ 八个外部程序集成子模块（adb、aria2、docker、ffmpeg、python、whisper、git、llama），共 64 个对外头文件、约 9 个 CMake 目标。
 > 手册拆分方案：**严格同构**——每个 `.hpp` 对应一册 `.md`，子目录进同名子目录（含各 `detail/`），见 §2.3 完整手册树。
 
 ## 1. 这个分支是什么
@@ -49,7 +49,7 @@ communication 分支是库内的**进程间通信与外部程序集成层**，�
 | 相对路径 | 说明 |
 |---|---|
 | `src/communication/CMakeLists.txt` | 分支伞构建，`add_subdirectory` core/python/aria2/ffmpeg/whisper/docker/adb/git/llama |
-| `src/communication/core/CMakeLists.txt` | 定义 `mylib_communication`，PUBLIC 链接 `mylib_message`，传递 nlohmann_json |
+| `src/communication/core/CMakeLists.txt` | 定义 `dswy_communication`，PUBLIC 链接 `mylib_message`，传递 nlohmann_json |
 | `src/communication/shared_detail.cpp`、`core/*.cpp` | core 实现 |
 | `src/communication/{adb,aria2,docker,ffmpeg,python,whisper,git,llama}/*.cpp` | 各子模块实现 |
 
@@ -140,11 +140,11 @@ docs/开发手册/communication/
 
 ### 4.3 路径解析优先级（adb / git 一致策略）
 
-显式路径 > 环境变量（`MYLIB_ADB_PATH` / `MYLIB_GIT_PATH`）> PATH。**显式非法不回退**（直接 `*_path_invalid`），避免 PATH 中另一个可执行文件被静默使用。
+显式路径 > 环境变量（`DSWY_ADB_PATH` / `DSWY_GIT_PATH`）> PATH。**显式非法不回退**（直接 `*_path_invalid`），避免 PATH 中另一个可执行文件被静默使用。
 
 ## 5. 最小开始
 
-见 §2.2 构建说明与 [process_pipe.md §6](./process_pipe.md)（ProcessPipe 启动/读/停完整示例）、[adb/adb_session.md §6](./adb/adb_session.md)（设备会话）。链接 `mylib::communication`（core），子模块按需链接各自目标。
+见 §2.2 构建说明与 [process_pipe.md §6](./process_pipe.md)（ProcessPipe 启动/读/停完整示例）、[adb/adb_session.md §6](./adb/adb_session.md)（设备会话）。链接 `dswy_communication`（core），子模块按需链接各自目标。
 
 ## 6. 模块分工速查
 
@@ -167,17 +167,15 @@ docs/开发手册/communication/
 ### 7.1 依赖树
 
 ```text
-mylib_communication (core) → mylib_message (+ nlohmann_json，仅 communication_module→docker 间接)
-├── mylib_communication_adb → communication + runtime
-├── mylib_communication_git → communication + message
-├── mylib_communication_llama → communication
-├── aria2   → nlohmann_json + cpp-httplib (+ communication 工具)
-├── docker  → nlohmann_json
-├── ffmpeg  → file + communication(ProcessPipe)
-├── python  → communication(shell)
-├── whisper → file + thread + communication
-└── git     → communication + message
-└── llama   → communication
+dswy_communication (core) → mylib_message (+ nlohmann_json，仅 communication_module→docker 间接)
+├── dswy_communication_adb → communication + runtime
+├── dswy_communication_git → communication + message
+├── dswy_communication_llama → communication
+├── dswy_aria2   → nlohmann_json + cpp-httplib (+ communication 工具)
+├── dswy_docker  → nlohmann_json
+├── dswy_ffmpeg  → file + communication(ProcessPipe)
+├── dswy_python  → communication(shell)
+└── dswy_whisper → file + thread + communication
 ```
 
 ### 7.2 平台差异
@@ -216,9 +214,9 @@ mylib_communication (core) → mylib_message (+ nlohmann_json，仅 communicatio
 
 ### A.3 测试与设备门控（C15）
 
-- **离线门禁**：`test_adb.exe`（不设 `MYLIB_ADB_TEST_DEVICE`）全过；设备用例打印 SKIP 退出 0。
-- **设备用例**：`MYLIB_ADB_TEST_DEVICE=<serial>` + `MYLIB_ADB_PATH=<adb.exe>`；serial 含 `:` 时 setup 自动 `adb connect`（须同一进程内 connect + 使用）。
-- **真机白名单**：默认设备 `127.0.0.1:16480` 为模拟器；真机 `078BD08041A00540` 需 `MYLIB_ADB_TEST_REAL_DEVICE=1`，且**只有 `adb_stream` 视频推流套件放行**，`adb_touch`/`adb_ui`/`adb_facade` 在非视频套件一律 SKIP。判定为纯函数 `decide_device_mode(serial, 开关, 套件名)`，由离线单测守门。
+- **离线门禁**：`test_adb.exe`（不设 `DSWY_ADB_TEST_DEVICE`）全过；设备用例打印 SKIP 退出 0。
+- **设备用例**：`DSWY_ADB_TEST_DEVICE=<serial>` + `DSWY_ADB_PATH=<adb.exe>`；serial 含 `:` 时 setup 自动 `adb connect`（须同一进程内 connect + 使用）。
+- **真机白名单**：默认设备 `127.0.0.1:16480` 为模拟器；真机 `078BD08041A00540` 需 `DSWY_ADB_TEST_REAL_DEVICE=1`，且**只有 `adb_stream` 视频推流套件放行**，`adb_touch`/`adb_ui`/`adb_facade` 在非视频套件一律 SKIP。判定为纯函数 `decide_device_mode(serial, 开关, 套件名)`，由离线单测守门。
 
 ### A.4 手机管理主程序 demo（`examples/手机管理/`，目标 `phone`，人工辅助，不入 ctest）
 

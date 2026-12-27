@@ -12,31 +12,31 @@
 ## 2. 常量
 
 ```cpp
-inline constexpr const char* k_adb_path_env_var = "MYLIB_ADB_PATH";
+inline constexpr const char* k_adb_path_env_var = "DSWY_ADB_PATH";
 ```
 
 ## 3. API 参考
 
 ```cpp
-MYLIB_API adb_result<void>    validate_adb_executable(const std::string& path);
-MYLIB_API adb_result<std::string> resolve_adb_path(const std::string& explicit_path = "");
-MYLIB_API adb_result<void>    validate_serial(const std::string& serial);
+DSWY_API adb_result<void>    validate_adb_executable(const std::string& path);
+DSWY_API adb_result<std::string> resolve_adb_path(const std::string& explicit_path = "");
+DSWY_API adb_result<void>    validate_serial(const std::string& serial);
 ```
 
 | API | 成功 | 失败 | 行为（与实现一致） |
 |---|---|---|---|
 | `validate_adb_executable(path)` | void | `adb_path_invalid` | path 存在且为普通文件，否则失败 |
-| `resolve_adb_path(explicit)` | 解析路径 | 见下 | ① `explicit` 非空→必须有效，否则 `adb_path_invalid`（**不回退**）；② `MYLIB_ADB_PATH` 非空→同样必须有效否则 `adb_path_invalid`；③ 遍历 PATH（Windows `;` 分隔找 `adb.exe`，POSIX `:` 找 `adb`）取首个普通文件；④ 全失败→`adb_not_found` |
+| `resolve_adb_path(explicit)` | 解析路径 | 见下 | ① `explicit` 非空→必须有效，否则 `adb_path_invalid`（**不回退**）；② `DSWY_ADB_PATH` 非空→同样必须有效否则 `adb_path_invalid`；③ 遍历 PATH（Windows `;` 分隔找 `adb.exe`，POSIX `:` 找 `adb`）取首个普通文件；④ 全失败→`adb_not_found` |
 | `validate_serial(serial)` | void | `serial_invalid` | 白名单：首字符 ASCII 字母/数字，其后仅 `[A-Za-z0-9._:-]`，总长 1..64 |
 
-> ⚠️ **显式/环境变量路径非法时不回退到 PATH**：`resolve_adb_path` 在 `explicit` 或 `MYLIB_ADB_PATH` 给出但无效时直接返回 `adb_path_invalid`，不继续 PATH 搜索。这是"显式优先且严格"的设计——避免 PATH 里另一个 adb 被静默使用（与 `adb_session`/`touch_config` 的 C8 约定一致）。
+> ⚠️ **显式/环境变量路径非法时不回退到 PATH**：`resolve_adb_path` 在 `explicit` 或 `DSWY_ADB_PATH` 给出但无效时直接返回 `adb_path_invalid`，不继续 PATH 搜索。这是"显式优先且严格"的设计——避免 PATH 里另一个 adb 被静默使用（与 `adb_session`/`touch_config` 的 C8 约定一致）。
 >
 > ⚠️ **serial 白名单拒绝前导 `-`**：防止被 adb 当成选项（如 `-s -device`）。`emulator-5554`、`127.0.0.1:7555`、16 位十六进制序列号均通过；空串/含空格/含 shell 元字符/控制字符被拒。
 
 ## 4. 完整示例
 
 ```cpp
-auto p = comm::adb::resolve_adb_path("");           // 走 MYLIB_ADB_PATH > PATH
+auto p = comm::adb::resolve_adb_path("");           // 走 DSWY_ADB_PATH > PATH
 if (p.ok()) std::cout << p.value();                  // adb.exe 绝对路径
 auto bad = comm::adb::resolve_adb_path("D:/没有/adb.exe");
 // bad.error()==adb_path_invalid，不回退

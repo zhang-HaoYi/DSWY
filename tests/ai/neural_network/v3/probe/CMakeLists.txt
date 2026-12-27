@@ -6,7 +6,7 @@
 #   - 独立可执行探针：**不进 ctest**（无 add_test），**不进默认构建**
 #     （目标属性 EXCLUDE_FROM_ALL ⇒ 默认构建与 CMakeCache 均不变，无新增 -D/option）；
 #   - 链接配方照抄 tests/ai/neural_network/CMakeLists.txt 的 test_op_parity_operators 块
-#     （DEPENDS + WHOLE_ARCHIVE opengl + WIN32 dx12 + if(TARGET mylib_rhi_vulkan) +
+#     （DEPENDS + WHOLE_ARCHIVE opengl + WIN32 dx12 + if(TARGET dswy_rhi_vulkan) +
 #      SOURCE_DIR + MSVC /bigobj）；
 #   - 定向构建：
 #       cmake --build build --config Release --target t10_gpu_probe
@@ -20,15 +20,15 @@ mylib_add_executable(
 set_target_properties(t10_gpu_probe PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 target_link_libraries(t10_gpu_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(t10_gpu_probe PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(t10_gpu_probe PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(t10_gpu_probe PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(t10_gpu_probe PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -45,7 +45,7 @@ endif()
 #   cmake --build build --config Release --target t10_3_gpu_exec
 #   build\tests\Release\neural_network\t10_3_gpu_exec.exe
 # 链接配方照抄 t10_gpu_probe（DEPENDS + WHOLE_ARCHIVE opengl + WIN32 dx12 +
-# if(TARGET mylib_rhi_vulkan) + SOURCE_DIR + MSVC /bigobj）。
+# if(TARGET dswy_rhi_vulkan) + SOURCE_DIR + MSVC /bigobj）。
 # ==============================================================================
 mylib_add_executable(
     NAME t10_3_gpu_exec
@@ -56,15 +56,15 @@ mylib_add_executable(
 set_target_properties(t10_3_gpu_exec PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 target_link_libraries(t10_3_gpu_exec PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(t10_3_gpu_exec PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(t10_3_gpu_exec PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(t10_3_gpu_exec PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(t10_3_gpu_exec PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -90,7 +90,7 @@ endif()
 #   - 为了让库侧 V3PROF_* 插桩也真正展开，把 executor.cpp 与 profile_layer.cpp
 #     **直接编进本 target**（两个 TU 都不依赖 rhi，已核对），因此 DEPENDS 里
 #     **不写 ai_neural_network_v3_executor**（否则 run::Session 符号重复）。
-#     好处：不重编 mylib_ai_neural_network_v3_executor 库，不干扰并行会话的构建态。
+#     好处：不重编 dswy_ai_neural_network_v3_executor 库，不干扰并行会话的构建态。
 # ==============================================================================
 mylib_add_executable(
     NAME t10_pose_prof
@@ -103,18 +103,18 @@ mylib_add_executable(
 set_target_properties(t10_pose_prof PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 # 链接侧与 t10_gpu_probe / t10_3_gpu_exec 完全同形（它们也这么写）：ai_neural_network
-# 的 compute_context_vram.obj 引 glew* 符号，GLEW::GLEW 是经 mylib_rhi_opengl 的
+# 的 compute_context_vram.obj 引 glew* 符号，GLEW::GLEW 是经 dswy_rhi_opengl 的
 # PUBLIC 依赖传递进来的。**不是**为了启用 GPU——本探针全程 CPU。
 target_link_libraries(t10_pose_prof PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(t10_pose_prof PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(t10_pose_prof PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(t10_pose_prof PRIVATE dswy_rhi_vulkan)
 endif()
 
 target_compile_definitions(t10_pose_prof PRIVATE
@@ -141,15 +141,15 @@ mylib_add_executable(
 set_target_properties(t16_active_device PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 target_link_libraries(t16_active_device PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(t16_active_device PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(t16_active_device PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(t16_active_device PRIVATE dswy_rhi_vulkan)
 endif()
 if(MSVC)
     target_compile_options(t16_active_device PRIVATE /bigobj)
@@ -174,15 +174,15 @@ mylib_add_executable(
 set_target_properties(t16_timeline PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 target_link_libraries(t16_timeline PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(t16_timeline PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(t16_timeline PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(t16_timeline PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(t16_timeline PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -209,15 +209,15 @@ mylib_add_executable(
 set_target_properties(t17_lr_sweep PROPERTIES EXCLUDE_FROM_ALL TRUE)
 target_compile_definitions(t17_lr_sweep PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(t17_lr_sweep PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(t17_lr_sweep PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(t17_lr_sweep PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(t17_lr_sweep PRIVATE dswy_rhi_vulkan)
 endif()
 if(MSVC)
     target_compile_options(t17_lr_sweep PRIVATE /bigobj)
@@ -256,15 +256,15 @@ mylib_add_executable(
 set_target_properties(train_profile_probe PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 target_link_libraries(train_profile_probe PRIVATE
-    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
 )
 if(WIN32)
     target_link_libraries(train_profile_probe PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
     )
 endif()
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(train_profile_probe PRIVATE mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(train_profile_probe PRIVATE dswy_rhi_vulkan)
 endif()
 target_compile_definitions(train_profile_probe PRIVATE
     SOURCE_DIR="${CMAKE_SOURCE_DIR}"

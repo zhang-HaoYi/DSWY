@@ -5,7 +5,7 @@
 # - server 模式（后端）：HTTP 服务器 + Web 界面 + 模拟 AI API
 #
 # Phase 1 阶段所有 AI 能力返回模拟数据，不链接 mylib_AI；
-# Phase 2-4 接入真实 AI 模块时再追加 mylib_AI / mylib_ai_network 依赖。
+# Phase 2-4 接入真实 AI 模块时再追加 mylib_AI / dswy_ai_network 依赖。
 
 cmake_minimum_required(VERSION 3.20)
 project(ai_cli VERSION 1.0.0 LANGUAGES CXX)
@@ -36,22 +36,22 @@ target_include_directories(ai_cli PRIVATE
 )
 
 # 链接依赖库（全部为本库模块，无第三方依赖）
-# - mylib_network        : http_server / http_client
-# - mylib_message        : 日志系统 + 全局回调
-# - mylib_communication  : 后台进程拉起（ProcessPipe）
-# - mylib_file           : 资源文件读取 / 可执行文件路径
-# - mylib_parser         : argparse 命令行解析 + json_value 序列化
+# - dswy_network        : http_server / http_client
+# - dswy_message        : 日志系统 + 全局回调
+# - dswy_communication  : 后台进程拉起（ProcessPipe）
+# - dswy_file           : 资源文件读取 / 可执行文件路径
+# - dswy_parser         : argparse 命令行解析 + json_value 序列化
 # - mylib_thread         : 线程池（网络子系统间接依赖）
-# 注：线程池由 mylib_runtime 提供（thread_pool.cpp）；此处链接 mylib_runtime
+# 注：线程池由 dswy_runtime 提供（thread_pool.cpp）；此处链接 dswy_runtime
 target_link_libraries(ai_cli PRIVATE
-    mylib_network
-    mylib_message
-    mylib_communication
-    mylib_file
-    mylib_parser
-    mylib_runtime
-    mylib_runtime_device
-    mylib_ui_terminal
+    dswy_network
+    dswy_message
+    dswy_communication
+    dswy_file
+    dswy_parser
+    dswy_runtime
+    dswy_runtime_device
+    dswy_ui_terminal
 )
 
 # MSVC 下单文件较大，启用 /bigobj 避免对象文件格式限制

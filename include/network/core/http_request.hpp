@@ -5,13 +5,25 @@
  * 表示一个 HTTP 请求，包含方法、URL、头部、查询参数和请求体
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include "http_types.hpp"
 #include "url_parser.hpp"
 #include <string>
 #include <functional>
-#include "config.hpp"
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 namespace network::http {
 
@@ -28,7 +40,7 @@ enum class body_type : uint8_t {
 /**
  * @brief HTTP 请求对象
  */
-struct MYLIB_API request {
+struct DSWY_API request {
     method method_ = method::get;           ///< HTTP 方法
     std::string url_;                       ///< 请求 URL
     version version_ = version::http_1_1;   ///< HTTP 版本

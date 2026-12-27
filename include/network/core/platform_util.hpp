@@ -3,10 +3,20 @@
  * @brief 跨平台系统工具函数（DNS 刷新等）
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
-#include "config.hpp"
 #include <cstdlib>
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
 
 namespace network::util {
 
@@ -18,12 +28,12 @@ namespace network::util {
  * 在 macOS 上尝试 dscacheutil + mDNSResponder。
  */
 inline void flush_dns_cache() noexcept {
-#ifdef MYLIB_PLATFORM_WINDOWS
+#ifdef DSWY_PLATFORM_WINDOWS
     std::system("ipconfig /flushdns");
-#elif defined(MYLIB_PLATFORM_LINUX)
+#elif defined(DSWY_PLATFORM_LINUX)
     std::system("systemd-resolve --flush-caches 2>/dev/null || "
                 "systemctl reload nscd 2>/dev/null || true");
-#elif defined(MYLIB_PLATFORM_MACOS)
+#elif defined(DSWY_PLATFORM_MACOS)
     std::system("dscacheutil -flushcache 2>/dev/null; "
                 "sudo killall -HUP mDNSResponder 2>/dev/null || true");
 #endif

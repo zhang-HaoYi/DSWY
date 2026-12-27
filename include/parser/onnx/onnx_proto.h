@@ -10,11 +10,28 @@
 
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
 #include <map>
 #include <memory>
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 
 namespace parser {
 namespace onnx {
@@ -84,7 +101,7 @@ struct attribute;
 // ======================= 基础结构 =======================
 
 // TensorProto.Segment
-struct tensor_segment {
+struct DSWY_API tensor_segment {
     int64_t begin = 0;
     int64_t end   = 0;
     bool begin_set = false;
@@ -92,30 +109,30 @@ struct tensor_segment {
 };
 
 // 张量形状维度（TensorShapeProto.Dimension）
-struct shape_dimension {
+struct DSWY_API shape_dimension {
     std::string dim_param;
     int64_t     dim_value = 0;
     bool        dim_value_set = false;
 };
 
 // TensorShapeProto
-struct tensor_shape {
+struct DSWY_API tensor_shape {
     std::vector<shape_dimension> dim;
 };
 
 // TypeProto.Tensor
-struct type_tensor {
+struct DSWY_API type_tensor {
     int32_t            elem_type = 0;   // data_type 枚举值
     tensor_shape       shape;
 };
 
 // TypeProto.Sequence
-struct type_sequence {
+struct DSWY_API type_sequence {
     std::shared_ptr<type_proto> elem_type;
 };
 
 // TypeProto
-struct type_proto {
+struct DSWY_API type_proto {
     // tensor 类型（绝大多数模型仅用此）
     std::shared_ptr<type_tensor> tensor;
     std::shared_ptr<type_sequence> sequence;
@@ -123,14 +140,14 @@ struct type_proto {
 };
 
 // ValueInfoProto（输入/输出/中间值描述）
-struct value_info {
+struct DSWY_API value_info {
     std::string name;
     std::shared_ptr<type_proto> type;
     std::string doc_string;
 };
 
 // TensorProto（初始权重 / 常量）
-struct tensor {
+struct DSWY_API tensor {
     std::vector<int64_t> dims;
     int32_t              data_type = static_cast<int32_t>(data_type::undefined);
     std::shared_ptr<tensor_segment> segment;
@@ -188,14 +205,14 @@ struct tensor {
 };
 
 // SparseTensorProto（暂存基本字段）
-struct sparse_tensor {
+struct DSWY_API sparse_tensor {
     std::vector<int64_t> dims;
     std::shared_ptr<tensor> values;
     std::shared_ptr<tensor> indices;
 };
 
 // 属性（AttributeProto）
-struct attribute {
+struct DSWY_API attribute {
     std::string name;
     int32_t type = static_cast<int32_t>(attribute_type::undefined);
     std::string ref_attr_name;   // field 21（属性Ref，引用共享属性）
@@ -222,7 +239,7 @@ struct attribute {
 };
 
 // 算子节点（NodeProto）
-struct node {
+struct DSWY_API node {
     std::vector<std::string> input;
     std::vector<std::string> output;
     std::string name;
@@ -241,7 +258,7 @@ struct node {
 };
 
 // 图（GraphProto）
-struct graph {
+struct DSWY_API graph {
     std::vector<std::shared_ptr<node>> node;
     std::string name;
     std::vector<tensor> initializer;
@@ -261,14 +278,14 @@ struct graph {
 };
 
 // OperatorSetIdProto
-struct operator_set_id {
+struct DSWY_API operator_set_id {
     std::string domain;
     int64_t version = 0;
     bool version_set = false;
 };
 
 // ModelProto
-struct model {
+struct DSWY_API model {
     int64_t ir_version = 0;
     bool ir_version_set = false;
     std::vector<operator_set_id> opset_import;

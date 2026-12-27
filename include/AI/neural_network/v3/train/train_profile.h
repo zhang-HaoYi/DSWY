@@ -3,7 +3,7 @@
 // 方案：docs/compose/plans/2026-12-12-v3执行器train变体生产化.md §6 T6（C7 调试层接线）。
 //
 // ── 与推理调试层（v3/run/profile_layer.h）的关系 ────────────────────────────
-// 开关完全复用推理侧的编译期宏 MYLIB_V3_PROFILE（定义点 include/mylib/debug_profile.h，
+// 开关完全复用推理侧的编译期宏 MYLIB_V3_PROFILE（定义点 include/debug/debug_config.hpp，
 // 缺省 _DEBUG ? 1 : 0：Debug 构型开、Release 构型关）。本层不新增任何开关、不加 CMake
 // option、不改缓存。但产物与 schema 完全独立：
 //   · 推理层：v3_profile.json / v3_profile.csv / v3_profile_frames.csv，13 字段逐算子行；

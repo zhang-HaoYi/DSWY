@@ -33,7 +33,7 @@
 #include <parser/html/dom_node.h>
 ```
 
-头文件内部引入 `<string>`、`<vector>`、`<map>`、`<memory>`、`<optional>`。实现文件额外引入 `message/print.hpp`（`append_child` 写日志）与 `<sstream>`。实现编译进 `mylib_parser` 目标。
+头文件内部引入 `<string>`、`<vector>`、`<map>`、`<memory>`、`<optional>`。实现文件额外引入 `message/print.hpp`（`append_child` 写日志）与 `<sstream>`。实现编译进 `dswy_parser` 目标。
 
 ## 3. 类型定义
 

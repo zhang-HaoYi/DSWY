@@ -19,44 +19,45 @@ endif()
 # 查找 GLFW
 find_package(glfw3 QUIET)
 
-add_library(mylib_ai_network_gpu STATIC
+add_library(dswy_ai_network_gpu STATIC
     gpu_backend.cpp
 )
+add_library(mylib_ai_network_gpu ALIAS dswy_ai_network_gpu)
 
-target_include_directories(mylib_ai_network_gpu
+target_include_directories(dswy_ai_network_gpu
     PUBLIC
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
         $<INSTALL_INTERFACE:include>
 )
 
-target_link_libraries(mylib_ai_network_gpu
-    PUBLIC mylib_message mylib_rhi mylib_ai_network
+target_link_libraries(dswy_ai_network_gpu
+    PUBLIC dswy_message dswy_rhi dswy_ai_network
     PRIVATE OpenGL::GL GLEW::GLEW
 )
 
 # GLFW 依赖
 if(glfw3_FOUND)
-    target_link_libraries(mylib_ai_network_gpu PUBLIC glfw)
-    target_compile_definitions(mylib_ai_network_gpu PUBLIC USE_GLFW)
+    target_link_libraries(dswy_ai_network_gpu PUBLIC glfw)
+    target_compile_definitions(dswy_ai_network_gpu PUBLIC USE_GLFW)
 endif()
 
 # DirectX12 后端（Windows 专用）
 if(WIN32)
     find_package(directx-headers QUIET)
     if(directx-headers_FOUND)
-        target_link_libraries(mylib_ai_network_gpu PRIVATE Microsoft::DirectX-Headers)
+        target_link_libraries(dswy_ai_network_gpu PRIVATE Microsoft::DirectX-Headers)
     endif()
 endif()
 
 # 设置编译选项
-set_target_properties(mylib_ai_network_gpu PROPERTIES
+set_target_properties(dswy_ai_network_gpu PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
 )
 
-target_compile_definitions(mylib_ai_network_gpu
+target_compile_definitions(dswy_ai_network_gpu
     PRIVATE MYLIB_EXPORTS
     PUBLIC AI_GPU_ENABLED
 )

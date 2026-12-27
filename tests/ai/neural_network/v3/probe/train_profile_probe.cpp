@@ -31,7 +31,7 @@
 #include "rhi/device.h"
 #include "rhi/force_register_all.h"
 #include "runtime/thread_pool.hpp"
-#include "mylib/debug_profile.h"
+#include "debug/debug_config.hpp"
 
 #include <algorithm>
 #include <chrono>

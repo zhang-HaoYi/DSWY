@@ -12,7 +12,7 @@
 //   · 关闭态（RHI_HOOK_ENABLE == 0）：rhi_hook.h 整头为空，平台专属头不被
 //     包含，不产生任何钩子槽 / 符号 / 串联依赖。
 
-#include "../../mylib/debug_profile.h"
+#include "../../debug/debug_config.hpp"
 
 #ifdef RHI_HOOK_ENABLE
 #  error "RHI_HOOK_ENABLE 禁止外部覆盖：请走统一 cmake 入口 -DMYLIB_DEBUG_LAYER=ON（cmake/Variables.cmake）"

@@ -4,7 +4,7 @@
 //
 // ── 开关形态（用户裁定，方案 §4）────────────────────────────────────────────
 // 开关 = 编译期宏 `MYLIB_V3_PROFILE`（定义点已迁至中立头
-// include/mylib/debug_profile.h，`profile_switch.h` 只剩兼容 include；缺省
+// include/debug/debug_config.hpp，`profile_switch.h` 只剩兼容 include；缺省
 // `_DEBUG ? 1 : 0` —— Debug 构型开、Release 构型关，两态分支兜底）。**不经 CMake
 // option、不加 -D、不改缓存**（C7 禁改顶层 CMakeLists / cmake/）：
 //   · 关闭（Release 构型缺省 / 显式置 0）：本头的实现声明段与 profile_layer.cpp **整段被 `#if` 剔除**

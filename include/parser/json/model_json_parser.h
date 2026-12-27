@@ -13,6 +13,11 @@
 
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <string>
 #include <vector>
 #include <fstream>
@@ -23,6 +28,18 @@
 #include <nlohmann/json.hpp>
 #include "mylib/result.hpp"
 
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 namespace parser::json {
 
 /// 模型 JSON 解析器
@@ -31,7 +48,7 @@ namespace parser::json {
 /// 伴生 .bin 文件路径由 JSON 路径自动推导：将 .json 扩展名替换为 .bin。
 ///
 /// 使用示例：
-/// ```cpp
+/// 示例：
 /// #include <parser/json/model_json_parser.h>
 ///
 /// nlohmann::json metadata = {{"name", "my_model"}, {"version", "1.0"}};
@@ -49,8 +66,8 @@ namespace parser::json {
 ///
 /// // 仅加载 JSON 元数据
 /// auto meta = parser::json::ModelJsonParser::load_metadata("/path/to/model.json");
-/// ```
-class ModelJsonParser {
+/// 示例结束。
+class DSWY_API ModelJsonParser {
 public:
     /// 保存结果类型
     using save_result = mylib::result<void>;

@@ -15,13 +15,12 @@ endif()
 
 # 已知组件列表（对应 mylib_<name> 目标）
 set(mylib_known_components
-    message  id  config  file  argparse
-    thread  network  communication
+    message  id  config  file  argparse  parser  debug  runtime
+    network  communication
     communication_adb  office
     AI  ai_network  ai_network_gpu  CV_frame  cv_frame_gpu
     rhi  rhi_dx12  rhi_opengl
     UI  ui_core  ui_sdl2  ui_rhi
-    module_loader
     python  aria2  ffmpeg
 )
 
@@ -35,7 +34,7 @@ foreach(_comp ${mylib_FIND_COMPONENTS})
         endif()
     else()
         # 检查是否有命名空间或无命名空间版本的目标
-        if(TARGET "mylib::mylib_${_comp}" OR TARGET "mylib_${_comp}")
+        if(TARGET "mylib::dswy_${_comp}" OR TARGET "dswy_${_comp}" OR TARGET "mylib::mylib_${_comp}" OR TARGET "mylib_${_comp}")
             set(mylib_${_comp}_FOUND TRUE)
         else()
             set(mylib_${_comp}_FOUND FALSE)

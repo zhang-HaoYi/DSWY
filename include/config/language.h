@@ -8,6 +8,10 @@
  * 支持语言文件加载、缓存、线程安全，与message模块原生适配
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与依赖引入）
+// ==============================================================================
+
 #include <string>
 #include <unordered_map>
 #include <shared_mutex>
@@ -18,9 +22,23 @@
 #include <optional>
 
 #include <nlohmann/json.hpp>
+
+#include "../config.hpp"
 #include "../message/print.hpp"
 #include "../file/path.hpp"
 #include "config_error.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_API -> DSWY_API）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_API 与 DSWY_* 规范名）
+// ==============================================================================
 
 namespace config {
 
@@ -32,7 +50,7 @@ namespace config {
      * 
      * 负责语言文件的加载、解析和缓存，提供线程安全的语言文本查询接口
      */
-    class LanguageManager {
+    class DSWY_API LanguageManager {
     public:
         LanguageManager(const LanguageManager&) = delete;
         LanguageManager& operator=(const LanguageManager&) = delete;

@@ -2,7 +2,7 @@
 
 > 位置：`include/communication/llama/`（公共头）+ `src/communication/llama/`（实现，细节在 `detail/`）
 > 命名空间：`comm::llama`（detail 层在 `comm::llama::detail`）
-> CMake 目标：`mylib_communication_llama`（`mylib_add_library`，仅 PUBLIC 依赖 `communication`，不链任何 UI/示例目标）
+> CMake 目标：`dswy_communication_llama`（`mylib_add_library`，仅 PUBLIC 依赖 `communication`，不链任何 UI/示例目标）
 
 ## 模块概述
 
@@ -30,7 +30,7 @@
 cmake -S . -B build/t2 -G "Visual Studio 18 2026" -A x64 ^
   -DCMAKE_TOOLCHAIN_FILE=E:/Environment/c++/vcpkg/scripts/buildsystems/vcpkg.cmake ^
   -DMYLIB_VCPKG_ROOT=E:/Environment/c++/vcpkg -DMYLIB_BUILD_TESTS=ON
-cmake --build build/t2 --config Release --target mylib_communication_llama
+cmake --build build/t2 --config Release --target dswy_communication_llama
 ```
 
 最小可运行示例（启动 → 等就绪 → 推理 → 停止）：
@@ -92,7 +92,7 @@ include/communication/llama/
 ├── llama_api.hpp            # LlamaApi（health/wait_ready/props/complete/get/post）
 ├── llama_server.hpp         # LlamaServer 生命周期门面（PIMPL）
 ├── README.md                # 本文件
-└── detail/                  # 实现细节头（不加 MYLIB_API，公共头不得包含）
+└── detail/                  # 实现细节头（不加 DSWY_API，公共头不得包含）
     ├── http_codec.hpp       # 请求序列化 / 响应解析 / chunked 解码 / 收齐判定
     ├── json_field.hpp       # 顶层字段提取（字符串/整数）+ JSON 字面量编码
     └── server_process.hpp   # ServerProcess（ProcessPipe 薄包装）+ build_server_argv
@@ -159,5 +159,5 @@ auto report = server.stop();                     // report.value().graceful 标�
 - **线程约束**：`LlamaServer` / `LlamaApi` 非线程安全，单线程使用；每个线程需要时各自构造 `LlamaApi` 实例（对象廉价，每次请求独立建连）。
 - **默认传输的定位**：面向本机小 JSON 报文（health/props/completion），`Connection: close` 每请求一连；大文件下载、流式响应（`stream=true`）不在其能力范围，需要时注入自定义 `HttpTransport`。
 - **就绪 ≠ 存活**：`process_alive()` 只说明进程在，`health().ready` 才说明模型加载完成；`wait_ready` 同时覆盖两者。
-- **公共头约束**：本目录公共头不得 include `communication/process_pipe.hpp` 或 `detail/` 头；进程管道只出现在 `detail/server_process`，实现细节不导出（detail 头不加 `MYLIB_API`）。
-- **C8 独立目标**：`mylib_communication_llama` 只链 `communication`，不链接任何 UI/示例目标；注册于 `src/communication/CMakeLists.txt`，可单独构建。
+- **公共头约束**：本目录公共头不得 include `communication/process_pipe.hpp` 或 `detail/` 头；进程管道只出现在 `detail/server_process`，实现细节不导出（detail 头不加 `DSWY_API`）。
+- **C8 独立目标**：`dswy_communication_llama` 只链 `communication`，不链接任何 UI/示例目标；注册于 `src/communication/CMakeLists.txt`，可单独构建。

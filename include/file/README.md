@@ -280,10 +280,10 @@ file 模块
 ### CMake 链接
 
 ```cmake
-target_link_libraries(your_target PRIVATE mylib_file)
+target_link_libraries(your_target PRIVATE dswy_file)
 ```
 
-构建目标：`mylib_file`（静态库，规范别名 `dswy_file`），依赖 `mylib_message`；构建脚本引入 `cmake/DSWYDebugConfig.cmake` 统合调试与条件变量。
+构建目标：`dswy_file`（静态库），依赖 `dswy_message`；构建脚本引入 `cmake/DSWYDebugConfig.cmake` 统合调试与条件变量。
 
 ---
 

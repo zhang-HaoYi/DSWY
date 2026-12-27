@@ -18,12 +18,13 @@ tests/
 ├── rhi/                  # RHI 渲染后端/WebUI 测试
 ├── cv/                   # 计算机视觉测试
 ├── mycloud/              # my-cloud 私有云系统测试
-├── core/                 # 基础模块测试（config/argparse/id/file）
+├── config/               # config 模块测试（test_config）
+├── core/                 # 基础模块测试（argparse 等）
+├── id/                   # id 模块测试（test_id）
+├── file/                 # file 模块测试（test_file）
 ├── misc/                 # 独立测试
-└── release/              # 可执行程序输出目录（按模块分子目录）
-    ├── ai/
-    ├── message/
-    └── ...
+└── <Release|Debug>/      # 输出目录
+    └── tests/<cfg>/<主分支>[/<子分支>]/
 ```
 
 ## 编译方式
@@ -58,19 +59,23 @@ cmake --build build --config Release --target test_message   # message 模块总
 cmake --build build --config Release --target test_runtime   # runtime 模块总编译目标
 cmake --build build --config Release --target test_id        # id 模块总编译目标
 cmake --build build --config Release --target test_file      # file 模块总编译目标
-cmake --build build --config Release --target test_parser    # parser 模块
+cmake --build build --config Release --target test_parser    # parser 模块总编译目标
+cmake --build build --config Release --target test_network   # network 模块总编译目标
+cmake --build build --config Release --target test_communication # communication 模块总编译目标
+cmake --build build --config Release --target test_config    # config 模块总编译目标
 ```
 
 ## 输出路径
 
-所有测试可执行程序统一输出至 `tests/release/<模块名>`：
+所有测试可执行程序统一输出至 `build/tests/<Release|Debug>/<主分支>[/<子分支>]/`（STANDARDS §4.5）：
 
-- AI 模块测试 → `tests/release/ai/`
-- 消息系统测试 → `tests/release/message/`
+- AI 模块测试 → `build/tests/<Release|Debug>/ai/`
+- 消息系统测试 → `build/tests/<Release|Debug>/message/`
+- 网络/解析/通信/配置模块测试 → `build/tests/<Release|Debug>/network|parser|communication|config/`
 - 其他模块依此类推
 
 各模块的输出目录在对应模块的 `CMakeLists.txt` 中通过
-`CMAKE_RUNTIME_OUTPUT_DIRECTORY_<CONFIG>` 统一设置。
+`CMAKE_RUNTIME_OUTPUT_DIRECTORY` 统一设置。
 
 ## 运行测试
 
@@ -137,6 +142,6 @@ test_cv_camera_upscale [camera_id]
 - `mylib_rhi`: 渲染硬件接口
 - `mylib_rhi_opengl`: OpenGL 后端
 - `mylib_rhi_dx12`: DirectX12 后端（Windows）
-- `mylib_debug`: 调试模块（崩溃捕获）
-- `mylib_network`: 网络库（图像下载）
-- `mylib_parser`: 解析器（JSON 解析）
+- `dswy_debug`: 调试模块（崩溃捕获）
+- `dswy_network`: 网络库（图像下载）
+- `dswy_parser`: 解析器（JSON 解析）

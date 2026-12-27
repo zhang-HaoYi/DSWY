@@ -7,7 +7,7 @@
 
 ## 1. 模块定位
 
-T5 的采集/解析层，分三块：最小 XML 解析器（`parse_xml`）、元素树→公共节点树（`build_ui_tree`）、采集层（`capture_ui_xml`）。设备访问经可注入的函数式接口，采集/解析可完全离线单测。detail 头不加 MYLIB_API、不 include process_pipe/thread_pool/memory_token。
+T5 的采集/解析层，分三块：最小 XML 解析器（`parse_xml`）、元素树→公共节点树（`build_ui_tree`）、采集层（`capture_ui_xml`）。设备访问经可注入的函数式接口，采集/解析可完全离线单测。detail 头不加 DSWY_API、不 include process_pipe/thread_pool/memory_token。
 
 ## 2. 类型定义
 

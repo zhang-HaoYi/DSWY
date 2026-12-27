@@ -1,4 +1,20 @@
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 /**
  * @file ffmpeg_wrapper.hpp
@@ -41,7 +57,6 @@
  * @endcode
  */
 
-#include "../../config.hpp"
 #include "../../file/path.hpp"
 #include "../process_pipe.hpp"
 #include "../shared_detail.hpp"
@@ -73,7 +88,7 @@ using ffmpeg_result_t = comm::comm_result<T>;
  * @brief 进度信息结构体
  * @details 包含 FFmpeg 任务执行的实时进度信息
  */
-struct MYLIB_API ProgressInfo {
+struct DSWY_API ProgressInfo {
     double progress_percent = 0.0;      ///< 进度百分比（0-100）
     double current_time = 0.0;          ///< 当前处理时间（秒）
     double total_time = 0.0;            ///< 总时长（秒）
@@ -88,7 +103,7 @@ struct MYLIB_API ProgressInfo {
  * @brief 媒体信息结构体
  * @details 包含媒体文件的元数据信息
  */
-struct MYLIB_API MediaInfo {
+struct DSWY_API MediaInfo {
     std::string filename;               ///< 文件名
     std::string format;                 ///< 格式名称
     double duration = 0.0;              ///< 时长（秒）
@@ -114,7 +129,7 @@ struct MYLIB_API MediaInfo {
  * @brief 任务结果结构体
  * @details 包含任务执行的最终结果
  */
-struct MYLIB_API TaskResult {
+struct DSWY_API TaskResult {
     bool success = false;               ///< 是否成功
     int exit_code = -1;                 ///< 退出码
     std::string error_message;          ///< 错误信息
@@ -145,7 +160,7 @@ using OutputCallback = std::function<void(const std::string&)>;
  * - 实时解析进度信息并回调
  * - 任务完成后自动清理
  */
-class MYLIB_API FFmpegWrapper {
+class DSWY_API FFmpegWrapper {
 public:
     /**
      * @brief 构造函数

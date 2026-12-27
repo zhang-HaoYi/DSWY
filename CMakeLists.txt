@@ -41,7 +41,7 @@ project(${MYLIB_PROJECT_NAME}
 #   exe 目录/D3D12/D3D12Core.dll 与 d3d12SDKLayers.dll（D3D12SDKPath 相对口径）
 #   exe 目录/dxcompiler.dll 与 dxil.dll（DXC 运行时）
 #   exe 目录/DXC/include/dx/linalg.h（SM 6.10 着色器包含路径）
-# 只链接 mylib_rhi 的可执行文件才导出 D3D12SDKVersion / D3D12SDKPath；其他可执行
+# 只链接 dswy_rhi 的可执行文件才导出 D3D12SDKVersion / D3D12SDKPath；其他可执行
 # 文件仅多出复制动作，不产生 SDK 符号引用。
 set(MYLIB_AGILITY_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/agility-1.621")
 set(MYLIB_DXC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dxc-1.10.2611.19")
@@ -151,30 +151,31 @@ mylib_log_config("vcpkg模式" "${MYLIB_VCPKG_EFFECTIVE_MODE}")
 # ==============================================================================
 # hwinfo 可信静态清单封装（仅 Windows 接入 lfreist-hwinfo；非 Windows 不引入依赖）
 # ==============================================================================
-add_library(mylib_runtime_hwinfo STATIC
+add_library(dswy_runtime_hwinfo STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/device/hwinfo_snapshot.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/runtime/device/hwinfo_snapshot.hpp
 )
+add_library(mylib_runtime_hwinfo ALIAS dswy_runtime_hwinfo)
 # 输出目录统一登记（T5）：与 src/runtime 模块库同位，落 <构建根>/src/runtime/<cfg>
-mylib_set_output_directory(mylib_runtime_hwinfo KIND library MODULE runtime)
-target_include_directories(mylib_runtime_hwinfo PUBLIC
+mylib_set_output_directory(dswy_runtime_hwinfo KIND library MODULE runtime)
+target_include_directories(dswy_runtime_hwinfo PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
 if(WIN32)
     find_package(lfreist-hwinfo CONFIG REQUIRED)
     # 安装树导出不引用外部 imported 目标，构建树照常获得 lfreist-hwinfo 符号面
-    target_link_libraries(mylib_runtime_hwinfo PUBLIC
+    target_link_libraries(dswy_runtime_hwinfo PUBLIC
         $<BUILD_INTERFACE:lfreist-hwinfo::hwinfo>)
     mylib_log_config("lfreist-hwinfo" "已找到（Windows 可信字段封装）")
 endif()
 if(MSVC)
     # WMI/COM 异常捕获需要完整 C++ 栈展开语义
-    target_compile_options(mylib_runtime_hwinfo PUBLIC /EHsc)
+    target_compile_options(dswy_runtime_hwinfo PUBLIC /EHsc)
 endif()
-mylib_set_platform_definitions(mylib_runtime_hwinfo)
-mylib_set_platform_compile_options(mylib_runtime_hwinfo)
-mylib_link_platform_libs(mylib_runtime_hwinfo)
+mylib_set_platform_definitions(dswy_runtime_hwinfo)
+mylib_set_platform_compile_options(dswy_runtime_hwinfo)
+mylib_link_platform_libs(dswy_runtime_hwinfo)
 
 # ==============================================================================
 # RHI 后端存在性宏（全局，必须在 add_subdirectory(src) 前定义）
@@ -200,7 +201,7 @@ endif()
 # ── Vulkan 后端（T3）：开关 + 依赖门禁，非平台门禁 ──
 # MYLIB_RHI_VULKAN_ENABLED 是宏与目标的**唯一事实源**：本处计算一次，
 # src/rhi_vulkan/CMakeLists.txt 用同一变量决定是否建目标（return() 跳过），
-# 因此「MYLIB_RHI_HAS_VULKAN 宏定义条件」与「mylib_rhi_vulkan 目标存在条件」
+# 因此「MYLIB_RHI_HAS_VULKAN 宏定义条件」与「dswy_rhi_vulkan 目标存在条件」
 # 严格一致（同源同值，不靠两处表达式各自求值）。
 # 开关 OFF 时不 find_package(Vulkan)、不定义宏 ⇒ 不带 vk 配置完全不需要 Vulkan。
 set(MYLIB_RHI_VULKAN_ENABLED OFF)
@@ -225,21 +226,19 @@ add_subdirectory(src)
 # 伞状目标：统一链接所有已构建的 mylib_ 模块（主库编译名 dswy）
 # ==============================================================================
 set(_MYLIB_UMBRELLA_SUBTARGETS
-    mylib_debug     mylib_message   mylib_id        mylib_config    mylib_file      mylib_argparse
-    mylib_parser
-    mylib_parser    mylib_thread    mylib_network   mylib_communication
-    mylib_communication_adb   mylib_office
-    mylib_ai_client     mylib_ai_neural_network
-    mylib_ai_network    mylib_ai_network_gpu
-    mylib_ai_tool
-    mylib_ai_agent
-    mylib_CV        mylib_rhi       mylib_rhi_dx12      mylib_rhi_opengl
-    mylib_cv_screenshot    mylib_rhi_hook    mylib_cv_screenshot_hook
-    mylib_engine
-    mylib_UI        mylib_ui_sdl2   mylib_ui_rhi        mylib_ui_core
-    mylib_ui_terminal
-    mylib_module_loader
-    mylib_python    mylib_aria2        mylib_ffmpeg    mylib_docker
+    dswy_debug     dswy_message   dswy_id        dswy_config    dswy_file      dswy_argparse
+    dswy_parser    dswy_network   dswy_communication
+    dswy_communication_adb   dswy_office
+    dswy_ai_client     dswy_ai_neural_network
+    dswy_ai_network    dswy_ai_network_gpu
+    dswy_ai_tool
+    dswy_ai_agent
+    dswy_CV        dswy_rhi       dswy_rhi_dx12      dswy_rhi_opengl
+    dswy_cv_screenshot    dswy_rhi_hook    dswy_cv_screenshot_hook
+    dswy_engine
+    dswy_UI        dswy_ui_sdl2   dswy_ui_rhi        dswy_ui_core
+    dswy_ui_terminal
+    dswy_python    dswy_aria2        dswy_ffmpeg    dswy_docker
 )
 set(_MYLIB_UMBRELLA_LIBS "")
 foreach(_t ${_MYLIB_UMBRELLA_SUBTARGETS})
@@ -258,14 +257,14 @@ add_library(dswy STATIC "${_DSWY_ANCHOR_CPP}")
 target_link_libraries(dswy PUBLIC ${_MYLIB_UMBRELLA_LIBS})
 # T3 Vulkan 后端：伞状目标**仅以 BUILD_INTERFACE 挂入**。
 # 原因：cmake/InstallRules.cmake 的导出集 MYLIB_ALL_TARGETS 尚未收录
-# mylib_rhi_vulkan（该文件不在 T3 允许修改清单内），若直接放进上面的
+# dswy_rhi_vulkan（该文件不在 T3 允许修改清单内），若直接放进上面的
 # INTERFACE 链接列表，install(EXPORT) 生成阶段会报
-# 「requires target "mylib_rhi_vulkan" that is not in any export set」而失败。
+# 「requires target "dswy_rhi_vulkan" that is not in any export set」而失败。
 # BUILD_INTERFACE 包装 ⇒ 安装树导出不引用它（安装树消费者重编译时
 # MYLIB_RHI_HAS_VULKAN 未定义、无需该符号），构建树消费者照常获得
 # 符号面补链（触达 instance()/force_register_all 的 TU 须链全部已构建后端）。
-if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(dswy PUBLIC $<BUILD_INTERFACE:mylib_rhi_vulkan>)
+if(TARGET dswy_rhi_vulkan)
+    target_link_libraries(dswy PUBLIC $<BUILD_INTERFACE:dswy_rhi_vulkan>)
 endif()
 mylib_log_config("伞状目标 dswy" "已创建，包含 ${_MYLIB_UMBRELLA_LIBS} 个模块")
 

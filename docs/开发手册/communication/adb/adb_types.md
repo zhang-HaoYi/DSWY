@@ -15,7 +15,7 @@
 
 | 字段 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `adb_path` | `string` | "" | adb 路径；空=按「显式 > `MYLIB_ADB_PATH` > PATH」解析 |
+| `adb_path` | `string` | "" | adb 路径；空=按「显式 > `DSWY_ADB_PATH` > PATH」解析 |
 | `serial` | `string` | "" | 设备序列号；空=不追加 `-s`（多设备时 adb 自行报错） |
 | `exec_timeout_ms` | `int` | 15000 | 一次性命令默认超时 |
 | `shell_start_timeout_ms` | `int` | 3000 | 持久 shell 启动后等待可用预算（当前仅日志/上层轮询） |

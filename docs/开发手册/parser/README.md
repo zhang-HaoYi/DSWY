@@ -21,7 +21,7 @@ parser 是文本与数据结构的统一解析分支，解决四件事：
 | 异常边界 | 解析入口不抛异常；值访问器（`as_*`）类型不符抛 `std::runtime_error`；argparse 两套实现用异常报错 |
 | 命名空间 | 顶层 `parser`，二级按子目录 `core`、`html`、`json`、`yaml`、`onnx`、`argparse` |
 | 路径写法 | 文档内路径自仓库根开始，如 `include/parser/yaml/yaml_parser.h` |
-| 编译单元 | header-only 模块直接包含即可；带 `.cpp` 的模块编译进 `mylib_parser` 目标 |
+| 编译单元 | header-only 模块直接包含即可；带 `.cpp` 的模块编译进 `dswy_parser` 目标 |
 
 ## 2. 文件清单与归属
 
@@ -75,7 +75,7 @@ parser 是文本与数据结构的统一解析分支，解决四件事：
 | `src/parser/yaml_parser.cpp` | yaml_value 与 yaml_parser 实现 |
 | `src/parser/onnx_parser.cpp` | ONNX 解析实现 |
 | `src/parser/onnx_writer.cpp` | ONNX 序列化实现 |
-| `src/parser/CMakeLists.txt` | 库目标 `mylib_parser`、源文件列表、JS 引擎开关 |
+| `src/parser/CMakeLists.txt` | 库目标 `dswy_parser`、源文件列表、JS 引擎开关 |
 
 ### 2.3 本手册文件
 
@@ -180,19 +180,34 @@ include/parser/json/model_json_parser.h
 
 ### 5.1 构建与链接
 
-库目标由 `src/parser/CMakeLists.txt` 定义，名字 `mylib_parser`，依赖 `file` 模块（ONNX 宽路径读取）。业务目标链接：
+库目标由 `src/parser/CMakeLists.txt` 定义，`dswy_parser`，依赖 `file` 模块（ONNX 宽路径读取）。公开头统一引入 `include/config.hpp`，以 `DSWY_API` 为导出宏（兼容别名 `MYLIB_API`）。业务目标链接：
 
 ```cmake
-target_link_libraries(my_app PRIVATE mylib_parser)
+target_link_libraries(my_app PRIVATE dswy_parser)
 ```
 
 可选 JS 引擎：
 
 ```cmake
-set(MYLIB_PARSER_ENABLE_JS ON)   # 启用 QuickJS-ng，定义 MYLIB_PARSER_JS_ENABLED=1
+set(DSWY_PARSER_ENABLE_JS ON)   # 启用 QuickJS-ng，定义 DSWY_PARSER_JS_ENABLED=1
 ```
 
 找不到 quickjs-ng 时 CMake 告警并退回 null 实现，见 [html/js_bridge.md §5](html/js_bridge.md#5-行为详解)。
+
+| 项目 | 规范名 | 兼容旧名 | 说明 |
+|---|---|---|---|
+| 库目标 | `dswy_parser` | `mylib_parser` | `add_library(mylib_parser ALIAS dswy_parser)` |
+| JS 开关 | `DSWY_PARSER_ENABLE_JS` | `MYLIB_PARSER_ENABLE_JS` | CMake 条件变量 |
+| JS 引擎宏 | `DSWY_PARSER_JS_ENABLED` | `MYLIB_PARSER_JS_ENABLED` | 条件编译宏，由 debug 统合层登记 |
+| 模块存在性 | `DSWY_PARSER_ENABLED` | `MYLIB_PARSER_ENABLED` | 由 `cmake/DSWYDebugConfig.cmake` 统合 |
+| nlohmann 兼容 | `DSWY_USE_NLOHMANN_JSON_COMPAT` | `MYLIB_USE_NLOHMANN_JSON_COMPAT` | 仅 `json/nlohmann_compat.h` |
+| 导出宏 | `DSWY_API` | `MYLIB_API` | 定义于 `include/config.hpp` |
+
+测试目标（STANDARDS §4.5/§4.6）：聚合目标 `test_parser` 覆盖本目录全部测试；原 parser 单测改为 `test_parser_entry`，全部产物输出至 `build/tests/<Release|Debug>/parser/`。
+
+```cmake
+cmake --build build --config Release --target test_parser
+```
 
 ### 5.2 最小示例
 
@@ -261,12 +276,12 @@ my_lib
 依赖树：
 
 ```text
-mylib_parser
+dswy_parser
 ├── include/mylib/result.hpp     错误码与结果包装
 ├── include/file/file.hpp        ONNX 宽路径读取（仅 onnx_parser.cpp）
 ├── message/print.hpp            日志输出
 ├── nlohmann/json.hpp            仅 model_json_parser、nlohmann_compat
-└── quickjs-ng（可选）            仅 quickjs_ng_context，CMake 选项 MYLIB_PARSER_ENABLE_JS
+└── quickjs-ng（可选）            仅 quickjs_ng_context，CMake 选项 DSWY_PARSER_ENABLE_JS
 ```
 
 | 平台或场景 | 差异 | 后端或限制 |

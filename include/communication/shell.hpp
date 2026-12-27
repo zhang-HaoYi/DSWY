@@ -8,10 +8,25 @@
  */
 
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 #include <string>
 #include <stdexcept>
-#include "config.hpp"
 
 namespace comm {
 
@@ -26,7 +41,7 @@ namespace comm {
  * 退出码语义：非零退出码一律上抛，不再把失败命令记成执行成功；
  * 探测类调用方（GPU 显存探测）靠它拿到可观测的失败信号。
  */
-MYLIB_API std::string shell(const std::string& cmd, bool fail_on_empty_output = false);
+DSWY_API std::string shell(const std::string& cmd, bool fail_on_empty_output = false);
 
 /**
  * @brief 执行Shell命令（宽字符，Windows 下用 _wpopen）
@@ -37,6 +52,6 @@ MYLIB_API std::string shell(const std::string& cmd, bool fail_on_empty_output = 
  * 用于路径含中文等非 ASCII 字符的场景，避免窄字符编码问题。
  * 退出码语义与 shell() 一致：非零退出码一律上抛。
  */
-MYLIB_API std::string shell_w(const std::wstring& cmd);
+DSWY_API std::string shell_w(const std::wstring& cmd);
 
 }

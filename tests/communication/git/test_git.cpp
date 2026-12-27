@@ -100,18 +100,36 @@ std::string self_executable_path() {
 /// 说明：Windows 环境变量内部为 UTF-16，这里用宽字符 API 读取再转 UTF-8，
 /// 避免含中文的路径被按 ACP 来回转码变成乱码。
 std::string get_env_var(const char* name) {
+    std::string value;
 #ifdef _WIN32
-    const wchar_t* raw = _wgetenv(std::wstring(name, name + std::char_traits<char>::length(name))
-                                      .c_str());
-    return raw == nullptr ? std::string() : detail::path_text::to_utf8(std::wstring(raw));
+    const auto read_wide = [](const std::string& key) {
+        const wchar_t* raw = _wgetenv(std::wstring(key.begin(), key.end()).c_str());
+        return raw == nullptr ? std::string() : detail::path_text::to_utf8(std::wstring(raw));
+    };
+    value = read_wide(name);
+    const std::string key(name);
+    if (value.empty() && key.compare(0, 5, "DSWY_") == 0) {
+        value = read_wide("MYLIB_" + key.substr(5));
+    }
 #else
     const char* raw = std::getenv(name);
-    return raw == nullptr ? std::string() : std::string(raw);
+    if (raw != nullptr) value = raw;
+    const std::string key(name);
+    if (value.empty() && key.compare(0, 5, "DSWY_") == 0) {
+        const char* legacy = std::getenv(("MYLIB_" + key.substr(5)).c_str());
+        if (legacy != nullptr) value = legacy;
+    }
 #endif
+    return value;
 }
 
 /// 写环境变量（空串等价于删除该变量；Windows 走宽字符 API，见 get_env_var 说明）
 void set_env_var(const char* name, const std::string& value) {
+    const std::string key(name);
+    if (key.compare(0, 5, "DSWY_") == 0) {
+        // 同步清理同源 MYLIB_* 旧键，避免回退读取干扰测试确定性
+        set_env_var(("MYLIB_" + key.substr(5)).c_str(), "");
+    }
 #ifdef _WIN32
     const std::wstring wide_name(name, name + std::char_traits<char>::length(name));
     if (value.empty()) {
@@ -457,7 +475,7 @@ DEBUG_TEST(git_normalize, timeout_exit_and_success) {
 }
 
 // ============================================================================
-// 路径解析（显式 > MYLIB_GIT_PATH > PATH）
+// 路径解析（显式 > DSWY_GIT_PATH > PATH）
 // ============================================================================
 
 DEBUG_TEST(git_config, validate_executable) {
@@ -497,20 +515,20 @@ DEBUG_TEST(git_config, resolve_priority_env_and_explicit) {
     DEBUG_EXPECT_EQ(static_cast<int>(explicit_miss.error()),
                     static_cast<int>(GitError::git_path_invalid));
 
-    // 3) 环境变量 MYLIB_GIT_PATH 覆盖 PATH（测试内设置并还原）
-    const std::string saved = get_env_var("MYLIB_GIT_PATH");
-    set_env_var("MYLIB_GIT_PATH", self);
+    // 3) 环境变量 DSWY_GIT_PATH 覆盖 PATH（测试内设置并还原）
+    const std::string saved = get_env_var("DSWY_GIT_PATH");
+    set_env_var("DSWY_GIT_PATH", self);
     auto env_hit = resolve_git_path("");
-    set_env_var("MYLIB_GIT_PATH", saved);
+    set_env_var("DSWY_GIT_PATH", saved);
     DEBUG_EXPECT_TRUE(env_hit.ok());
     if (env_hit.ok()) {
         DEBUG_EXPECT_EQ(env_hit.value(), self);
     }
 
     // 4) 环境变量非法：失败不回退到 PATH
-    set_env_var("MYLIB_GIT_PATH", "X:/no/such/git.exe");
+    set_env_var("DSWY_GIT_PATH", "X:/no/such/git.exe");
     auto env_miss = resolve_git_path("");
-    set_env_var("MYLIB_GIT_PATH", saved);
+    set_env_var("DSWY_GIT_PATH", saved);
     DEBUG_EXPECT_FALSE(env_miss.ok());
     DEBUG_EXPECT_EQ(static_cast<int>(env_miss.error()),
                     static_cast<int>(GitError::git_path_invalid));
@@ -832,7 +850,7 @@ DEBUG_TEST(git_progress, process_runner_streams_stdout_and_stderr) {
 
 DEBUG_TEST(git_fixture, version_output) {
     if (!git_available()) {
-        print_skip("git_fixture.version_output: 本机无 git（PATH/MYLIB_GIT_PATH 均未命中）");
+        print_skip("git_fixture.version_output: 本机无 git（PATH/DSWY_GIT_PATH 均未命中）");
         DEBUG_EXPECT_TRUE(true);
         return;
     }
@@ -846,7 +864,7 @@ DEBUG_TEST(git_fixture, version_output) {
 
 DEBUG_TEST(git_fixture, clone_then_pull_roundtrip) {
     if (!git_available()) {
-        print_skip("git_fixture.clone_then_pull_roundtrip: 本机无 git（PATH/MYLIB_GIT_PATH 均未命中）");
+        print_skip("git_fixture.clone_then_pull_roundtrip: 本机无 git（PATH/DSWY_GIT_PATH 均未命中）");
         DEBUG_EXPECT_TRUE(true);
         return;
     }
@@ -906,7 +924,7 @@ DEBUG_TEST(git_fixture, clone_then_pull_roundtrip) {
 
 DEBUG_TEST(git_fixture, clone_missing_source_reports_nonzero) {
     if (!git_available()) {
-        print_skip("git_fixture.clone_missing_source_reports_nonzero: 本机无 git（PATH/MYLIB_GIT_PATH 均未命中）");
+        print_skip("git_fixture.clone_missing_source_reports_nonzero: 本机无 git（PATH/DSWY_GIT_PATH 均未命中）");
         DEBUG_EXPECT_TRUE(true);
         return;
     }

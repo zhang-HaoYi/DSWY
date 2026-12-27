@@ -9,6 +9,7 @@
 #include "communication/git/git_config.hpp"
 #include "communication/git/detail/path_text.hpp"
 #include "message/print.hpp"
+#include "debug/env.hpp"
 
 #include <cstdlib>
 #include <exception>
@@ -28,7 +29,7 @@ namespace comm::git {
 namespace {
 
 /// 环境变量名（git 路径覆盖）
-constexpr const char* kGitPathEnvVar = "MYLIB_GIT_PATH";
+constexpr const char* kGitPathEnvVar = "DSWY_GIT_PATH";
 
 #ifdef _WIN32
 /// Windows 下 git 可执行文件名
@@ -95,14 +96,17 @@ std::vector<std::filesystem::path> search_path_entries() {
     return entries;
 }
 
-/// 读取 MYLIB_GIT_PATH（UTF-8）；未设置返回空串
+/// 读取 DSWY_GIT_PATH（UTF-8），未设置或空值时回退 MYLIB_GIT_PATH 旧键；未设置返回空串
 std::string read_git_path_env() {
 #ifdef _WIN32
-    const wchar_t* raw = _wgetenv(L"MYLIB_GIT_PATH");
+    const wchar_t* raw = _wgetenv(L"DSWY_GIT_PATH");
+    if (raw == nullptr || raw[0] == L'\0') {
+        raw = _wgetenv(L"MYLIB_GIT_PATH");
+    }
     return raw == nullptr ? std::string() : detail::path_text::to_utf8(std::wstring(raw));
 #else
-    const char* raw = std::getenv(kGitPathEnvVar);
-    return raw == nullptr ? std::string() : std::string(raw);
+    std::string value;
+    return mylib::debug::env_on(kGitPathEnvVar, value) ? value : std::string();
 #endif
 }
 
@@ -156,13 +160,13 @@ GitResult<std::string> resolve_git_path(const std::string& explicit_path) {
             return GitResult<std::string>::success(resolved);
         }
 
-        // 2) 环境变量 MYLIB_GIT_PATH
+        // 2) 环境变量 DSWY_GIT_PATH
         const std::string env_path = read_git_path_env();
         if (!env_path.empty()) {
             auto validated = validate_git_executable(env_path);
             if (!validated.ok()) {
                 return GitResult<std::string>::failure(validated.error(),
-                                                        "环境变量 MYLIB_GIT_PATH: " +
+                                                        "环境变量 DSWY_GIT_PATH: " +
                                                             validated.message());
             }
             const std::filesystem::path fs_path = detail::path_text::from_utf8(env_path);
@@ -170,9 +174,9 @@ GitResult<std::string> resolve_git_path(const std::string& explicit_path) {
             if (resolved.empty()) {
                 return GitResult<std::string>::failure(
                     GitError::git_path_invalid,
-                    "环境变量 MYLIB_GIT_PATH 路径无法转换为 UTF-8: " + env_path);
+                    "环境变量 DSWY_GIT_PATH 路径无法转换为 UTF-8: " + env_path);
             }
-            print(MES::_log, "<git> 使用环境变量 MYLIB_GIT_PATH: " + resolved);
+            print(MES::_log, "<git> 使用环境变量 DSWY_GIT_PATH: " + resolved);
             return GitResult<std::string>::success(resolved);
         }
 
@@ -202,7 +206,7 @@ GitResult<std::string> resolve_git_path(const std::string& explicit_path) {
 
     return GitResult<std::string>::failure(
         GitError::git_not_found,
-        "未找到 git 可执行文件（显式路径/MYLIB_GIT_PATH/PATH 均未命中）");
+        "未找到 git 可执行文件（显式路径/DSWY_GIT_PATH/PATH 均未命中）");
 }
 
 } // namespace comm::git

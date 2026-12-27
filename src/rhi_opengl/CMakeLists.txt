@@ -20,11 +20,12 @@ endif()
 find_package(glfw3 QUIET)
 
 # OpenGL 后端库
-add_library(mylib_rhi_opengl STATIC
+add_library(dswy_rhi_opengl STATIC
     gl_backend_register.cpp
 )
+add_library(mylib_rhi_opengl ALIAS dswy_rhi_opengl)
 
-target_include_directories(mylib_rhi_opengl
+target_include_directories(dswy_rhi_opengl
     PUBLIC
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
@@ -32,13 +33,13 @@ target_include_directories(mylib_rhi_opengl
 )
 
 # 依赖 RHI 核心接口
-target_link_libraries(mylib_rhi_opengl
-    PUBLIC mylib_rhi
-    PRIVATE mylib_message
+target_link_libraries(dswy_rhi_opengl
+    PUBLIC dswy_rhi
+    PRIVATE dswy_message
 )
 
 # OpenGL 库链接
-target_link_libraries(mylib_rhi_opengl
+target_link_libraries(dswy_rhi_opengl
     PUBLIC 
         OpenGL::GL
         GLEW::GLEW
@@ -46,17 +47,17 @@ target_link_libraries(mylib_rhi_opengl
 
 # GLFW 依赖（如果可用）
 if(glfw3_FOUND)
-    target_link_libraries(mylib_rhi_opengl PUBLIC glfw)
-    target_compile_definitions(mylib_rhi_opengl PRIVATE USE_GLFW)
+    target_link_libraries(dswy_rhi_opengl PUBLIC glfw)
+    target_compile_definitions(dswy_rhi_opengl PRIVATE USE_GLFW)
 endif()
 
 # 编译定义
-target_compile_definitions(mylib_rhi_opengl
+target_compile_definitions(dswy_rhi_opengl
     PRIVATE
         MYLIB_EXPORTS
 )
 
 # 设置属性
-set_target_properties(mylib_rhi_opengl PROPERTIES
+set_target_properties(dswy_rhi_opengl PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )

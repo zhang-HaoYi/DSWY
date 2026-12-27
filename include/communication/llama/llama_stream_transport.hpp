@@ -1,5 +1,24 @@
+#ifndef DSWY_COMMUNICATION_LLAMA_LLAMA_STREAM_TRANSPORT_HPP
+#define DSWY_COMMUNICATION_LLAMA_LLAMA_STREAM_TRANSPORT_HPP
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
 #ifndef MYLIB_COMMUNICATION_LLAMA_LLAMA_STREAM_TRANSPORT_HPP
-#define MYLIB_COMMUNICATION_LLAMA_LLAMA_STREAM_TRANSPORT_HPP
+#  define MYLIB_COMMUNICATION_LLAMA_LLAMA_STREAM_TRANSPORT_HPP
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 #include <cstdint>
 #include <functional>
@@ -7,7 +26,6 @@
 #include <string>
 
 #include "communication/llama/llama_transport.hpp"
-#include "config.hpp"
 
 namespace comm {
 namespace llama {
@@ -31,7 +49,7 @@ using StreamCallback = std::function<void(const StreamEvent&)>;
 // 通用流式 HTTP 传输接口。
 // 与收齐式 HttpTransport 并列：send() 在读取响应体期间逐块解析并按 SSE 事件回调，
 // 不在内存中堆叠完整响应体。
-class MYLIB_API StreamTransport {
+class DSWY_API StreamTransport {
 public:
     virtual ~StreamTransport() = default;
 
@@ -43,7 +61,7 @@ public:
 // 构造基于 socket 的通用流式 HTTP 传输实现。
 // 该实现直接走 socket 读取响应体，绕开 http_client 的 chunked 4096 静默截断缺陷；
 // 流式传输不依赖 EOF 判定结束，仅依据 SSE 事件边界（流末 data:[DONE] 或 HTTP 层结束）。
-MYLIB_API std::shared_ptr<StreamTransport> make_stream_socket_transport();
+DSWY_API std::shared_ptr<StreamTransport> make_stream_socket_transport();
 
 }  // namespace llama
 }  // namespace comm

@@ -23,12 +23,12 @@ target_include_directories(docker-helper PRIVATE
 
 # 链接依赖库
 target_link_libraries(docker-helper PRIVATE
-    mylib_network
-    mylib_file
-    mylib_message
-    mylib_communication
-    mylib_runtime
-    mylib_parser
+    dswy_network
+    dswy_file
+    dswy_message
+    dswy_communication
+    dswy_runtime
+    dswy_parser
 )
 
 # 复制资源文件到输出目录

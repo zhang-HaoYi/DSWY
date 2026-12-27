@@ -42,7 +42,7 @@ yaml_parser.h
 └── "yaml_value.h"          → include/parser/yaml/yaml_value.h
 ```
 
-实现文件使用 `<cctype>`、`<cmath>`、`<cstdlib>`、`<fstream>`、`<sstream>`、`<stdexcept>`，无第三方依赖。实现编译进 `mylib_parser` 目标。
+实现文件使用 `<cctype>`、`<cmath>`、`<cstdlib>`、`<fstream>`、`<sstream>`、`<stdexcept>`，无第三方依赖。实现编译进 `dswy_parser` 目标。
 
 ## 3. 类型定义
 

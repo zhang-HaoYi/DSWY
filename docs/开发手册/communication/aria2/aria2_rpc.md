@@ -38,7 +38,7 @@
 ```
 ```text
 aria2_rpc.hpp
-├── ../../config.hpp                  → MYLIB_API
+├── ../../config.hpp                  → DSWY_API
 ├── ../shared_detail.hpp              → comm::detail 工具
 ├── detail/aria2_types.hpp            → task_status / rpc_response（含 nlohmann/json.hpp）
 ├── detail/aria2_rpc_transport.hpp    → rpc_transport（含 httplib.h）

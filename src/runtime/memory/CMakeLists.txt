@@ -29,10 +29,9 @@ mylib_add_library(
 )
 
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（其他模块仍可引用 MYLIB_MEMORY_SOURCES / mylib_runtime_memory）
+# 变量别名向后兼容区（其他模块仍可引用 MYLIB_MEMORY_SOURCES / dswy_runtime_memory）
 # ------------------------------------------------------------------------------
 set(MYLIB_MEMORY_SOURCES "${DSWY_MEMORY_SOURCES}")
-add_library(dswy_runtime_memory ALIAS mylib_runtime_memory)
 
 # ------------------------------------------------------------------------------
 # 正文要求合规区（仅使用 DSWY_* 变量与 dswy_* 目标名）

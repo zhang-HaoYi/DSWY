@@ -3,31 +3,47 @@
 /**
  * @file config.hpp
  * @brief 配置文件管理模块
- * 
+ *
  * 提供配置文件的加载、解析和缓存功能，支持嵌套键名查询，线程安全
  */
 
-#include <string>
-#include <vector>
-#include <optional>
-#include <shared_mutex>
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与依赖引入）
+// ==============================================================================
+
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
-#include "../message/print.hpp"
 #include "../config.hpp"
+#include "../message/print.hpp"
 #include "config_error.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_API -> DSWY_API；mylib::result 保持兼容）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_API 与 DSWY_* 规范名）
+// ==============================================================================
 
 namespace config {
 
     namespace sf = std::filesystem;
     using json = nlohmann::json;
 
-    class MYLIB_API ConfigManager {
+    class DSWY_API ConfigManager {
     public:
         ConfigManager(const ConfigManager&) = delete;
         ConfigManager& operator=(const ConfigManager&) = delete;
@@ -67,13 +83,13 @@ namespace config {
         mutable std::shared_mutex mutex_;
     };
 
-    MYLIB_API ConfigManager& get_config();
+    DSWY_API ConfigManager& get_config();
 
-    MYLIB_API config_result<void> load_config(const std::string& config_path = "res/config.json");
-    MYLIB_API config_result<bool> config_has(const std::string& key);
-    MYLIB_API config_result<std::string> config_get_string(const std::string& key);
-    MYLIB_API config_result<int> config_get_int(const std::string& key);
-    MYLIB_API config_result<double> config_get_double(const std::string& key);
-    MYLIB_API config_result<bool> config_get_bool(const std::string& key);
+    DSWY_API config_result<void> load_config(const std::string& config_path = "res/config.json");
+    DSWY_API config_result<bool> config_has(const std::string& key);
+    DSWY_API config_result<std::string> config_get_string(const std::string& key);
+    DSWY_API config_result<int> config_get_int(const std::string& key);
+    DSWY_API config_result<double> config_get_double(const std::string& key);
+    DSWY_API config_result<bool> config_get_bool(const std::string& key);
 
 } // namespace config

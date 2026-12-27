@@ -367,7 +367,7 @@ adb_result<void> touch_input::Impl::connect_locked() {
         }
     }
 
-    // 1) 获得后端：测试注入优先，否则走真实 adb（显式 > MYLIB_ADB_PATH > PATH）
+    // 1) 获得后端：测试注入优先，否则走真实 adb（显式 > DSWY_ADB_PATH > PATH）
     adb_config adb;
     adb.serial = config.serial;
     adb.adb_path = config.adb_path; // C8：显式绑定路径必须传入后端（含测试注入，便于守门）
@@ -567,7 +567,7 @@ adb_result<void> touch_input::Impl::tap_locked(double x, double y) {
             prepared, mapper);
         return dispatch_plan(plan, "sendevent");
     }
-    // input 兜底：一条 `input tap`（1 个 Java 进程）
+    // input 兜底：一条 input tap（1 个 Java 进程）
     return dispatch_plan(
         detail::plan_input_tap(logical_to_input(prepared.down.x), logical_to_input(prepared.down.y)),
         "input tap");
@@ -593,7 +593,7 @@ adb_result<void> touch_input::Impl::swipe_locked(double x1, double y1, double x2
             prepared, mapper);
         return dispatch_plan(plan, "sendevent");
     }
-    // input 兜底：一条 `input swipe ...`（1 个 Java 进程）
+    // input 兜底：一条 input swipe ...（1 个 Java 进程）
     int duration = duration_ms;
     if (duration < 1) {
         duration = 1;
@@ -623,7 +623,7 @@ adb_result<void> touch_input::Impl::perform_locked(const gesture& input_gesture)
             prepared, mapper);
         return dispatch_plan(plan, "sendevent");
     }
-    // input 兜底自由轨迹：`input motionevent` 序列（每点一个进程）
+    // input 兜底自由轨迹：input motionevent 序列（每点一个进程）
     return dispatch_plan(detail::plan_input_gesture(effective, prepared), "input motionevent");
 }
 

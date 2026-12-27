@@ -19,9 +19,9 @@ mylib_add_library(
 )
 
 # 复制整个 res 目录到输出目录
-add_custom_command(TARGET mylib_ai_tool POST_BUILD
+add_custom_command(TARGET dswy_ai_tool POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/res"
-        "$<TARGET_FILE_DIR:mylib_ai_tool>/res"
+        "$<TARGET_FILE_DIR:dswy_ai_tool>/res"
     COMMENT "复制 AI 工具模块 内置工具 到输出目录res"
 )

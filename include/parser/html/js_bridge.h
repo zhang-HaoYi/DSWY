@@ -5,14 +5,31 @@
  * @brief JS 接口抽象层
  *
  * 纯虚接口，不依赖任何 JS 引擎头文件。
- * 通过 CMake 选项 MYLIB_PARSER_ENABLE_JS 控制是否链接 JS 引擎。
+ * 通过 CMake 选项 DSWY_PARSER_ENABLE_JS 控制是否链接 JS 引擎。
  * 关闭时提供 null 实现（所有操作返回 false）。
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <string>
 #include <functional>
 #include <memory>
 #include <optional>
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 
 namespace parser::html {
 
@@ -22,7 +39,7 @@ namespace parser::html {
  * 提供基本的 JS 脚本执行和函数绑定能力。
  * 具体实现通过 CMake 条件编译选择 QuickJS 或 null 后端。
  */
-class js_context {
+class DSWY_API js_context {
 public:
     virtual ~js_context() = default;
 
@@ -67,9 +84,9 @@ public:
 /**
  * @brief 创建 JS 上下文
  *
- * 如果 CMake 启用了 MYLIB_PARSER_ENABLE_JS，返回 QuickJS 实现；
+ * 如果 CMake 启用了 DSWY_PARSER_ENABLE_JS，返回 QuickJS 实现；
  * 否则返回 null 实现。
  */
-std::unique_ptr<js_context> create_js_context();
+DSWY_API std::unique_ptr<js_context> create_js_context();
 
 } // namespace parser::html

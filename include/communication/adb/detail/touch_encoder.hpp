@@ -5,19 +5,35 @@
  *
  * - sendevent 编码：DOWN/MOVE/UP 的 sendevent 命令行（事件码见下方常量）；一个手势
  *   按「DOWN 批 → 若干 MOVE 批 → UP 批」组织，每批由 pack_sendevent_batch 折成一条
- *   `sh -c` 命令行（这样每批只等一次持久 shell 的 ack，而不是每个 sendevent 一次）；
- * - MOVE 合并：`move_merge_window_ms` 窗口内的点只保留最后一点（时间戳来自 touch_point）；
+ *   sh -c 命令行（这样每批只等一次持久 shell 的 ack，而不是每个 sendevent 一次）；
+ * - MOVE 合并：move_merge_window_ms 窗口内的点只保留最后一点（时间戳来自 touch_point）；
  * - input 兜底：tap/swipe/motionevent 的命令构造（每次调用一个 Java 进程，开销记入延迟）；
  * - 探针：sendevent 存在 + shell 在 input 组 + 节点可写 + 试注入 + 实测 ack 成功率，
  *   全部通过才启用 sendevent；结果可按 serial 缓存（probe_result_cache_*）；
  * - touch_sender：批级 ack 可靠性（重发 max_retries 次；手势中途失败强制抬起）、
  *   延迟采样（submit→ack 的 steady 采样，有界 vector）与计数。
  *
- * 约束：detail 头不加 MYLIB_API、不 include process_pipe/thread_pool/memory_token；
+ * 约束：detail 头不加 DSWY_API、不 include process_pipe/thread_pool/memory_token；
  *       真实 shell 只在 .cpp 里注入（touch_sender 用函数式 batch_runner，不新增虚基类）。
  */
 
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 #include "../adb_error.hpp"
 #include "../touch_input.hpp"
@@ -94,7 +110,7 @@ using point_mapper = std::function<void(double logical_x, double logical_y, int&
 // sendevent 编码
 // ============================================================================
 
-/// 生成 `sendevent <node> <type> <code> <value>` 命令
+/// 生成 sendevent <node> <type> <code> <value> 命令
 touch_command make_sendevent(const sendevent_geometry& geometry, int type, int code, int value);
 
 /// DOWN 批次：SLOT=0、TRACKING_ID、POSITION_X、POSITION_Y、BTN_TOUCH=1、SYN_REPORT
@@ -116,9 +132,9 @@ std::vector<touch_command> encode_syn(const sendevent_geometry& geometry);
  * @param window_ms 合并窗口（毫秒；<=0 表示不合并）
  * @param dropped 输出被丢弃的点数（可为 nullptr）
  * @return 合并后的点（固定窗口起点：窗口内保留最后一点）
- * @details 时间戳语义（与 touch_point 注释一致）：**任一点 ts_us == 0 表示时间戳未提供**，
+ * @details 时间戳语义（与 touch_point 注释一致）：任一点 ts_us == 0 表示时间戳未提供，
  *          此时不合并、原样返回全部点（避免把整段轨迹压成一点）。
- *          `fill_missing_timestamps()` 会把缺省时间戳补齐成单调序列，因此走公共 API
+ *          fill_missing_timestamps() 会把缺省时间戳补齐成单调序列，因此走公共 API
  *          （tap/swipe/perform）时总能得到可用的合并判定。
  */
 std::vector<touch_point> merge_move_points(const std::vector<touch_point>& moves, int window_ms,
@@ -128,7 +144,7 @@ std::vector<touch_point> merge_move_points(const std::vector<touch_point>& moves
  * @brief 补齐手势缺省时间戳（down / moves / up_ts_us）
  * @param gesture 手势（原地修改）
  * @param origin_us 缺省起点（通常为 steady 时钟当前微秒）
- * @param merge_window_ms 当前合并窗口：缺省 MOVE 间隔取 `合并窗口 + 1ms`，
+ * @param merge_window_ms 当前合并窗口：缺省 MOVE 间隔取 合并窗口 + 1ms，
  *        保证不因缺省时间戳把轨迹点静默合并掉（窗口 <= 0 时用 1ms）
  * @details 只补齐 0 值；已有时间戳保持不变。
  */
@@ -149,7 +165,7 @@ encoded_gesture plan_sendevent_gesture(const sendevent_geometry& geometry, const
                                        const point_mapper& mapper);
 
 /**
- * @brief 把一批 sendevent 命令行折成一条 shell 命令（`sh -c "<cmd1>; <cmd2>; ..."`）
+ * @brief 把一批 sendevent 命令行折成一条 shell 命令（sh -c "<cmd1>; <cmd2>; ..."）
  * @details 设备侧仍是逐个 sendevent 进程，但只有一次 shell ack；命令行只由常量与整数
  *          组成（节点路径由 parse 得到并做白名单校验），不含调用方输入。
  */
@@ -159,24 +175,24 @@ touch_command pack_sendevent_batch(const gesture_batch& batch);
 // input 兜底编码（每次调用一个 Java 进程）
 // ============================================================================
 
-/// `input tap x y`（逻辑坐标）
+/// input tap x y（逻辑坐标）
 touch_command make_input_tap(int x, int y);
 
-/// `input swipe x1 y1 x2 y2 duration_ms`（逻辑坐标）
+/// input swipe x1 y1 x2 y2 duration_ms（逻辑坐标）
 touch_command make_input_swipe(int x1, int y1, int x2, int y2, int duration_ms);
 
-/// `input motionevent <DOWN|MOVE|UP> x y`（逻辑坐标）
+/// input motionevent <DOWN|MOVE|UP> x y（逻辑坐标）
 touch_command make_input_motionevent(const std::string& action, int x, int y);
 
-/// input 兜底的 tap 计划：一条 `input tap`（= 1 个 Java 进程）
+/// input 兜底的 tap 计划：一条 input tap（= 1 个 Java 进程）
 encoded_gesture plan_input_tap(int x, int y);
 
-/// input 兜底的 swipe 计划：一条 `input swipe`（= 1 个 Java 进程）
+/// input 兜底的 swipe 计划：一条 input swipe（= 1 个 Java 进程）
 encoded_gesture plan_input_swipe(int x1, int y1, int x2, int y2, int duration_ms);
 
 /**
- * @brief 规划一个 input 兜底自由手势（每批一条 `input motionevent` = 一次进程调用）
- * @details 仅用于 `perform()` 的自由轨迹（tap/swipe 各有单进程专线，见 plan_input_tap/swipe）；
+ * @brief 规划一个 input 兜底自由手势（每批一条 input motionevent = 一次进程调用）
+ * @details 仅用于 perform() 的自由轨迹（tap/swipe 各有单进程专线，见 plan_input_tap/swipe）；
  *          MOVE 点同样按合并窗口合并，减少 Java 进程启动次数；每批 point_count = 1。
  */
 encoded_gesture plan_input_gesture(const touch_config& config, const touch_input::gesture& gesture);
@@ -267,7 +283,7 @@ void clear_probe_cache(const std::string& serial = "");
 /**
  * @brief 触控统计累加器（线程安全；延迟样本有界）
  * @details 延迟在「批 submit → ack 完成」处采样（steady_clock，微秒），只保留最近
- *          `k_max_latency_samples` 个样本；`snapshot()` 排序副本算 P50/P95/max。
+ *          k_max_latency_samples 个样本；snapshot() 排序副本算 P50/P95/max。
  *          连续失败计数（成功一批即清零）用于运行时自动降级判据。
  */
 struct touch_metrics {
@@ -334,10 +350,10 @@ touch_backend_factory get_touch_backend_factory();
 /**
  * @brief 可靠发送器：按批下发 + ack 重试 + 手势中途失败强制抬起 + 延迟采样
  * @details 语义：
- *          - 每批调用一次 batch_runner（= 一次 shell ack），超时/失败按 `max_retries` 重发；
+ *          - 每批调用一次 batch_runner（= 一次 shell ack），超时/失败按 max_retries 重发；
  *          - 只要已经尝试过按下（含超时未确认），任何后续失败都会先发「强制抬起」批次
  *            （BTN_TOUCH 0 + tracking -1 + SYN），避免设备侧指针卡住，然后返回错误；
- *          - 强制抬起使用独立的宽裕超时（`force_release_timeout_ms`）：若它仍未确认，
+ *          - 强制抬起使用独立的宽裕超时（force_release_timeout_ms）：若它仍未确认，
  *            错误信息写成「强制抬起未确认（可能已生效，请查 TouchStates）」，因为事件
  *            往往已经写入内核，只是 ack 没回来；
  *          - 成功批次的 submit→ack 时间写入 metrics（失败批不采样，避免把超时算进分布）。
@@ -347,7 +363,7 @@ public:
     struct options {
         touch_config config;                        ///< 触控配置（max_retries/ack_timeout_ms）
         batch_runner shell;                         ///< 批执行器（必填）
-        /// 批次 → shell 命令（空 = sendevent 打包成 `sh -c`；input 模式传恒等打包）
+        /// 批次 → shell 命令（空 = sendevent 打包成 sh -c；input 模式传恒等打包）
         std::function<std::vector<touch_command>(const gesture_batch&)> pack;
         std::function<gesture_batch()> forced_release; ///< 强制抬起批次工厂（可为空）
         std::function<std::uint64_t()> now_us;      ///< 单调微秒时钟（空 = steady_clock）

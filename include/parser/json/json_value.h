@@ -5,12 +5,29 @@
 ///
 /// 使用 std::variant 存储 JSON 六种基本类型，提供解析和序列化功能。
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <variant>
 #include <optional>
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 
 namespace parser::json {
 
@@ -25,7 +42,7 @@ enum class value_type {
 };
 
 /// JSON 值（使用 std::variant 存储）
-class json_value {
+class DSWY_API json_value {
 public:
     using array_type = std::vector<json_value>;
     using object_type = std::unordered_map<std::string, json_value>;

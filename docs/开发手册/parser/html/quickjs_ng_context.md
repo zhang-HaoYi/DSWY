@@ -1,6 +1,6 @@
 # quickjs_ng_context 模块手册
 
-> 模块文件：include/parser/html/quickjs_ng_context.h（声明，仅 `MYLIB_PARSER_JS_ENABLED` 时有效）+ src/parser/quickjs_ng_context.cpp（实现）
+> 模块文件：include/parser/html/quickjs_ng_context.h（声明，仅 `DSWY_PARSER_JS_ENABLED` 时有效）+ src/parser/quickjs_ng_context.cpp（实现）
 > 职责：QuickJS-ng 引擎的 JS 上下文实现，承接脚本执行、函数绑定与全局变量读取。
 > 交叉链接：[README.md](../README.md)；抽象接口见 [js_bridge.md](js_bridge.md)。
 
@@ -23,14 +23,14 @@
 
 设计要点：
 
-- 头文件整体被 `#ifdef MYLIB_PARSER_JS_ENABLED` 包裹，未启用时引入本头文件等于空操作。
+- 头文件整体被 `#ifdef DSWY_PARSER_JS_ENABLED` 包裹，未启用时引入本头文件等于空操作。
 - 构造即创建 `JSRuntime` 与 `JSContext`，析构时释放，无拷贝语义（继承 `js_context` 且含裸指针成员）。
 - 绑定回调存在全局映射表，跨上下文共享，见 [§5](#5-行为详解)。
 
 ## 2. 引入方式与依赖
 
 ```cpp
-#ifdef MYLIB_PARSER_JS_ENABLED
+#ifdef DSWY_PARSER_JS_ENABLED
 #include <parser/html/quickjs_ng_context.h>
 #endif
 ```
@@ -148,7 +148,7 @@ void execute_pending_jobs();
 ## 6. 完整示例
 
 ```cpp
-#ifdef MYLIB_PARSER_JS_ENABLED
+#ifdef DSWY_PARSER_JS_ENABLED
 #include <parser/html/quickjs_ng_context.h>
 #include <iostream>
 

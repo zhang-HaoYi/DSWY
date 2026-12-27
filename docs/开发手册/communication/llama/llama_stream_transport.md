@@ -19,7 +19,7 @@
 构建与测试（`<build树>` 换成你的构建目录）：
 
 ```bash
-cmake --build <build树> --config Release --target mylib_communication_llama
+cmake --build <build树> --config Release --target dswy_communication_llama
 cmake --build <build树> --config Release --target test_llama_stream_transport
 ctest --test-dir <build树> -C Release -R "^test_llama_stream_transport$" --output-on-failure
 ```
@@ -60,12 +60,12 @@ struct StreamEvent {
 
 using StreamCallback = std::function<void(const StreamEvent&)>;
 
-class MYLIB_API StreamTransport {
+class DSWY_API StreamTransport {
     virtual llama_result<void> send_stream(const HttpRequest& request,
                                            StreamCallback callback) = 0;
 };
 
-MYLIB_API std::shared_ptr<StreamTransport> make_stream_socket_transport();
+DSWY_API std::shared_ptr<StreamTransport> make_stream_socket_transport();
 ```
 
 | 接口 | 处理流程（与实现一致） |

@@ -22,7 +22,7 @@
 | 枚举值 | 中文描述 | 典型触发 |
 |---|---|---|
 | `success` | 成功 | 正常 |
-| `git_not_found` | 未找到 git 可执行文件 | 路径解析全失败（显式/MYLIB_GIT_PATH/PATH 均未命中） |
+| `git_not_found` | 未找到 git 可执行文件 | 路径解析全失败（显式/DSWY_GIT_PATH/PATH 均未命中） |
 | `git_path_invalid` | git 路径无效（不存在或不是文件） | 显式/环境变量路径非法、路径编码非法 |
 | `invalid_argument` | 参数非法 | 空参数/控制字符/路径文本无法解码 |
 | `process_start_failed` | 子进程创建失败 | ProcessPipe 启动失败 |

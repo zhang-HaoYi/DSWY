@@ -11,6 +11,9 @@
  * - 连接池复用
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include "network/core/http_request.hpp"
@@ -24,14 +27,23 @@
 #include <functional>
 #include <future>
 #include <string>
-#include "config.hpp"
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 namespace network::api {
 
 /**
  * @brief HTTP 客户端配置
  */
-struct MYLIB_API http_client_config {
+struct DSWY_API http_client_config {
     std::string base_url;                       ///< 基础 URL（可选）
     uint32_t connect_timeout_ms = 10000;        ///< 连接超时（毫秒）
     uint32_t read_timeout_ms = 30000;           ///< 读取超时（毫秒）
@@ -60,7 +72,7 @@ using download_progress_fn = std::function<void(size_t bytes_received, int64_t t
 /**
  * @brief 下载结果
  */
-struct MYLIB_API download_result {
+struct DSWY_API download_result {
     bool success;               ///< 是否成功
     std::string file_path;      ///< 保存路径
     int64_t file_size;          ///< 文件大小
@@ -71,7 +83,7 @@ struct MYLIB_API download_result {
 /**
  * @brief HTTP 客户端
  */
-class MYLIB_API http_client {
+class DSWY_API http_client {
 public:
     /**
      * @brief 构造函数

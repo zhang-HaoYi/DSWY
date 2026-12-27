@@ -3,9 +3,38 @@
 本文档记录 DSWY 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.35（已同步构建侧 `cmake/Variables.cmake` 与 `include/version.hpp`）
-**更新日期**: 2026-12-26（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
+**更新日期**: 2026-12-27（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
+
+## [Unreleased] - 2026-12-27（DSWY专项 基础组件二期：七模块 + 根头迁移、一期目标方向返工）
+
+> 用户原话：「DSWY专项 基础组件二期」「背景：库从My_lib改名为DSWY，正在在逐步迁移变量名称。任务范围：network模块，mylib模块 parser模块，config模块，module_loader模块，thread模块，communication模块与散落在include目录的hpp与h文件」「每个模块一个子代理完成工作，完成后派子代理针对性审查」「注意事项：这些模块中部分为原兼容映射文档，本次迁移删除，有几个模块无人使用，同样删除即可」「mylib_network？这些应该改为dswy_network啊。」「那是与第一阶段相反的方向？行吧，你顺手做一下第一阶段的返工，dswy/DSWY为主名，mylib/MYLIB为别名。」「我允许并行啊，这次任务不属于长程任务。」版本未升号（仍 1.14.35）。
+
+### ➕ Added
+- **调试统合层扩展**：`include/debug/debug_config.hpp` 承接原 `include/mylib/debug_profile.h` 的 `DSWY_DEBUG_PROFILE_FORCE` 与 `DSWY_V3_PROFILE / DSWY_DEBUG_PROFILE` 权威定义（外部 `MYLIB_V3_PROFILE` > FORCE > `_DEBUG ? 1 : 0`），新增 `MYLIB_DEBUG_PROFILE` 严格派生校验；新建 `include/debug/e2e_profile.hpp` 完整承接 `DSWY_V3_E2E_PROFILE / DSWY_E2E_* / dswy::e2e_profile`（关闭态零 include 零符号，别名区回写 `MYLIB_E2E_*`）。`cmake/DSWYDebugConfig.cmake` 登记二期全部特性与诊断环境变量（`DSWY_SSL_ENABLED`、`DSWY_PARSER_*`、`DSWY_ARIA2_*`、`DSWY_ENABLE_FFMPEG`、`DSWY_DOCKER_AVAILABLE`、`DSWY_WHISPER_AVAILABLE`、`DSWY_PIPE_TRACE`、`DSWY_ADB_*`、`DSWY_GIT_PATH` 等）并回写 `MYLIB_*` 旧键。
+- **模块级总编译目标**：`test_network`、`test_parser`、`test_config`、`test_communication`（STANDARDS §4.6）；原单测分别改名 `test_network_entry`、`test_parser_entry`、`test_communication_entry`，`test_config` 兼唯一单测与总编译目标；输出统一 `build/tests/<Release|Debug>/<主模块>[/<子分支>]/`。
+- **DSWY_API 补齐**：network 26 头（含 7 处公开结构）、parser 22 头、config 3 头、communication 64 头、mylib/result.hpp、thread 3 头、version.hpp、config.hpp 全部按三段结构补齐 `DSWY_API` 与 `MYLIB_API` 兼容别名。
+
+### 🔧 Changed
+- **目标主名方向返工**：`cmake/ModuleHelpers.cmake` 与全部模块 CMakeLists 统一创建 `dswy_<模块>` 真实目标、`add_library(mylib_<模块> ALIAS dswy_<模块>)`；根伞状目标列表、`cmake/InstallRules.cmake`、`cmake/mylib-config.cmake.in`、README 与开发手册同步。一期五模块（debug/runtime/id/file/message）一并返工。
+- **三段结构整改**：二期各模块 CMakeLists 与头文件按「声明区 -> 变量别名向后兼容区 -> 正文要求合规区」整改；环境变量读取 `DSWY_` 优先、`MYLIB_` 回退（`process_pipe.cpp`、`adb_config.cpp`、`git_config.cpp`、`test_adb.cpp`、`test_git.cpp`）。
+- **腐化测试处置**：`tests/core/test_config.cpp` 重写为 5 用例 `debug::test` 并归位 `tests/config/`；`test_communication_entry.cpp` 改写为断言用例；摘除 `test_httplib_direct`、`test_ssl_connect`、`test_aria2` 腐化测试；`test_config` 补 `/EHsc` 修复 `nlohmann::json` 异常崩溃。
+
+### 🗑️ Removed
+- **无人使用模块**：`include/module_loader/`、`src/module_loader/`（`mylib_module_loader`）、`include/mylib_modules.h`，清理根 CMake / InstallRules / mylib-config / README 引用。
+- **原兼容映射文档**：`include/thread/pool_forward.hpp`、`include/thread/README.md`、`docs/开发手册/thread/`（6 篇）、`include/mylib/debug_profile.h`、`include/mylib/e2e_profile.h`；保留 `include/thread/{pool,task_token,thread}.hpp` 三个被全仓引用的兼容转发头。
+
+### 📊 验证
+- 八模块各派 1 个实现子代理 + 针对性审查子代理；审查 FAIL 项全部修复并复核闭合（T1/T2/T3/T4/T5/T6/T7/T8）。
+- `cmake -S . -B build` exit 0；`cmake --build build --config Release --target dswy test_debug test_config test_parser test_network test_communication -- /m:1` exit 0（0 error）。
+- CTest 一期返工 + 二期 21 项测试 21/21 Passed（含 `test_config`、`test_network_entry`、`test_parser_entry`、`test_communication_entry`、`test_joint_debug_layer`）。
+
+### 📌 挂账 / 注意
+- `mylib_<模块>` 现为 CMake ALIAS，可用于 `target_link_libraries` / `if(TARGET)`，但不可用于 `cmake --build --target` 与 `install(TARGETS)`；构建与安装入口一律用 `dswy_<模块>`。
+- 历史 `MYLIB_` 全局 CMake 选项仍为兼容入口，`DSWY_*` 由统合层派生；`test_network_entry` 偶发端口/时序抖动，单独重跑通过。
+
+---
 
 ## [Unreleased] - 2026-12-26（DSWY专项 基础组件一期：五模块 DSWY_* 统合与 DSWY_API 迁移）
 

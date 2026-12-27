@@ -35,16 +35,15 @@ mylib_add_library(
 )
 
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（其他模块仍可引用 mylib_debug）
+# 变量别名向后兼容区（其他模块仍可引用 dswy_debug）
 # ------------------------------------------------------------------------------
-add_library(dswy_debug ALIAS mylib_debug)
 
 # ------------------------------------------------------------------------------
 # 正文要求合规区（仅使用 dswy_* 目标名与 DSWY_* 变量）
 # ------------------------------------------------------------------------------
 # 根 CMakeLists.txt 在 WIN32 下包装了 target_link_libraries，内部 _target_link_libraries
 # 不接受 ALIAS 名；此处由 dswy_debug 解析真实目标名后再链接，正文仍以 dswy_* 表达。
-get_target_property(_DSWY_DEBUG_REAL_TARGET dswy_debug ALIASED_TARGET)
+set(_DSWY_DEBUG_REAL_TARGET dswy_debug)
 
 # Windows 需要 dbghelp 库（MSVC / MinGW 均可用）
 if(WIN32)

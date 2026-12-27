@@ -9,6 +9,9 @@
  * - 回调机制
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include "types.hpp"
@@ -16,6 +19,14 @@
 #include "message/print.hpp"
 #include <memory>
 #include <functional>
+#include "../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
 
 namespace network {
 
@@ -24,7 +35,7 @@ namespace network {
  * 
  * 封装平台相关的套接字操作，提供统一的接口
  */
-class MYLIB_API socket {
+class DSWY_API socket {
 public:
     /**
      * @brief 构造函数
@@ -120,9 +131,9 @@ protected:
 };
 
 // 辅助函数
-MYLIB_API platform_result<void> send_data(const socket& sock, const uint8_t* data, size_t length);
-MYLIB_API platform_result<void> receive_data(const socket& sock, uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
-MYLIB_API platform_result<void> send_to(const socket& sock, const address& dest, const uint8_t* data, size_t length);
-MYLIB_API platform_result<void> receive_from(const socket& sock, address& sender, uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
+DSWY_API platform_result<void> send_data(const socket& sock, const uint8_t* data, size_t length);
+DSWY_API platform_result<void> receive_data(const socket& sock, uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
+DSWY_API platform_result<void> send_to(const socket& sock, const address& dest, const uint8_t* data, size_t length);
+DSWY_API platform_result<void> receive_from(const socket& sock, address& sender, uint8_t* buffer, size_t buffer_size, size_t& bytes_received);
 
 }

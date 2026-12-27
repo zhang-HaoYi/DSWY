@@ -3,7 +3,7 @@
 > **定位**：comm 反哺的 llama IPC 面开发手册总览——llama-server 子进程生命周期（启动/探活/停机）+ 对它的 HTTP 薄封装，供灵枢 `--llama`/`--install` 命令链与未来推理调用。
 > 模块文件：`include/communication/llama/`（6 公共头 + detail 4 头）+ `src/communication/llama/`（同名实现）
 > 命名空间：`comm::llama`（detail 层在 `comm::llama::detail`）
-> CMake 目标：`mylib_communication_llama`（`src/communication/CMakeLists.txt` 注册，独立目标可单独构建，仅 PUBLIC 依赖 `communication`，不链任何 UI/示例目标）
+> CMake 目标：`dswy_communication_llama`（`src/communication/CMakeLists.txt` 注册，独立目标可单独构建，仅 PUBLIC 依赖 `communication`，不链任何 UI/示例目标）
 > 交叉：生命周期门面 [llama_server.md](./llama_server.md)、HTTP 客户端 [llama_api.md](./llama_api.md)；姊妹模块 [../git/git_client.md](../git/git_client.md)；源码侧 README `include/communication/llama/README.md`。
 
 ## 目录
@@ -20,7 +20,7 @@
 
 ```bash
 # 只编库目标
-cmake --build <build树> --config Release --target mylib_communication_llama
+cmake --build <build树> --config Release --target dswy_communication_llama
 
 # 编库级测试（连带编库；自包含夹具，不需要真实 llama.cpp）
 cmake --build <build树> --config Release --target test_llama
@@ -95,4 +95,4 @@ auto stopped = server.stop();                           // 优雅停机，失败
 - **线程约束**：LlamaServer / LlamaApi 非线程安全，单线程使用；每线程各自构造 LlamaApi 实例。
 - **默认传输定位**：收齐式传输面向本机小 JSON 报文，Connection: close 每请求一连；流式响应（stream=true）走并列的 StreamTransport（`make_stream_socket_transport`），大文件下载仍不在能力范围。
 - **就绪 ≠ 存活**：process_alive() 只说明进程在，health().ready 才说明模型加载完成。
-- **公共头约束**：公共头不得 include `communication/process_pipe.hpp` 或 detail 头；detail 头不加 MYLIB_API。
+- **公共头约束**：公共头不得 include `communication/process_pipe.hpp` 或 detail 头；detail 头不加 DSWY_API。

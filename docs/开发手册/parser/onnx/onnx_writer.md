@@ -33,7 +33,7 @@
 #include <parser/onnx/onnx_writer.h>
 ```
 
-头文件内部引入 `<cstdint>`、`<string>`、`<vector>`、`../parser_error.hpp`、`onnx_proto.h`。实现文件额外引入 `<fstream>`（写文件）与 `<cstring>`（浮点字节拷贝）。无第三方依赖，编译进 `mylib_parser`。
+头文件内部引入 `<cstdint>`、`<string>`、`<vector>`、`../parser_error.hpp`、`onnx_proto.h`。实现文件额外引入 `<fstream>`（写文件）与 `<cstring>`（浮点字节拷贝）。无第三方依赖，编译进 `dswy_parser`。
 
 ## 3. 类型定义
 

@@ -1,4 +1,20 @@
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 /**
  * @file aria2_types.hpp
@@ -6,7 +22,6 @@
  * @details 包含 rpc_response 等跨模块共享的类型
  */
 
-#include "../../../config.hpp"
 #include <string>
 #include <vector>
 #include <optional>
@@ -19,7 +34,7 @@ namespace aria2_rpc {
  * @brief 任务状态结构体
  * @details 包含下载任务的所有状态信息
  */
-struct MYLIB_API task_status {
+struct DSWY_API task_status {
     std::string gid;                ///< 全局唯一标识符
     std::string status;             ///< 任务状态（active/waiting/paused/error/complete/removed）
     uint64_t total_length = 0;      ///< 总大小（字节）
@@ -46,7 +61,7 @@ struct MYLIB_API task_status {
  * @brief JSON-RPC 响应结构体
  * @details 封装 JSON-RPC 2.0 响应格式
  */
-struct MYLIB_API rpc_response {
+struct DSWY_API rpc_response {
     std::string jsonrpc = "2.0";    ///< JSON-RPC 版本
     std::optional<nlohmann::json> result;  ///< 结果数据
     std::optional<nlohmann::json> error;   ///< 错误信息

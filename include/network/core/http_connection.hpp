@@ -5,6 +5,9 @@
  * 基于 tcp_client 的 HTTP 连接封装，支持 Keep-Alive 和连接池
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include "network/tcp_client.hpp"
@@ -17,7 +20,16 @@
 #include <condition_variable>
 #include <atomic>
 #include <functional>
-#include "config.hpp"
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 namespace network::http {
 
@@ -41,7 +53,7 @@ inline void set_enabled(bool enable) {
 /**
  * @brief HTTP 连接配置
  */
-struct MYLIB_API http_connection_config {
+struct DSWY_API http_connection_config {
     std::string host;               ///< 主机名
     uint16_t port = 80;             ///< 端口号
     bool use_ssl = false;           ///< 是否使用 SSL
@@ -54,7 +66,7 @@ struct MYLIB_API http_connection_config {
 /**
  * @brief HTTP 连接封装
  */
-class MYLIB_API http_connection {
+class DSWY_API http_connection {
 public:
     explicit http_connection(const http_connection_config& config);
     ~http_connection();
@@ -151,7 +163,7 @@ private:
 /**
  * @brief HTTP 连接池
  */
-class MYLIB_API http_connection_pool {
+class DSWY_API http_connection_pool {
 public:
     explicit http_connection_pool(const http_connection_config& config, size_t max_size = 4);
     ~http_connection_pool();

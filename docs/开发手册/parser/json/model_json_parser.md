@@ -23,7 +23,7 @@
 
 设计要点：
 
-- 全部方法在类内定义，header-only，不需要链接 `mylib_parser` 之外的解析实现。
+- 全部方法在类内定义，header-only，不需要链接 `dswy_parser` 之外的解析实现。
 - JSON 解析与序列化交给 `nlohmann::json`，错误经 `mylib::result` 返回，不抛异常。
 - 伴生文件命名：把 `.json` 路径的扩展名换成 `.bin`，其余部分不变。
 

@@ -42,7 +42,7 @@ onnx_parser.h
 └── "onnx_proto.h"          → include/parser/onnx/onnx_proto.h
 ```
 
-实现文件额外引入 `file/file.hpp`（`::file::sf::path`、`::file::read_bytes`）与 `<cstring>`。构建目标 `mylib_parser` 依赖 `file` 模块，见 [README.md §5](../README.md#5-最小开始)。
+实现文件额外引入 `file/file.hpp`（`::file::sf::path`、`::file::read_bytes`）与 `<cstring>`。构建目标 `dswy_parser` 依赖 `file` 模块，见 [README.md §5](../README.md#5-最小开始)。
 
 ## 3. 类型定义
 

@@ -1,5 +1,6 @@
 #include "communication/process_pipe.hpp"
 #include "message/print.hpp"
+#include "debug/env.hpp"
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <Windows.h>
@@ -20,14 +21,14 @@ namespace {
 /// 频率可达数万次/秒（200s 实测 5,227,840 行 / 501.5 MiB，占全部日志 99.995%），
 /// 足以冲爆 message 队列并占满磁盘。故逐事件 DBG 改为：
 ///   1) 默认关闭——关闭时不构造字符串、不打点；
-///   2) 排障时置环境变量 MYLIB_PIPE_TRACE=1（"0"/空 = 关闭）打开；
+///   2) 排障时置环境变量 DSWY_PIPE_TRACE=1（"0"/空 = 关闭）打开；
 ///   3) 打开后仍按同类事件 ≥1s 时间窗限流，被省略的次数附在下一行「省略=N 次」。
 /// WAIT_TIMEOUT 的 5s 限流、管道断开/错误日志不受本开关影响，保持原样。
 bool pipe_trace_enabled() {
     static const bool enabled = [] {
-        const char* value = std::getenv("MYLIB_PIPE_TRACE");
-        if (value == nullptr || value[0] == '\0') return false;
-        return !(value[0] == '0' && value[1] == '\0');
+        std::string value;
+        if (!mylib::debug::env_on("DSWY_PIPE_TRACE", value)) return false;
+        return value != "0";
     }();
     return enabled;
 }
@@ -424,7 +425,7 @@ comm_result<void> ProcessPipe::start() {
         bool process_exited = false;
         int loop_count = 0;
 
-        // 数据事件逐次 DBG：默认关闭（MYLIB_PIPE_TRACE=1 打开），打开后同类事件
+        // 数据事件逐次 DBG：默认关闭（DSWY_PIPE_TRACE=1 打开），打开后同类事件
         // ≥1s 一条。只影响日志，读/回调/缓冲语义与错误路径不变。
         const bool trace_data_events = pipe_trace_enabled();
         pipe_trace_gate stdout_trace_gate;

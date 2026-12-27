@@ -1,6 +1,10 @@
 # parser 模块
 
-文本/数据结构统一解析模块，归属于 `mylib_parser` 库。
+文本/数据结构统一解析模块，归属于 `dswy_parser` 库。
+
+公开头统一引入 `include/config.hpp`，以 `DSWY_API` 为导出宏（兼容别名 `MYLIB_API`）；调试与条件变量由 `cmake/DSWYDebugConfig.cmake` 统合（`DSWY_PARSER_JS_ENABLED` / `DSWY_PARSER_ENABLED`）。
+
+测试聚合目标 `test_parser`（原单测 `test_parser_entry`），产物输出至 `build/tests/<Release|Debug>/parser/`。
 
 ## 组成
 
@@ -57,7 +61,7 @@ if (r.is_success()) {
 
 ### 文件读取
 
-`parse_from_file` 经 `mylib_file::read_bytes(sf::u8path)` 宽路径读取（CMake `DEPENDS file`），UTF-8 中文路径安全；`to_file` 目前仍为窄字符 `ofstream`（写中文绝对路径未覆盖）。
+`parse_from_file` 经 `dswy_file` 的 `file::read_bytes(sf::u8path)` 宽路径读取（CMake `DEPENDS file`），UTF-8 中文路径安全；`to_file` 目前仍为窄字符 `ofstream`（写中文绝对路径未覆盖）。
 
 ### 测试
 

@@ -27,14 +27,15 @@ set(DSWY_MESSAGE_NODE_SOURCES
 )
 
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（保留 mylib_message_node 目标名与 MYLIB_* 条件别名）
+# 变量别名向后兼容区（保留 dswy_message_node 目标名与 MYLIB_* 条件别名）
 # ------------------------------------------------------------------------------
 set(MYLIB_MESSAGE_NODE_SOURCES "${DSWY_MESSAGE_NODE_SOURCES}")
 
 if(nlohmann_json_FOUND)
-    add_library(mylib_message_node STATIC ${DSWY_MESSAGE_NODE_SOURCES})
+    add_library(dswy_message_node STATIC ${DSWY_MESSAGE_NODE_SOURCES})
 
-    # cmake/DSWYDebugConfig.cmake 在 include 时按 TARGET mylib_message_node 派生
+add_library(mylib_message_node ALIAS dswy_message_node)
+    # cmake/DSWYDebugConfig.cmake 在 include 时按 TARGET dswy_message_node 派生
     # DSWY_NODE_ENABLED，目标创建前必为 OFF；此处按实际条件重设规范名并回写旧别名。
     set(DSWY_NODE_ENABLED ON)
     set(MYLIB_NODE_ENABLED "${DSWY_NODE_ENABLED}")
@@ -45,12 +46,11 @@ if(nlohmann_json_FOUND)
     endif()
     set(MYLIB_HAS_HTTPLIB "${DSWY_HAS_HTTPLIB}")
 
-    add_library(dswy_message_node ALIAS mylib_message_node)
 
     # 根 CMakeLists.txt 在 WIN32 下包装了 target_link_libraries，内部 _target_link_libraries
     # 不接受 ALIAS 名；此处解析真实目标名，正文仍以 dswy_* 表达。
-    get_target_property(_DSWY_MESSAGE_NODE_REAL_TARGET dswy_message_node ALIASED_TARGET)
-    get_target_property(_DSWY_MESSAGE_REAL_TARGET dswy_message ALIASED_TARGET)
+    set(_DSWY_MESSAGE_NODE_REAL_TARGET dswy_message_node)
+    set(_DSWY_MESSAGE_REAL_TARGET dswy_message)
 endif()
 
 # ------------------------------------------------------------------------------
@@ -63,7 +63,7 @@ if(nlohmann_json_FOUND)
 
     target_link_libraries(${_DSWY_MESSAGE_NODE_REAL_TARGET} PUBLIC
         ${_DSWY_MESSAGE_REAL_TARGET}
-        mylib_network
+        dswy_network
         nlohmann_json::nlohmann_json
     )
 

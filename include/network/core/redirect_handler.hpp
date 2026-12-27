@@ -5,19 +5,31 @@
  * 跟踪重定向链路，支持可配置的最大跟随次数
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include "http_request.hpp"
 #include "http_response.hpp"
 #include <vector>
-#include "config.hpp"
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 namespace network::http {
 
 /**
  * @brief 重定向链路中的一条记录
  */
-struct MYLIB_API redirect_entry {
+struct DSWY_API redirect_entry {
     int status_code;            ///< 重定向状态码
     std::string location;       ///< 重定向目标 URL
     headers_type headers;       ///< 重定向响应的头部
@@ -26,7 +38,7 @@ struct MYLIB_API redirect_entry {
 /**
  * @brief 重定向处理器
  */
-class MYLIB_API redirect_handler {
+class DSWY_API redirect_handler {
 public:
     /**
      * @brief 构造函数

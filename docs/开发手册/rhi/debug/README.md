@@ -49,7 +49,7 @@ cmake --build build --config Release --target test_rhi
 cmake/Variables.cmake        MYLIB_DEBUG_LAYER=ON ⇒ 全局 -DMYLIB_V3_PROFILE=1
         │                         （OFF：不下发，走头文件缺省）
         ▼
-include/mylib/debug_profile.h
+include/debug/debug_config.hpp
     #ifndef MYLIB_V3_PROFILE ⇒ 缺省 _DEBUG ? 1 : 0（外部 -D 优先级最高）
     #define MYLIB_DEBUG_PROFILE  MYLIB_V3_PROFILE        ← 严格派生，不留覆盖口
         │
@@ -66,7 +66,7 @@ include/rhi/debug/rhi_debug_config.h
 
 - 联动不变量（C2）：`RHI_DEBUG_ENABLE == MYLIB_DEBUG_PROFILE == MYLIB_V3_PROFILE` 是结构性保证——三者同值不是约定，而是「后两者无条件取自前者」的必然；两层同开的断言测试由 T4 不变量测试钉住。
 - 第二层（运行期）：`rhi::debug::set_debug_level(debug_level)` 在开态下调节输出级别，不重编译即可 A/B。
-- 手动旋钮 `MYLIB_DEBUG_PROFILE_FORCE`（改 `include/mylib/debug_profile.h`，0/1/未定义三态）仍保留，但优先级低于外部 -D：入口 ON 时强制关不生效。
+- 手动旋钮 `MYLIB_DEBUG_PROFILE_FORCE`（改 `include/debug/debug_config.hpp`，0/1/未定义三态）仍保留，但优先级低于外部 -D：入口 ON 时强制关不生效。
 
 ## 4 旁路开关统一映射表
 
@@ -75,14 +75,14 @@ include/rhi/debug/rhi_debug_config.h
 | 开关 | 层级 | 缺省 | 生效方式 | 定义点 / 代码位置 |
 |---|---|---|---|---|
 | `MYLIB_DEBUG_LAYER` | cmake option（唯一入口） | `OFF` | `-DMYLIB_DEBUG_LAYER=ON` 配置期全局下发 | `cmake/Variables.cmake` |
-| `MYLIB_V3_PROFILE` | 编译宏（派生链根） | `_DEBUG ? 1 : 0` | 经入口下发，或配置期 `-D` | `include/mylib/debug_profile.h` |
-| `MYLIB_DEBUG_PROFILE` | 编译宏（严格派生） | `= MYLIB_V3_PROFILE` | 不可独立定义 | `include/mylib/debug_profile.h` |
+| `MYLIB_V3_PROFILE` | 编译宏（派生链根） | `_DEBUG ? 1 : 0` | 经入口下发，或配置期 `-D` | `include/debug/debug_config.hpp` |
+| `MYLIB_DEBUG_PROFILE` | 编译宏（严格派生） | `= MYLIB_V3_PROFILE` | 不可独立定义 | `include/debug/debug_config.hpp` |
 | `RHI_DEBUG_ENABLE` | 编译宏（严格派生） | `= MYLIB_DEBUG_PROFILE` | 外部 `-D` 直接 `#error` | `include/rhi/debug/rhi_debug_config.h` |
-| `MYLIB_DEBUG_PROFILE_FORCE` | 编译宏（手改头旋钮） | 未定义（跟构型） | 手改 `debug_profile.h` 加 `#define` | `include/mylib/debug_profile.h` |
+| `MYLIB_DEBUG_PROFILE_FORCE` | 编译宏（手改头旋钮） | 未定义（跟构型） | 手改 `debug_profile.h` 加 `#define` | `include/debug/debug_config.hpp` |
 | `MYLIB_PERF_TIMELINE` | 编译宏（自洽开关） | 外部 > `MYLIB_PERF_PROFILE` > `MYLIB_DEBUG_PROFILE` | `-D` 定义，或随调试层自动开 | `include/rhi/debug/perf_timeline.h` |
 | `MYLIB_PERF_PROFILE` | 编译宏（标记宏） | 未定义 | 配置期/命令行 `-D` 定义即开时间轴与 fence 记账语义 | 无仓内定义点（纯外部标记） |
 | `MYLIB_PERF_FENCE_STATS` | 编译宏（缺省已登记） | `1` | 配置期 `-DMYLIB_PERF_FENCE_STATS=0` 全局下发（非缺省值才下发） | `include/rhi/types.h`，登记 `cmake/Variables.cmake` |
-| `MYLIB_V3_E2E_PROFILE` | 编译宏（缺省已登记） | `0` | 目标级 `=1`（如 `examples/yolov8_demo` 的 `run_yolov8_e2e`）或配置期全局 `-D=1` | `include/mylib/e2e_profile.h`，登记 `cmake/Variables.cmake` |
+| `MYLIB_V3_E2E_PROFILE` | 编译宏（缺省已登记） | `0` | 目标级 `=1`（如 `examples/yolov8_demo` 的 `run_yolov8_e2e`）或配置期全局 `-D=1` | `include/debug/e2e_profile.hpp`，登记 `cmake/Variables.cmake` |
 | `enable_debug_log` | 实例成员（恒 false 起步） | `false` | 无环境变量通道，运行期直接赋 `true` 才输出 [DIAG] 日志 | `include/rhi/compute_shader.h` |
 | `RHI_GL_DISPATCH_DEBUG_LOG` | 环境变量 | 关 | 进程启动前 `=1`（或运行期赋 `gl_dispatch_debug_log`） | `include/rhi/opengl/gl_command.h` |
 | `RHI_GL_FULL_ERROR_CHECK` | 环境变量 | 关 | 同上（恢复逐 dispatch 全量 `glGetError` 诊断） | `include/rhi/opengl/gl_command.h` |

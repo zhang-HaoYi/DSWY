@@ -109,12 +109,12 @@ mylib_add_executable(
 )
 if(SDL2_FOUND OR TARGET SDL2::SDL2)
     target_link_libraries(test_window_ui PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_sdl2>
     )
     target_compile_definitions(test_window_ui PRIVATE MYLIB_UI_SDL2_ENABLED)
-elseif(TARGET mylib_ui_rhi)
+elseif(TARGET dswy_ui_rhi)
     target_link_libraries(test_window_ui PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_rhi>
     )
     target_compile_definitions(test_window_ui PRIVATE MYLIB_UI_RHI_ENABLED)
 endif()
@@ -194,8 +194,8 @@ if(SDL2_FOUND OR TARGET SDL2::SDL2)
         $<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf>,SDL2_ttf::SDL2_ttf,>
     )
 endif()
-if(TARGET mylib_ui_rhi)
-    target_link_libraries(test_frameless_window PRIVATE mylib_ui_rhi)
+if(TARGET dswy_ui_rhi)
+    target_link_libraries(test_frameless_window PRIVATE dswy_ui_rhi)
     target_compile_definitions(test_frameless_window PRIVATE MYLIB_UI_RHI_ENABLED)
     # rhi_ui_context 翻译单元引用 OpenGL/GLEW（ui_rhi 中为 PRIVATE 链接，需在此补链）
     if(TARGET OpenGL::GL)
@@ -209,7 +209,7 @@ endif()
 # T2 SDL2 资源析构安全集成验证（命令行触发真实后端 init+shutdown）。
 # 创建真实（可隐藏）SDL 窗口验证 m_owns_renderer / 共享 stats 块不再二次释放，
 # 不作为依赖图形环境的常规 CTest 注册（避免无头环境失败），仅手动/CI 显式运行。
-if(TARGET mylib_ui_core AND SDL2_FOUND)
+if(TARGET dswy_ui_core AND SDL2_FOUND)
     mylib_add_executable(
         NAME test_sdl2_destructor_safety
         SOURCES test_sdl2_destructor_safety.cpp
@@ -218,7 +218,7 @@ if(TARGET mylib_ui_core AND SDL2_FOUND)
         ${PROJECT_SOURCE_DIR}/include
         ${PROJECT_SOURCE_DIR}/lib
     )
-    # 注意：sdl2_context/sdl2_device 均为头文件实现（无 mylib_ui_sdl2 必要符号）。
+    # 注意：sdl2_context/sdl2_device 均为头文件实现（无 dswy_ui_sdl2 必要符号）。
     # 仅链接 SDL2（不含 SDL2main，避免其 WinMain→SDL_main 与测试自带 main 冲突，
     # sdl2_context.h 已定义 SDL_MAIN_HANDLED）。
     target_link_libraries(test_sdl2_destructor_safety PRIVATE
@@ -266,10 +266,10 @@ mylib_add_executable(
     DEPENDS ui_core debug_test message
 )
 # SDL2 后端（WHOLE_ARCHIVE 保证 sdl2_backend_register 静态注册生效，
-# 与 test_window_ui 一致；mylib_ui_sdl2 内含 SDL2main 提供命令行入口）
+# 与 test_window_ui 一致；dswy_ui_sdl2 内含 SDL2main 提供命令行入口）
 if(SDL2_FOUND OR TARGET SDL2::SDL2)
     target_link_libraries(window_ui_demo PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_sdl2>
     )
     target_compile_definitions(window_ui_demo PRIVATE MYLIB_UI_SDL2_ENABLED)
 endif()
@@ -282,9 +282,9 @@ if(SDL2_FOUND OR TARGET SDL2::SDL2)
         $<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf>,SDL2_ttf::SDL2_ttf,>
     )
 endif()
-# RHI(OpenGL/DirectX12) 后端：注册窗口路径，链接 mylib_ui_rhi 并补 OpenGL/GLEW
-if(TARGET mylib_ui_rhi)
-    target_link_libraries(window_ui_demo PRIVATE mylib_ui_rhi)
+# RHI(OpenGL/DirectX12) 后端：注册窗口路径，链接 dswy_ui_rhi 并补 OpenGL/GLEW
+if(TARGET dswy_ui_rhi)
+    target_link_libraries(window_ui_demo PRIVATE dswy_ui_rhi)
     target_compile_definitions(window_ui_demo PRIVATE MYLIB_UI_RHI_ENABLED)
     if(TARGET OpenGL::GL)
         target_link_libraries(window_ui_demo PRIVATE OpenGL::GL)
@@ -308,10 +308,10 @@ FetchContent_Declare(
 # 禁用 benchmark 的测试以节省构建时间
 set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
-# T3 Vulkan 符号面补链隔离：tests/ 目录级的 link_libraries(mylib_rhi_vulkan)
+# T3 Vulkan 符号面补链隔离：tests/ 目录级的 link_libraries(dswy_rhi_vulkan)
 # 会随目录属性继承给本目录后续创建的全部目标，但 googlebenchmark 是第三方
 # 工程且自带 install(EXPORT)/export()——继承后生成阶段会报
-# 「requires target "mylib_rhi_vulkan" that is not in any export set」。
+# 「requires target "dswy_rhi_vulkan" that is not in any export set」。
 # 故取出继承值、临时清空本目录属性，让 FetchContent 只创建无补链的 benchmark
 # 目标，完成后恢复（benchmark_terminal 等本目录目标仍正常获得补链）。
 get_property(_MYLIB_TESTS_INHERITED_LINK_LIBS DIRECTORY PROPERTY LINK_LIBRARIES)
@@ -324,7 +324,7 @@ add_executable(benchmark_terminal
     benchmark_terminal_render.cpp
 )
 target_link_libraries(benchmark_terminal
-    PRIVATE mylib_ui_terminal benchmark::benchmark benchmark::benchmark_main
+    PRIVATE dswy_ui_terminal benchmark::benchmark benchmark::benchmark_main
 )
 
 # 说明：旧坐标快照 HTML 机制及其测试（test_ui_html_layout / test_ui_html_visual /

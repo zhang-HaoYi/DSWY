@@ -1,7 +1,7 @@
 # nlohmann_compat 模块手册
 
 > 模块文件：include/parser/json/nlohmann_compat.h（header-only，无对应 .cpp）
-> 职责：在 `MYLIB_USE_NLOHMANN_JSON_COMPAT` 宏启用时提供 `nlohmann::json` 与 `parser::json::json_value` 的双向转换。
+> 职责：在 `DSWY_USE_NLOHMANN_JSON_COMPAT` 宏启用时提供 `nlohmann::json` 与 `parser::json::json_value` 的双向转换。
 > 交叉链接：[README.md](../README.md)；转换源类型见 [json_value.md](json_value.md)。
 
 ## 目录
@@ -23,14 +23,14 @@
 
 设计要点：
 
-- 整个文件被 `#ifdef MYLIB_USE_NLOHMANN_JSON_COMPAT` 包裹，宏未定义时引入本头文件等于空操作。
+- 整个文件被 `#ifdef DSWY_USE_NLOHMANN_JSON_COMPAT` 包裹，宏未定义时引入本头文件等于空操作。
 - 依赖 nlohmann-json 与 [json_value.h](json_value.md)，转换递归处理数组与对象。
 - 用途是旧代码从 nlohmann::json 迁移到自研 `json_value` 时的过渡层。
 
 ## 2. 引入方式与依赖
 
 ```cpp
-#define MYLIB_USE_NLOHMANN_JSON_COMPAT
+#define DSWY_USE_NLOHMANN_JSON_COMPAT
 #include <parser/json/nlohmann_compat.h>
 ```
 
@@ -38,7 +38,7 @@
 
 ```text
 nlohmann_compat.h
-└── #ifdef MYLIB_USE_NLOHMANN_JSON_COMPAT
+└── #ifdef DSWY_USE_NLOHMANN_JSON_COMPAT
     ├── <parser/json/json_value.h>   → include/parser/json/json_value.h
     └── <nlohmann/json.hpp>          → 第三方 nlohmann-json
 ```
@@ -46,7 +46,7 @@ nlohmann_compat.h
 | 依赖 | 用途 |
 |---|---|
 | nlohmann-json | `json`、`value_t`、`adl_serializer` |
-| `mylib_parser` | `json_value` 的实现（`src/parser/json_value.cpp`） |
+| `dswy_parser` | `json_value` 的实现（`src/parser/json_value.cpp`） |
 
 ## 3. 类型定义
 
@@ -121,7 +121,7 @@ static void from_json(const json& j, parser::json::json_value& val);
 ## 6. 完整示例
 
 ```cpp
-#define MYLIB_USE_NLOHMANN_JSON_COMPAT
+#define DSWY_USE_NLOHMANN_JSON_COMPAT
 #include <parser/json/nlohmann_compat.h>
 #include <iostream>
 

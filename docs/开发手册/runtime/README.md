@@ -125,7 +125,7 @@ mylib_add_library(
 
 # 变量别名向后兼容区
 set(MYLIB_RUNTIME_SOURCES "${DSWY_RUNTIME_SOURCES}")
-add_library(dswy_runtime ALIAS mylib_runtime)
+add_library(mylib_runtime ALIAS dswy_runtime)
 ```
 
 ## 🔗 调试与诊断变量统合（DSWY_*）
@@ -145,7 +145,7 @@ CMake 源列表与目标别名对照：
 | `DSWY_DEVICE_SOURCES` / `DSWY_DEVICE_DXGI_LINK` | `MYLIB_DEVICE_SOURCES` / `MYLIB_DEVICE_DXGI_LINK` | `src/runtime/device/CMakeLists.txt` |
 | `DSWY_MEMORY_SOURCES` | `MYLIB_MEMORY_SOURCES` | `src/runtime/memory/CMakeLists.txt` |
 | `DSWY_REGISTRY_SOURCES` | `MYLIB_REGISTRY_SOURCES` | `src/runtime/registry/CMakeLists.txt` |
-| `dswy_runtime` / `dswy_runtime_device` / `dswy_runtime_memory` / `dswy_runtime_registry` | `mylib_runtime` / `mylib_runtime_device` / `mylib_runtime_memory` / `mylib_runtime_registry` | 各模块目标 ALIAS；链接处须先 `get_target_property(<var> <alias> ALIASED_TARGET)` 解析真实目标名 |
+| `dswy_runtime` / `dswy_runtime_device` / `dswy_runtime_memory` / `dswy_runtime_registry` | — | 真实构建目标 |
 
 诊断环境变量键（正文仅用 `DSWY_*`，旧键由 `include/debug/env.hpp` 自动回退）：
 

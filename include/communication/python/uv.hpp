@@ -1,4 +1,20 @@
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 /**
  * @file uv.hpp
@@ -27,7 +43,6 @@
  * @endcode
  */
 
-#include "../../config.hpp"
 #include "../communication_error.hpp"
 #include <string>
 #include <filesystem>
@@ -44,7 +59,7 @@ using python_result = comm::comm_result<T>;
  * @brief 获取 uv 路径
  * @return uv 可执行文件路径的引用
  */
-MYLIB_API std::filesystem::path& get_uv_path();
+DSWY_API std::filesystem::path& get_uv_path();
 
 /**
  * @brief 设置 uv 路径
@@ -59,7 +74,7 @@ MYLIB_API std::filesystem::path& get_uv_path();
  * python::set_uv_path("C:/tools/uv.exe");  // 指定路径
  * @endcode
  */
-MYLIB_API python_result<void> set_uv_path(std::filesystem::path path);
+DSWY_API python_result<void> set_uv_path(std::filesystem::path path);
 
 /**
  * @brief 执行 uv 命令
@@ -77,7 +92,7 @@ MYLIB_API python_result<void> set_uv_path(std::filesystem::path path);
  * python::uv("pip install numpy pandas");
  * @endcode
  */
-MYLIB_API std::string uv(std::string cmd);
+DSWY_API std::string uv(std::string cmd);
 
 /**
  * @brief uv 命令捕获结果（stdout / stderr / 退出码）
@@ -98,6 +113,6 @@ struct UvCommandResult {
  * exit $LASTEXITCODE 把 uv 的真实退出码带回 ProcessPipe；stderr 由
  * ProcessPipe 的独立错误管道捕获，避免 uv 报错信息丢失。
  */
-MYLIB_API UvCommandResult uv_run(std::string cmd);
+DSWY_API UvCommandResult uv_run(std::string cmd);
 
 } // namespace python

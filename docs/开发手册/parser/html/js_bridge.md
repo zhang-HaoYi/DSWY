@@ -24,7 +24,7 @@
 设计要点：
 
 - 接口头文件不含任何 JS 引擎头文件，业务代码只依赖抽象。
-- CMake 选项 `MYLIB_PARSER_ENABLE_JS` 决定是否编译 QuickJS-ng 后端，对应宏 `MYLIB_PARSER_JS_ENABLED`。
+- CMake 选项 `DSWY_PARSER_ENABLE_JS` 决定是否编译 QuickJS-ng 后端，对应宏 `DSWY_PARSER_JS_ENABLED`。
 - 未启用时工厂返回 null 实现，接口调用全部失败但不崩溃。
 
 ## 2. 引入方式与依赖
@@ -33,7 +33,7 @@
 #include <parser/html/js_bridge.h>
 ```
 
-头文件内部引入 `<string>`、`<functional>`、`<memory>`、`<optional>`。实现文件 `src/parser/js_bridge.cpp` 依据 `MYLIB_PARSER_JS_ENABLED` 选择：
+头文件内部引入 `<string>`、`<functional>`、`<memory>`、`<optional>`。实现文件 `src/parser/js_bridge.cpp` 依据 `DSWY_PARSER_JS_ENABLED` 选择：
 
 ```text
 js_bridge.cpp
@@ -119,7 +119,7 @@ std::unique_ptr<js_context> create_js_context();
 
 | 编译状态 | `create_js_context` 返回 | 接口行为 |
 |---|---|---|
-| `MYLIB_PARSER_JS_ENABLED` 已定义 | `quickjs_ng_context` | 真实执行 JS |
+| `DSWY_PARSER_JS_ENABLED` 已定义 | `quickjs_ng_context` | 真实执行 JS |
 | 未定义 | `null_js_context` | `evaluate_script`、`bind_function`、`bind_function_str` 返回 false；`get_global_string` 返回 `nullopt` |
 
 > ⚠️ 未启用 JS 时不要把返回 false 当成脚本逻辑错误。先判断编译开关或检查 `create_js_context` 的日志行 `[parser::js] JS 引擎未启用`。
@@ -128,8 +128,8 @@ std::unique_ptr<js_context> create_js_context();
 
 | CMake 选项 | 编译宏 | 依赖探测 |
 |---|---|---|
-| `MYLIB_PARSER_ENABLE_JS=ON` | `MYLIB_PARSER_JS_ENABLED=1` | `mylib_find_quickjs_ng()`，找不到则告警并退回空实现 |
-| `MYLIB_PARSER_ENABLE_JS=OFF` | 无 | 无 |
+| `DSWY_PARSER_ENABLE_JS=ON` | `DSWY_PARSER_JS_ENABLED=1` | `mylib_find_quickjs_ng()`，找不到则告警并退回空实现 |
+| `DSWY_PARSER_ENABLE_JS=OFF` | 无 | 无 |
 
 ## 6. 完整示例
 

@@ -35,8 +35,8 @@ mylib_add_library(
 # LLM 客户端所需的外部依赖
 find_package(nlohmann_json QUIET REQUIRED)
 if(nlohmann_json_FOUND)
-    target_link_libraries(mylib_ai_client PUBLIC nlohmann_json::nlohmann_json)
+    target_link_libraries(dswy_ai_client PUBLIC nlohmann_json::nlohmann_json)
 endif()
 
-# httplib 和 OpenSSL 已移除 — HTTP 传输改用项目 network 库 (mylib_network)
+# httplib 和 OpenSSL 已移除 — HTTP 传输改用项目 network 库 (dswy_network)
 # network 模块已在 DEPENDS 中声明，自动链接

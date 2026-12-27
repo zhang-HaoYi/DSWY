@@ -46,11 +46,10 @@ mylib_add_library(
 )
 
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（其他模块仍可引用 MYLIB_DEVICE_SOURCES / mylib_runtime_device）
+# 变量别名向后兼容区（其他模块仍可引用 MYLIB_DEVICE_SOURCES / dswy_runtime_device）
 # ------------------------------------------------------------------------------
 set(MYLIB_DEVICE_SOURCES "${DSWY_DEVICE_SOURCES}")
 set(MYLIB_DEVICE_DXGI_LINK "${DSWY_DEVICE_DXGI_LINK}")
-add_library(dswy_runtime_device ALIAS mylib_runtime_device)
 
 # ------------------------------------------------------------------------------
 # 正文要求合规区（仅使用 DSWY_* 变量与 dswy_* 目标名）
@@ -58,6 +57,6 @@ add_library(dswy_runtime_device ALIAS mylib_runtime_device)
 # 根 CMakeLists.txt 在 WIN32 下包装了 target_link_libraries，不支持 ALIAS 名；
 # 此处由 dswy_runtime_device 解析真实目标名后再链接。
 if(DSWY_DEVICE_DXGI_LINK)
-    get_target_property(_DSWY_DEVICE_REAL_TARGET dswy_runtime_device ALIASED_TARGET)
+    set(_DSWY_DEVICE_REAL_TARGET dswy_runtime_device)
     target_link_libraries(${_DSWY_DEVICE_REAL_TARGET} PUBLIC dxgi)
 endif()

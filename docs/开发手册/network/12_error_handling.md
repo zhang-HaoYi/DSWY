@@ -7,7 +7,7 @@ Network 模块提供完善的异常类型体系，包括网络异常和 HTTP 异
 ## [S2] 网络异常 `network_exception`
 
 ```cpp
-class MYLIB_API network_exception : public std::runtime_error {
+class DSWY_API network_exception : public std::runtime_error {
 public:
     network_exception(const std::string& message, int error_code = 0);
 
@@ -19,9 +19,9 @@ public:
 继承 `std::runtime_error`（include/network/network_error.hpp:19-21），`message` 在前、
 `error_code` 在后且默认 0。`what()` 返回 `message`，无需自行重写。
 
-> ⚠️ **/W3 编译观察项（C4275）**：`std::runtime_error` 非 dll-interface，作 `MYLIB_API`
-> 类的基类时 MSVC `/W3` 会报 C4275（非 dll-interface 基类导出）。`MYLIB_STATIC` 静态库构建无此问题；
-> 动态库构建若在意该告警，可 `/wd4275` 压制。
+> ⚠️ **/W3 编译观察项（C4275）**：`std::runtime_error` 非 dll-interface，作 `DSWY_API`
+> 类的基类时 MSVC `/W3` 会报 C4275（非 dll-interface 基类导出）。`DSWY_STATIC` 静态库构建无此问题；
+> 动态库构建若在意该告警，可 `/wd4275` 压制。MYLIB_API / MYLIB_STATIC 为兼容别名，由 include/config.hpp 与 include/network/network_compat.hpp 回写。
 
 ### 构造函数
 

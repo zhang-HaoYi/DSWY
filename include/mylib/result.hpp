@@ -1,28 +1,36 @@
 // result.hpp - 项目级统一错误处理类型
 //
+// 三段结构：头文件声明区 -> 变量别名向后兼容区 -> 正文要求合规区。
+//
 // 功能：
-// - 提供通用错误码枚举 mylib::error_code
+// - 提供通用错误码枚举 dswy::error_code
 // - 提供 result<T, E> 返回值包装模板（默认 E = error_code）
 // - 替代模块内 bool / throw / 自定义 *result 的混乱现状
 // - 兼容 C++20，不依赖 std::expected（C++23）或第三方库
 //
 // 使用约定：
-// - 各模块可继续使用自己的领域错误枚举 E，通过 mylib::result<T, E> 返回
-// - 默认使用 mylib::result<T> 即 mylib::result<T, mylib::error_code>
+// - 各模块可继续使用自己的领域错误枚举 E，通过 dswy::result<T, E> 返回
+// - 默认使用 dswy::result<T> 即 dswy::result<T, dswy::error_code>
 // - 错误枚举第一项必须为 success = 0，作为默认成功判断依据
+// - 本头为 header-only 模板与内联实现，导出宏 DSWY_API 由 config.hpp 提供，
+//   无需对模板或内联函数逐个修饰
 
 #pragma once
+
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与 dswy:: 规范类型；引入 config.hpp 与 DSWY_API）
+// ==============================================================================
+
+#include "../config.hpp"
 
 #include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
 
-namespace mylib {
+namespace dswy {
 
-// ==============================================================================
 // 通用错误码枚举
-// ==============================================================================
 enum class error_code {
     success = 0,        // 成功，必须保持 0
     unknown,            // 未知错误
@@ -85,9 +93,7 @@ constexpr bool is_success(E e) noexcept {
     return static_cast<std::underlying_type_t<E>>(e) == 0;
 }
 
-// ==============================================================================
 // result<T, E> - 统一返回值包装
-// ==============================================================================
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4068) // 未知的杂注"GCC"
@@ -152,9 +158,7 @@ private:
     std::string message_;
 };
 
-// ==============================================================================
 // result<void, E> - 无返回值的特化
-// ==============================================================================
 template<typename E>
 class result<void, E> {
 public:
@@ -197,4 +201,23 @@ private:
 #pragma warning(pop)
 #endif
 
-} // namespace mylib
+}  // namespace dswy
+
+// ==============================================================================
+// 变量别名向后兼容区（mylib:: 旧名逐位兼容；不用 namespace 别名以免与
+// include/debug/env.hpp、include/module_loader 等真实 namespace mylib 冲突）
+// ==============================================================================
+
+namespace mylib {
+using dswy::error_code;
+using dswy::error_message;
+using dswy::is_success;
+using dswy::to_error_string;
+using dswy::result;
+}  // namespace mylib
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
+#define DSWY_RESULT_LOADED 1

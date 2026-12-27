@@ -73,7 +73,8 @@ include/network/
 ├── tcp_server.hpp           # TCP 服务器
 ├── udp_socket.hpp           # UDP 套接字
 ├── network_error.hpp        # 网络异常
-├── config.hpp               # 库配置
+├── network_compat.hpp       # DSWY_* 规范宏与 MYLIB_* 兼容层
+├── config.hpp               # 库配置（位于 include/config.hpp）
 ├── http_api.hpp             # HTTP API 统一入口
 ├── core/
 │   ├── http_types.hpp       # HTTP 方法、状态码、MIME
@@ -120,19 +121,41 @@ src/network/
 ## 🔧 构建配置
 
 ```cmake
-# CMakeLists.txt
-# Windows 平台链接 Winsock 库
-if(WIN32)
-    target_link_libraries(mylib_network PUBLIC ws2_32)
+# src/network/CMakeLists.txt（规范名 DSWY_*，旧名 MYLIB_* 在兼容区回写）
+# dswy_network 为真实构建目标，mylib_network 为其 ALIAS 兼容别名；
+# 正文直接使用 dswy_network 设属性与链接。
+set(_DSWY_NETWORK_REAL_TARGET dswy_network)
+
+if(DSWY_NETWORK_SSL_ENABLED)
+    target_link_libraries(${_DSWY_NETWORK_REAL_TARGET} PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(${_DSWY_NETWORK_REAL_TARGET}
+        PUBLIC DSWY_SSL_ENABLED=1 MYLIB_SSL_ENABLED)
 endif()
 
-# SSL/TLS 支持（HTTPS）
-find_package(OpenSSL QUIET)
-if(OpenSSL_FOUND)
-    target_link_libraries(mylib_network PUBLIC OpenSSL::SSL OpenSSL::Crypto)
-    target_compile_definitions(mylib_network PUBLIC MYLIB_SSL_ENABLED)
+if(WIN32)
+    target_link_libraries(${_DSWY_NETWORK_REAL_TARGET} PUBLIC ws2_32)
 endif()
 ```
+
+| CMake 目标 / 宏 | 说明 |
+|---|---|
+| dswy_network | 真实构建目标名（mylib_network 为其 ALIAS） |
+| DSWY_API | 导出宏（MYLIB_API 为兼容别名） |
+| DSWY_SSL_ENABLED | HTTPS/OpenSSL 条件宏（MYLIB_SSL_ENABLED 兼容别名） |
+| DSWY_STATIC / DSWY_EXPORTS | 导出条件宏（MYLIB_STATIC / MYLIB_EXPORTS 兼容别名） |
+| test_network | 模块级总编译目标，聚合 tests/network 下全部测试产物 |
+
+### 测试清单
+
+| 目标 | 源文件 | 说明 |
+|---|---|---|
+| test_network_entry | tests/network/test_network_entry.cpp | 基础与压力测试 |
+| test_network_api | tests/network/test_network_api.cpp | HTTP API 与集成测试 |
+| test_http_server_stream | tests/network/test_http_server_stream.cpp | 流式响应回归 |
+| test_ssl_frame_log | tests/network/test_ssl_frame_log.cpp | SSL 逐帧日志门控 |
+| test_network_timeout_split | tests/network/test_network_timeout_split.cpp | 超时分离回归 |
+
+所有测试输出至 build/tests/<Release|Debug>/network/<目标名>.exe，并注册 CTest。
 
 ## 📋 版本历史
 

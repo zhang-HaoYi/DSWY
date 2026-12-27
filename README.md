@@ -157,7 +157,7 @@ cmake --preset x64-debug-manifest
 | `MYLIB_BUILD_SHARED` | `OFF` | ON 时 `BUILD_SHARED_LIBS=ON`，缺省全静态构建 |
 | `MYLIB_ENABLE_ASAN` | `OFF` | Debug 模式下启用 AddressSanitizer（内存越界检测） |
 | `MYLIB_RHI_WITH_VULKAN` | `ON` | 构建 Vulkan RHI 后端（仍需 find_package(Vulkan) 成功） |
-| `MYLIB_PARSER_ENABLE_JS` | `OFF` | parser 的 JS 桥接（`x64-debug`/`x64-release` preset 置 ON，引擎 quickjs-ng） |
+| `DSWY_PARSER_ENABLE_JS`（兼容 `MYLIB_PARSER_ENABLE_JS`） | `OFF` | parser 的 JS 桥接（`x64-debug`/`x64-release` preset 置 ON，引擎 quickjs-ng） |
 
 > 基础组件一期起，`cmake/Variables.cmake` 与 `cmake/DSWYDebugConfig.cmake` 派生同名同值 `DSWY_*` 规范变量（`DSWY_BUILD_TESTS`、`DSWY_ENABLE_ASAN`、`DSWY_DEBUG_LAYER`、`DSWY_BUILD_TESTING` 等，`DSWY_BUILD_TESTING` 与 `DEBUG_BUILD_TESTING` 双向同步）；CMake 入口仍兼容 `MYLIB_*`，C++ 侧调试/条件变量统一见 `include/debug/debug_config.hpp`，导出宏规范名为 `DSWY_API`（`MYLIB_API` 兼容别名）。
 
@@ -168,36 +168,35 @@ cmake --preset x64-debug-manifest
 | 目标 | 说明 | 库类型 |
 |------|------|--------|
 | `dswy` | 主库总入口，链接所有子模块 | STATIC |
-| `dswy_debug`（别名 `mylib_debug`） / `dswy_debug_test`（别名 `mylib_debug_test`） | 调试工具集 / debug::test 测试框架 | STATIC |
-| `dswy_message`（别名 `mylib_message`） / `dswy_message_node`（别名 `mylib_message_node`） | 日志系统 / Node 子系统 | STATIC |
-| `dswy_id`（别名 `mylib_id`） | UID 生成（uid.cpp、window_id.cpp） | STATIC |
-| `mylib_config` | 配置管理 | STATIC |
-| `dswy_file`（别名 `mylib_file`） | 文件操作 | STATIC |
-| `mylib_argparse` | 命令行解析 | INTERFACE |
-| `mylib_parser` | 文本解析统一模块 | STATIC |
-| `dswy_runtime` + `dswy_runtime_memory` / `_device` / `_registry`（分别别名 `mylib_runtime` / `mylib_runtime_memory` / `mylib_runtime_device` / `mylib_runtime_registry`） | 运行时基础设施（线程池 + 内存池 + 设备 + 注册表）及子模块 | STATIC |
-| `mylib_network` | 网络通信 | STATIC |
-| `mylib_communication` | 进程间通信核心 | STATIC |
-| `mylib_communication_adb` / `_git` / `_llama` | ADB 设备管理 / Git 操作 / llama 封装 | STATIC |
-| `mylib_docker` | Docker IPC（无 nlohmann_json 时退化 INTERFACE） | STATIC |
-| `mylib_python` / `mylib_aria2` / `mylib_ffmpeg` / `mylib_whisper` | 外部工具集成（依赖缺失时退化 INTERFACE；whisper 需 `res/bin/whisper-runtime/whisper_worker.exe`） | STATIC |
-| `mylib_ai_client` | LLM 客户端 | STATIC |
-| `mylib_ai_tool` | 工具定义与执行 | STATIC |
-| `mylib_ai_agent` | 配置驱动的 agent 基础（后端无关，JSON 组装与数据流转） | STATIC |
-| `mylib_ai_neural_network` | 现行神经网络（配置驱动、DAG、GPU 常驻前反向） | STATIC |
-| `mylib_ai_neural_network_v3` + `_frontend` / `_executor` / `_processors` / `_train` / `_data` | v3 新栈拆分目标 | STATIC |
-| `mylib_ai_network` / `mylib_ai_network_gpu` | 旧分支神经网络（已停止维护，代码保留继续构建） | STATIC |
-| `mylib_CV` / `mylib_cv_screenshot` / `mylib_cv_screenshot_hook` | 计算机视觉 / 系统截图 / CV+RHI 联合聚合截图 | STATIC |
-| `mylib_rhi` | 渲染硬件接口 | STATIC |
-| `mylib_rhi_dx12` / `mylib_rhi_opengl` / `mylib_rhi_vulkan` | DX12 / OpenGL / Vulkan 后端（Vulkan 受 `MYLIB_RHI_WITH_VULKAN` 门禁） | STATIC |
-| `mylib_rhi_hook` | RHI present 帧抓取钩子（不依赖 CV） | STATIC |
-| `mylib_engine` | 游戏引擎基建（坐标 / 上下文宿主 / 画布承接 / 主循环 / ECS / 模型层） | STATIC |
-| `mylib_UI` | 窗口 UI 伞状入口 | INTERFACE |
-| `mylib_ui_terminal` | 终端 UI | STATIC |
-| `mylib_ui_core` / `mylib_ui_rhi` / `mylib_ui_sdl2` | UI 控件体系与 RHI / SDL2 适配 | STATIC |
-| `mylib_module_loader` | 动态模块加载 | STATIC |
+| `dswy_debug` / `dswy_debug_test` | 调试工具集 / debug::test 测试框架 | STATIC |
+| `dswy_message` / `dswy_message_node` | 日志系统 / Node 子系统 | STATIC |
+| `dswy_id` | UID 生成（uid.cpp、window_id.cpp） | STATIC |
+| `dswy_config` | 配置管理 | STATIC |
+| `dswy_file` | 文件操作 | STATIC |
+| `dswy_argparse` | 命令行解析 | INTERFACE |
+| `dswy_parser` | 文本解析统一模块 | STATIC |
+| `dswy_runtime` + `dswy_runtime_memory` / `_device` / `_registry` | 运行时基础设施（线程池 + 内存池 + 设备 + 注册表）及子模块 | STATIC |
+| `dswy_network` | 网络通信 | STATIC |
+| `dswy_communication` | 进程间通信核心 | STATIC |
+| `dswy_communication_adb` / `_git` / `_llama` | ADB 设备管理 / Git 操作 / llama 封装 | STATIC |
+| `dswy_docker` | Docker IPC（无 nlohmann_json 时退化 INTERFACE） | STATIC |
+| `dswy_python` / `dswy_aria2` / `dswy_ffmpeg` / `dswy_whisper` | 外部工具集成（依赖缺失时退化 INTERFACE；whisper 需 `res/bin/whisper-runtime/whisper_worker.exe`） | STATIC |
+| `dswy_ai_client` | LLM 客户端 | STATIC |
+| `dswy_ai_tool` | 工具定义与执行 | STATIC |
+| `dswy_ai_agent` | 配置驱动的 agent 基础（后端无关，JSON 组装与数据流转） | STATIC |
+| `dswy_ai_neural_network` | 现行神经网络（配置驱动、DAG、GPU 常驻前反向） | STATIC |
+| `dswy_ai_neural_network_v3` + `_frontend` / `_executor` / `_processors` / `_train` / `_data` | v3 新栈拆分目标 | STATIC |
+| `dswy_ai_network` / `dswy_ai_network_gpu` | 旧分支神经网络（已停止维护，代码保留继续构建） | STATIC |
+| `dswy_CV` / `dswy_cv_screenshot` / `dswy_cv_screenshot_hook` | 计算机视觉 / 系统截图 / CV+RHI 联合聚合截图 | STATIC |
+| `dswy_rhi` | 渲染硬件接口 | STATIC |
+| `dswy_rhi_dx12` / `dswy_rhi_opengl` / `dswy_rhi_vulkan` | DX12 / OpenGL / Vulkan 后端（Vulkan 受 `MYLIB_RHI_WITH_VULKAN` 门禁） | STATIC |
+| `dswy_rhi_hook` | RHI present 帧抓取钩子（不依赖 CV） | STATIC |
+| `dswy_engine` | 游戏引擎基建（坐标 / 上下文宿主 / 画布承接 / 主循环 / ECS / 模型层） | STATIC |
+| `dswy_UI` | 窗口 UI 伞状入口 | INTERFACE |
+| `dswy_ui_terminal` | 终端 UI | STATIC |
+| `dswy_ui_core` / `dswy_ui_rhi` / `dswy_ui_sdl2` | UI 控件体系与 RHI / SDL2 适配 | STATIC |
 
-> 依赖缺失时的条件目标（`mylib_whisper` / `mylib_ffmpeg` / `mylib_aria2` / `mylib_docker` 等）会退化为 INTERFACE 壳，配置阶段有 STATUS 提示。
+> 依赖缺失时的条件目标（`dswy_whisper` / `dswy_ffmpeg` / `dswy_aria2` / `dswy_docker` 等）会退化为 INTERFACE 壳，配置阶段有 STATUS 提示。
 
 ## 模块列表
 
@@ -217,11 +216,9 @@ cmake --preset x64-debug-manifest
 | [parser](include/parser/README.md) | 文本解析统一模块（argparse/core/html/json/onnx/yaml/dswy） | STATIC | [docs](docs/开发手册/parser/) |
 | [file](include/file/README.md) | 跨平台文件/路径操作，多编码读取、目录遍历、文件搜索 | STATIC | — |
 | [runtime](include/runtime/) | 运行时基础设施：线程池、内存池、设备能力检测、通用注册表、周期定时器 | STATIC | [docs](docs/开发手册/runtime/) |
-| [module_loader](include/module_loader/README.md) | 动态模块加载、依赖拓扑排序、循环检测、生命周期管理 | STATIC | — |
 | [version](include/version.hpp) | 版本号定义 | HEADER_ONLY | — |
-| [mylib_modules](include/mylib_modules.h) | 模块列表枚举 | HEADER_ONLY | — |
 
-> **注意**：`thread` 模块已迁移到 `runtime` 模块。原 `#include "thread/pool.hpp"` 通过转发头文件保持向后兼容。
+> **注意**：`thread` 模块已迁移到 `runtime` 模块；原兼容映射文档与原手册已删除，仅保留 `include/thread/pool.hpp`、`task_token.hpp`、`thread.hpp` 三个转发头维持旧 include 兼容。
 
 ### 通信模块
 
@@ -363,7 +360,7 @@ if (result.ok()) {
 |------|------|------|
 | OpenCV 4 | 图像处理（highgui 等特性） | CV |
 | librealsense2 | RealSense 深度相机（CONFIG QUIET 探测，缺失时降级 stub） | CV/camera |
-| QuickJS-ng | JS 桥接（`MYLIB_PARSER_ENABLE_JS` 条件编译） | parser/html |
+| QuickJS-ng | JS 桥接（`DSWY_PARSER_ENABLE_JS` 条件编译） | parser/html |
 | whisper_worker 运行时 | Whisper 语音识别（`res/bin/whisper-runtime/`，非 vcpkg 依赖） | communication/whisper |
 
 ## 项目结构
@@ -385,7 +382,7 @@ DSWY/
 │   ├── 开发手册/                   # 按模块组织的开发手册（engine 样式母本）
 │   │   ├── ai/                     # agent / client / network / neural_network / tool
 │   │   ├── build/ communication/ cv/ debug/ engine/ examples/ file/
-│   │   ├── message/ network/ parser/ rhi/ runtime/ thread/
+│   │   ├── message/ network/ parser/ rhi/ runtime/
 │   │   └── ui/                     # Terminal / Window
 │   └── compose/                    # 方案与报告（plans / specs / reports）
 ├── old/                            # 历史文档与废弃代码归档
@@ -424,7 +421,6 @@ DSWY/
 │   ├── file/                       # 跨平台文件/路径操作
 │   ├── id/                         # 唯一标识符生成
 │   ├── message/                    # 日志/通知/进度条/Node 子系统（api/core/fmt/node）
-│   ├── module_loader/              # 动态模块加载
 │   ├── mylib/                      # 项目级公共类型（result.hpp 统一错误处理等）
 │   ├── network/                    # TCP/UDP/HTTP 网络通信（api/ + core/）
 │   ├── parser/                     # 文本解析统一模块（argparse/core/html/json/onnx/yaml/dswy）
@@ -437,7 +433,6 @@ DSWY/
 │   │   ├── Widget/                 # 控件树体系
 │   │   └── Window/                 # 窗口 UI（adapter/backend/control/core/utils）
 │   ├── config.hpp
-│   ├── mylib_modules.h
 │   ├── stb_image.h
 │   ├── stb_image_write.h
 │   ├── stb_truetype.h
@@ -572,6 +567,10 @@ ctest -C Debug --test-dir build --output-on-failure
 | `test_file` | `tests/file/` 下全部产物（唯一单测兼聚合目标） |
 | `test_message` | `tests/message/` 下全部 C++ 测试产物（单测 `test_message_basic` 等） |
 | `test_ling_shu` | `tests/ling_shu/` 下全部产物 |
+| `test_network` | `tests/network/` 下全部产物（单测 `test_network_entry` 等） |
+| `test_parser` | `tests/parser/` 下全部产物（单测 `test_parser_entry` 等） |
+| `test_config` | `tests/config/` 下全部产物（唯一单测兼聚合目标） |
+| `test_communication` | `tests/communication/` 下全部产物（含 git/llama 子目录） |
 
 测试可执行程序输出：Windows `build/tests/<Release|Debug>/<主分支>[/<子分支>]/<目标名>.exe`（STANDARDS §4.5）。
 
@@ -588,7 +587,7 @@ ctest -C Debug --test-dir build --output-on-failure
 | `tests/ui/` | 终端 UI、窗口 UI、声明式布局、Dock | `test_terminal_ui`、`test_window_ui`、`test_declarative_*`、`test_dock_system` |
 | `tests/engine/` | 坐标层、上下文宿主、画布承接、ECS、模型分发 | `test_coordinate`、`test_context_host`、`test_ecs`、`test_model_dispatcher` |
 | `tests/runtime/` | 线程池、内存池、设备能力、注册表 | `test_thread`、`test_device`、`test_registry`、`bench_thread_pool` |
-| `tests/message/`、`tests/network/`、`tests/communication/`、`tests/parser/`、`tests/core/`、`tests/id/`、`tests/file/` | 各基础/通信模块 | `test_message`（聚合）、`test_message_basic`（单测）、`test_network`、`test_communication`、`test_parser`、`test_config`、`test_id`、`test_file` |
+| `tests/message/`、`tests/network/`、`tests/communication/`、`tests/parser/`、`tests/config/`、`tests/core/`、`tests/id/`、`tests/file/` | 各基础/通信模块 | `test_message`（聚合）、`test_message_basic`（单测）、`test_network`（聚合）、`test_communication`（聚合）、`test_parser`（聚合）、`test_config`、`test_id`、`test_file` |
 | `tests/ling_shu/` | 灵枢专项（含 fake llama server 夹具） | `test_lingshu_*` + 聚合 `test_ling_shu` |
 | `tests/mycloud/`、`tests/dataset_annotator/`、`tests/debug/`、`tests/misc/` | 示例专项与基础工具 | `test_integration`、`test_dataset_annotator_*`、`test_assert` |
 | `tests/manual/` | 手动探针（不注册 CTest） | `realsense_probe` |

@@ -53,5 +53,5 @@ whisper/
 ## 构建条件
 
 CMake 会在 `${CMAKE_SOURCE_DIR}/res/bin/whisper-runtime/` 目录查找 `whisper_worker.exe`：
-- 找到 → `mylib_whisper` STATIC 库
+- 找到 → `dswy_whisper` STATIC 库
 - 未找到 → 空 INTERFACE 目标

@@ -1,7 +1,7 @@
 # communication / communication_error 开发手册
 
 > 模块文件：`include/communication/communication_error.hpp`（header-only，无对应 `.cpp`）
-> 命名空间：`comm`　CMake 目标：`mylib_communication`
+> 命名空间：`comm`　CMake 目标：`dswy_communication`
 > 职责：communication 模块统一领域错误枚举、返回值别名、ADL 中文描述与到 `mylib::error_code` 的映射。
 > 交叉：使用方见 [process_pipe.md](./process_pipe.md)、[communication.md](./communication.md)、[python.md](./python/python.md)、[ffmpeg_wrapper.md](./ffmpeg/ffmpeg_wrapper.md)、[whisper_wrapper.md](./whisper/whisper_wrapper.md)。
 

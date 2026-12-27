@@ -7,11 +7,28 @@
 /// YAML 的标量（null/bool/number/string）与容器（sequence/mapping）。
 /// mapping 采用保序容器，便于保留 YAML 源文件中的键顺序。
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
 #include <variant>
 #include <utility>
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 
 namespace parser::yaml {
 
@@ -26,7 +43,7 @@ enum class value_type {
 };
 
 /// 通用的 YAML 值（可递归嵌套）
-class yaml_value {
+class DSWY_API yaml_value {
 public:
     using sequence_type = std::vector<yaml_value>;
     using pair_type = std::pair<std::string, yaml_value>;

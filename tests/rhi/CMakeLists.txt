@@ -17,8 +17,8 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/rhi")
 # 本目录实际创建的全部测试目标，按「创建点」逐段追加到本列表，文件末尾统一
 # add_custom_target(test_rhi DEPENDS ${_RHI_ALL_TEST_TARGETS})。
 #
-# 条件目标（WIN32 / TARGET mylib_rhi_dx12 / TARGET mylib_rhi_vulkan /
-# OpenGL_FOUND AND glfw3_FOUND / TARGET mylib_ui_rhi ...）必须在本段真正创建它
+# 条件目标（WIN32 / TARGET dswy_rhi_dx12 / TARGET dswy_rhi_vulkan /
+# OpenGL_FOUND AND glfw3_FOUND / TARGET dswy_ui_rhi ...）必须在本段真正创建它
 # 的同一条件分支内追加，不得在末尾硬写目标名：硬写一个未创建的目标名会让
 # CMake 在配置期（未建目标）或构建期报错。tests/ai 的 test_ai 先例是硬写名单，
 # 本文件不沿用该写法。
@@ -56,16 +56,16 @@ endif()
 # backend_registry::instance() 首用防御注册。触达 instance() 的目标须链接
 # 本构建全部已构建后端（符号声明在头/实现随库/最终 exe 解析的拓扑推论）。
 set(_RHI_FALLBACK_DEPS rhi debug_test)
-if(TARGET mylib_rhi_opengl)
+if(TARGET dswy_rhi_opengl)
     list(APPEND _RHI_FALLBACK_DEPS rhi_opengl)
 endif()
-if(WIN32 AND TARGET mylib_rhi_dx12)
+if(WIN32 AND TARGET dswy_rhi_dx12)
     list(APPEND _RHI_FALLBACK_DEPS rhi_dx12)
 endif()
 # T3 Vulkan 目标门禁（依赖/开关发现）：目标仅在 MYLIB_RHI_WITH_VULKAN=ON 且
 # find_package(Vulkan) 成功时存在（与 MYLIB_RHI_HAS_VULKAN 宏同源同值），
 # 门禁用 TARGET 存在性即等价于"依赖 + 开关"发现，无需重复 find_package。
-if(TARGET mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
     list(APPEND _RHI_FALLBACK_DEPS rhi_vulkan)
 endif()
 list(LENGTH _RHI_FALLBACK_DEPS _RHI_FALLBACK_LEN)
@@ -82,7 +82,7 @@ endif()
 
 # T10.2（G8）：设备能力查询 API 单元测试（DX12 真机；无 DX12 环境运行期
 # SKIP exit 77 + 打印原因，经 CTest SKIP_RETURN_CODE=77 记为 skip 而非失败）。
-if(WIN32 AND TARGET mylib_rhi_dx12)
+if(WIN32 AND TARGET dswy_rhi_dx12)
     mylib_add_simple_test(test_device_caps rhi rhi_dx12 debug_test)
     set_tests_properties(test_device_caps PROPERTIES SKIP_RETURN_CODE 77)
     list(APPEND _RHI_ALL_TEST_TARGETS test_device_caps)
@@ -92,14 +92,14 @@ endif()
 # T4 Vulkan device 核心测试（门禁：目标存在 = 依赖 + 开关发现，同 T3 口径）
 # ------------------------------------------------------------------------------
 # - 链接 Vulkan::Vulkan：测试直接消费 <vulkan/vulkan.h> 头与 loader 符号
-#   （mylib_rhi_vulkan 对 Vulkan 是 PRIVATE/LINK_ONLY，不向消费者传播 include）
+#   （dswy_rhi_vulkan 对 Vulkan 是 PRIVATE/LINK_ONLY，不向消费者传播 include）
 # - ENVIRONMENT MYLIB_RHI_VK_VALIDATION=1：C15 门禁——Release 构建也强制开
 #   validation（debug 构建本就默认开）；layer 发现由 vk_ensure_layer_search_path
 #   按 vulkan-1.dll 同目录注入 VK_LAYER_PATH
 # - 仍需加入文件末尾的 _RHI_ALL_TEST_TARGETS 补链 foreach（触达
 #   backend_registry::instance() 的 TU 须链接本构建全部已构建后端）
 # - 同时逐个追加进聚合目标收集列表（循环变量 ${_vk}，不得硬写 4 个名字）
-if(TARGET mylib_rhi_vulkan)
+if(TARGET dswy_rhi_vulkan)
     # layer 搜索路径：exe 按名加载到系统 loader（System32\vulkan-1.dll）时其同目录
     # 无 vcpkg layer manifest ⇒ 以 VK_LAYER_PATH 显式指向 vcpkg bin（release +
     # debug 双目录；字面 ';' 用 \; 转义防 CMake 列表切分）。目录由 find_package(Vulkan)
@@ -139,7 +139,7 @@ endif()
 # test_ui_rhi_batch    —— 纯逻辑（记录期裁剪语义 + 圆角瓦片几何），无图形依赖，
 #                         与生产路径共用 src/UI/rhi/ui_rhi_draw_state.h 的实现。
 # test_ui_rhi_batch_gl —— 出图像素回归（GLFW 隐藏窗口 + FBO 离屏读回），需要
-#                         mylib_ui_rhi 与 OpenGL/GLEW；无 GL 上下文时真空跑 PASS
+#                         dswy_ui_rhi 与 OpenGL/GLEW；无 GL 上下文时真空跑 PASS
 #                         并打印自描述汇总行（口径同 test_gl_bind_state）。
 # ------------------------------------------------------------------------------
 mylib_add_simple_test(test_ui_rhi_batch ui_rhi ui_core debug_test message)
@@ -148,7 +148,7 @@ if(TARGET OpenGL::GL)
     target_link_libraries(test_ui_rhi_batch PRIVATE OpenGL::GL)
 endif()
 
-if(TARGET mylib_ui_rhi AND OpenGL_FOUND AND GLEW_FOUND)
+if(TARGET dswy_ui_rhi AND OpenGL_FOUND AND GLEW_FOUND)
     mylib_add_executable(
         NAME test_ui_rhi_batch_gl
         SOURCES test_ui_rhi_batch_gl.cpp
@@ -161,7 +161,7 @@ if(TARGET mylib_ui_rhi AND OpenGL_FOUND AND GLEW_FOUND)
         target_link_libraries(test_ui_rhi_batch_gl PRIVATE GLEW::GLEW)
     endif()
     # 真实 GL 上下文走 gl_context 的 GLFW 隐藏窗口分支：USE_GLFW 是
-    # mylib_rhi_opengl 的 PRIVATE 定义、不向消费者传播，须本目标自行定义
+    # dswy_rhi_opengl 的 PRIVATE 定义、不向消费者传播，须本目标自行定义
     # （与 test_gl_bind_state 同一配方）。
     target_compile_definitions(test_ui_rhi_batch_gl PRIVATE USE_GLFW)
     add_test(NAME test_ui_rhi_batch_gl COMMAND test_ui_rhi_batch_gl)
@@ -192,7 +192,7 @@ list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_graphics_state)
 if(OpenGL_FOUND AND glfw3_FOUND)
     # GL 绑定状态镜像 ↔ GL 实际状态 一致性探针（P5）
     # 需要真实 GL 上下文（gl_context 的 GLFW 隐藏窗口分支）：USE_GLFW 是
-    # mylib_rhi_opengl 的 PRIVATE 定义，不传递给消费者 ⇒ 本目标须自行定义。
+    # dswy_rhi_opengl 的 PRIVATE 定义，不传递给消费者 ⇒ 本目标须自行定义。
     mylib_add_simple_test(test_gl_bind_state rhi_opengl debug_test)
     target_compile_definitions(test_gl_bind_state PRIVATE USE_GLFW)
 
@@ -237,7 +237,7 @@ endif()
 # 目标 test_rhi 相应只收本段已创建者。
 
 # DX12 显存缓冲池单元测试（Windows + DX12 目标可用时）
-if(WIN32 AND TARGET mylib_rhi_dx12)
+if(WIN32 AND TARGET dswy_rhi_dx12)
     mylib_add_executable(
         NAME test_dx12_buffer_pool
         SOURCES test_dx12_buffer_pool.cpp
@@ -248,7 +248,7 @@ if(WIN32 AND TARGET mylib_rhi_dx12)
 endif()
 
 # DX12 三硬件队列重叠专项测试（L2-A：DIRECT/COMPUTE/COPY 队列 + 独立 fence + 衔接）
-if(WIN32 AND TARGET mylib_rhi_dx12)
+if(WIN32 AND TARGET dswy_rhi_dx12)
     mylib_add_executable(
         NAME test_command_queue_triple
         SOURCES test_command_queue_triple.cpp
@@ -260,7 +260,7 @@ endif()
 
 # DX12 COPY vs DIRECT 上传/读回最小隔离实验（定位 DEVICE_REMOVED 根因，手工运行用）
 # 无 add_test，但它是本目录的构建目标（main 内有 verify() 真校验），故纳入聚合列表。
-if(WIN32 AND TARGET mylib_rhi_dx12)
+if(WIN32 AND TARGET dswy_rhi_dx12)
     mylib_add_executable(
         NAME test_copy_isolate
         SOURCES test_copy_isolate.cpp
@@ -270,10 +270,10 @@ if(WIN32 AND TARGET mylib_rhi_dx12)
 endif()
 
 # T2-A：批尾延迟等待 API 测试（end_batch_submit_deferred / wait_deferred，GL+DX12 双后端）
-# USE_GLFW：真实 GL 上下文（gl_context 隐藏窗口分支）——该宏为 mylib_rhi_opengl 的
+# USE_GLFW：真实 GL 上下文（gl_context 隐藏窗口分支）——该宏为 dswy_rhi_opengl 的
 # PRIVATE 定义不传递给消费者，与 test_gl_bind_state 同款须本目标自行定义。
 set(_DEFERRED_SUBMIT_DEPS rhi debug_test message)
-if(OpenGL_FOUND AND glfw3_FOUND AND TARGET mylib_rhi_opengl)
+if(OpenGL_FOUND AND glfw3_FOUND AND TARGET dswy_rhi_opengl)
     list(APPEND _DEFERRED_SUBMIT_DEPS rhi_opengl)
 endif()
 mylib_add_executable(
@@ -329,14 +329,14 @@ list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_hook)
 # target 存在性仍由 if(TARGET ...) 兜底。
 foreach(_t ${_RHI_ALL_TEST_TARGETS})
     if(TARGET ${_t})
-        if(TARGET mylib_rhi_opengl)
-            target_link_libraries(${_t} PRIVATE mylib_rhi_opengl)
+        if(TARGET dswy_rhi_opengl)
+            target_link_libraries(${_t} PRIVATE dswy_rhi_opengl)
         endif()
-        if(WIN32 AND TARGET mylib_rhi_dx12)
-            target_link_libraries(${_t} PRIVATE mylib_rhi_dx12)
+        if(WIN32 AND TARGET dswy_rhi_dx12)
+            target_link_libraries(${_t} PRIVATE dswy_rhi_dx12)
         endif()
-        if(TARGET mylib_rhi_vulkan)
-            target_link_libraries(${_t} PRIVATE mylib_rhi_vulkan)
+        if(TARGET dswy_rhi_vulkan)
+            target_link_libraries(${_t} PRIVATE dswy_rhi_vulkan)
         endif()
     endif()
 endforeach()

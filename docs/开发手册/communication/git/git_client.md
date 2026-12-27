@@ -35,7 +35,7 @@
 ## 3. 类型定义
 
 - `GitConfig`/`CloneOptions`/`PullOptions` 见 [git_types.md](./git_types.md)。
-- git 路径解析优先级：`GitConfig::git_path` > `MYLIB_GIT_PATH` > PATH；显式非法不回退。
+- git 路径解析优先级：`GitConfig::git_path` > `DSWY_GIT_PATH` > PATH；显式非法不回退。
 
 ## 4. API 参考
 

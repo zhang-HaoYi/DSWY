@@ -354,7 +354,7 @@ c2f 构成复测（`MYLIB_C2F_PROFILE=1`，640，3 帧）：c2f 每帧 **1930.6 
 
 > 代码：include/AI/neural_network/v3/train/train_profile.h、src/AI/neural_network/v3/train/train_profile.cpp；插桩点：src/AI/neural_network/v3/train/trainer.cpp（阶段）、src/AI/neural_network/v3/run/train_session.cpp（逐前向/反向节点）。用例：tests/ai/neural_network/v3/test_v3_train_profile.cpp。
 
-**开关**：与推理调试层完全复用同一个编译期宏 `MYLIB_V3_PROFILE`（定义点 include/mylib/debug_profile.h，缺省 `_DEBUG ? 1 : 0`：Debug 构型开、Release 构型关）。不新增开关、不加 CMake option、不改缓存。入口 TU 声明实例即可（关闭态展开为空）：
+**开关**：与推理调试层完全复用同一个编译期宏 `MYLIB_V3_PROFILE`（定义点 include/debug/debug_config.hpp，缺省 `_DEBUG ? 1 : 0`：Debug 构型开、Release 构型关）。不新增开关、不加 CMake option、不改缓存。入口 TU 声明实例即可（关闭态展开为空）：
 
     MYLIB_TRAIN_PROFILE_DECLARE_LAYER(g_v3_train_profile);
 

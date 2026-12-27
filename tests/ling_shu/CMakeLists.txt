@@ -4,8 +4,8 @@
 # 可执行程序统一输出至 build/tests/<构建类型>/ling_shu
 # ==============================================================================
 
-if(NOT TARGET mylib_parser)
-    message(WARNING "mylib_parser 目标未定义，跳过灵枢测试构建")
+if(NOT TARGET dswy_parser)
+    message(WARNING "dswy_parser 目标未定义，跳过灵枢测试构建")
     return()
 endif()
 
@@ -76,7 +76,7 @@ add_test(NAME test_lingshu_reply_format COMMAND test_lingshu_reply_format)
 # 覆盖：chunked 解码正确性与截断断言删残（方案 0.4）/ SHA-256 已知向量 /
 #       搜索清单详情响应解析（录制样例 fixture）/ install 路径解析
 # ------------------------------------------------------------------------------
-if(TARGET mylib_network)
+if(TARGET dswy_network)
     mylib_add_executable(
         NAME test_lingshu_model_scope
         SOURCES test_lingshu_model_scope.cpp
@@ -86,7 +86,7 @@ if(TARGET mylib_network)
     target_include_directories(test_lingshu_model_scope PRIVATE ${LINGSHU_INCLUDE_DIRS})
     add_test(NAME test_lingshu_model_scope COMMAND test_lingshu_model_scope)
 else()
-    message(WARNING "mylib_network 目标未定义，跳过 test_lingshu_model_scope 构建")
+    message(WARNING "dswy_network 目标未定义，跳过 test_lingshu_model_scope 构建")
 endif()
 
 # ------------------------------------------------------------------------------
@@ -94,7 +94,7 @@ endif()
 # 覆盖：GitHub releases 响应解析（录制样例）/ 403 友好报错 / 版本推断（git describe 输出）/
 #       装/未装状态判定 / llama_run_config 生成
 # ------------------------------------------------------------------------------
-if(TARGET mylib_network AND TARGET mylib_communication_git)
+if(TARGET dswy_network AND TARGET dswy_communication_git)
     mylib_add_executable(
         NAME test_lingshu_llama_repo
         SOURCES test_lingshu_llama_repo.cpp
@@ -107,14 +107,14 @@ if(TARGET mylib_network AND TARGET mylib_communication_git)
     target_include_directories(test_lingshu_llama_repo PRIVATE ${LINGSHU_INCLUDE_DIRS})
     add_test(NAME test_lingshu_llama_repo COMMAND test_lingshu_llama_repo)
 else()
-    message(WARNING "mylib_network / mylib_communication_git 目标未定义，跳过 test_lingshu_llama_repo 构建")
+    message(WARNING "dswy_network / dswy_communication_git 目标未定义，跳过 test_lingshu_llama_repo 构建")
 endif()
 
 # ------------------------------------------------------------------------------
 # 前端协议层测试（源文件位于 examples/灵枢/src/roles，纯函数可直接钉住，离线）
 # 覆盖：端口口径（ctl > config > 默认）/ 请求体组装 / 响应解析 / 退出码映射（方案 0.1 / 0.2）
 # ------------------------------------------------------------------------------
-if(TARGET mylib_network AND TARGET mylib_communication_git)
+if(TARGET dswy_network AND TARGET dswy_communication_git)
     mylib_add_executable(
         NAME test_lingshu_frontend
         SOURCES test_lingshu_frontend.cpp
@@ -124,14 +124,14 @@ if(TARGET mylib_network AND TARGET mylib_communication_git)
     target_include_directories(test_lingshu_frontend PRIVATE ${LINGSHU_INCLUDE_DIRS})
     add_test(NAME test_lingshu_frontend COMMAND test_lingshu_frontend)
 else()
-    message(WARNING "mylib_network / mylib_communication_git 目标未定义，跳过 test_lingshu_frontend 构建")
+    message(WARNING "dswy_network / dswy_communication_git 目标未定义，跳过 test_lingshu_frontend 构建")
 endif()
 
 # ------------------------------------------------------------------------------
 # 搜索缓存测试（T3：缓存路径生成 / 首次落盘 / 命中 0 网络 / force 绕过 /
 #       损坏缓存回退 miss / --search 输出大小字段；离线不依赖外网）
 # ------------------------------------------------------------------------------
-if(TARGET mylib_file)
+if(TARGET dswy_file)
     mylib_add_executable(
         NAME test_lingshu_search_cache
         SOURCES test_lingshu_search_cache.cpp
@@ -142,13 +142,13 @@ if(TARGET mylib_file)
     target_include_directories(test_lingshu_search_cache PRIVATE ${LINGSHU_INCLUDE_DIRS})
     add_test(NAME test_lingshu_search_cache COMMAND test_lingshu_search_cache)
 else()
-    message(WARNING "mylib_file 目标未定义，跳过 test_lingshu_search_cache 构建")
+    message(WARNING "dswy_file 目标未定义，跳过 test_lingshu_search_cache 构建")
 endif()
 
 # ------------------------------------------------------------------------------
 # 运行注册表测试（T5：原子写 + 进程内并发读写 + 损坏 JSON 降级 + token/PID 查删）
 # ------------------------------------------------------------------------------
-if(TARGET mylib_file AND TARGET mylib_id AND TARGET mylib_parser)
+if(TARGET dswy_file AND TARGET dswy_id AND TARGET dswy_parser)
     mylib_add_executable(
         NAME test_lingshu_registry
         SOURCES test_lingshu_registry.cpp
@@ -158,7 +158,7 @@ if(TARGET mylib_file AND TARGET mylib_id AND TARGET mylib_parser)
     target_include_directories(test_lingshu_registry PRIVATE ${LINGSHU_INCLUDE_DIRS})
     add_test(NAME test_lingshu_registry COMMAND test_lingshu_registry)
 else()
-    message(WARNING "mylib_file / mylib_id / mylib_parser 目标未定义，跳过 test_lingshu_registry 构建")
+    message(WARNING "dswy_file / dswy_id / dswy_parser 目标未定义，跳过 test_lingshu_registry 构建")
 endif()
 
 # ------------------------------------------------------------------------------
@@ -177,7 +177,7 @@ add_test(NAME test_lingshu_job_object COMMAND test_lingshu_job_object)
 # ------------------------------------------------------------------------------
 # 统一资源闸门测试（T5：gguf 预测合理量级 / 拒绝路径退 1/2/3 / 无 GPU 降级 / 并发记账）
 # ------------------------------------------------------------------------------
-if(TARGET mylib_runtime_device)
+if(TARGET dswy_runtime_device)
     mylib_add_executable(
         NAME test_lingshu_resource_gate
         SOURCES test_lingshu_resource_gate.cpp
@@ -194,13 +194,13 @@ if(TARGET mylib_runtime_device)
     endif()
     add_test(NAME test_lingshu_resource_gate COMMAND test_lingshu_resource_gate)
 else()
-    message(WARNING "mylib_runtime_device 目标未定义，跳过 test_lingshu_resource_gate 构建")
+    message(WARNING "dswy_runtime_device 目标未定义，跳过 test_lingshu_resource_gate 构建")
 endif()
 
 # ------------------------------------------------------------------------------
 # T6 /api/resource/* 旁路端点测试（查询-释放闭环 / 强制终止桩 / 401 / 方法自判）
 # ------------------------------------------------------------------------------
-if(TARGET mylib_network AND TARGET mylib_runtime_device)
+if(TARGET dswy_network AND TARGET dswy_runtime_device)
     mylib_add_executable(
         NAME test_lingshu_resource_api
         SOURCES test_lingshu_resource_api.cpp
@@ -215,7 +215,7 @@ if(TARGET mylib_network AND TARGET mylib_runtime_device)
     endif()
     add_test(NAME test_lingshu_resource_api COMMAND test_lingshu_resource_api)
 else()
-    message(WARNING "mylib_network / mylib_runtime_device 目标未定义，跳过 test_lingshu_resource_api 构建")
+    message(WARNING "dswy_network / dswy_runtime_device 目标未定义，跳过 test_lingshu_resource_api 构建")
 endif()
 
 # ------------------------------------------------------------------------------
@@ -227,7 +227,7 @@ endif()
 #       闸门退出码映射 0/1/2/3 / run_registry token-PID 双通道契约 /
 #       CLI --run 互斥与 --port 规则（含 --port 单独出现仍退 2）
 # ------------------------------------------------------------------------------
-if(TARGET mylib_network AND TARGET mylib_runtime_device AND TARGET mylib_file)
+if(TARGET dswy_network AND TARGET dswy_runtime_device AND TARGET dswy_file)
     mylib_add_executable(
         NAME test_lingshu_run
         SOURCES test_lingshu_run.cpp
@@ -245,7 +245,7 @@ if(TARGET mylib_network AND TARGET mylib_runtime_device AND TARGET mylib_file)
     endif()
     add_test(NAME test_lingshu_run COMMAND test_lingshu_run)
 else()
-    message(WARNING "mylib_network / mylib_runtime_device / mylib_file 目标未定义，跳过 test_lingshu_run 构建")
+    message(WARNING "dswy_network / dswy_runtime_device / dswy_file 目标未定义，跳过 test_lingshu_run 构建")
 endif()
 
 # ------------------------------------------------------------------------------
@@ -256,7 +256,7 @@ endif()
 #       退出指令不再发 /v1/chat/completions / 空行不请求 / 流错误后继续 / 连续 3 轮提示 /
 #       进程已死结束会话 / Ctrl+C 中断标志 / EOF 退出
 # ------------------------------------------------------------------------------
-if(TARGET mylib_network AND TARGET mylib_runtime_device AND TARGET mylib_file)
+if(TARGET dswy_network AND TARGET dswy_runtime_device AND TARGET dswy_file)
     mylib_add_executable(
         NAME test_lingshu_run_e2e
         SOURCES test_lingshu_run_e2e.cpp
@@ -273,14 +273,14 @@ if(TARGET mylib_network AND TARGET mylib_runtime_device AND TARGET mylib_file)
     endif()
     add_test(NAME test_lingshu_run_e2e COMMAND test_lingshu_run_e2e)
 else()
-    message(WARNING "mylib_network / mylib_runtime_device / mylib_file 目标未定义，跳过 test_lingshu_run_e2e 构建")
+    message(WARNING "dswy_network / dswy_runtime_device / dswy_file 目标未定义，跳过 test_lingshu_run_e2e 构建")
 endif()
 
 # ------------------------------------------------------------------------------
 # T3 外部内存调控接口测试（注册→acquire→release 闭环 / fail-closed / 任务 token 独立 /
 #       config 四键白名单；假外部服务桩进程内闭环，不依赖真网络）
 # ------------------------------------------------------------------------------
-if(TARGET mylib_network AND TARGET mylib_id AND TARGET mylib_parser)
+if(TARGET dswy_network AND TARGET dswy_id AND TARGET dswy_parser)
     mylib_add_executable(
         NAME test_lingshu_external_memory
         SOURCES test_lingshu_external_memory.cpp
@@ -302,7 +302,7 @@ endif()
 #   test_lingshu_noui      三别名解析 / 互斥无回归 / 帮助文本列别名
 #   test_lingshu_noui_gate UI 门桩（ON/OFF 两个编译链各一目标）
 # ------------------------------------------------------------------------------
-if(TARGET mylib_parser AND TARGET mylib_debug_test)
+if(TARGET dswy_parser AND TARGET dswy_debug_test)
     mylib_add_executable(
         NAME test_lingshu_noui
         SOURCES test_lingshu_noui.cpp
@@ -340,7 +340,7 @@ endif()
 #   test_lingshu_memory_budget 两预算键读写（含 3GiB 不截断）/ defaults 仍 9 键 /
 #   KV 预算 rejected 且不记账 / --ctx-size 钳制 / 先钳制后算 KV
 # ------------------------------------------------------------------------------
-if(TARGET mylib_runtime_device)
+if(TARGET dswy_runtime_device)
     mylib_add_executable(
         NAME test_lingshu_memory_budget
         SOURCES test_lingshu_memory_budget.cpp
@@ -355,14 +355,14 @@ if(TARGET mylib_runtime_device)
     endif()
     add_test(NAME test_lingshu_memory_budget COMMAND test_lingshu_memory_budget)
 else()
-    message(WARNING "mylib_runtime_device 目标未定义，跳过 test_lingshu_memory_budget 构建")
+    message(WARNING "dswy_runtime_device 目标未定义，跳过 test_lingshu_memory_budget 构建")
 endif()
 
 # ------------------------------------------------------------------------------
 # T5 /lingshu/v1 API 测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
 #   5 端点/配置键 / jit / model_ttl+cache_ttl / 两类 token / 流式 / 工具调用接缝
 # ------------------------------------------------------------------------------
-if(TARGET mylib_parser AND TARGET mylib_debug_test AND TARGET mylib_communication_llama)
+if(TARGET dswy_parser AND TARGET dswy_debug_test AND TARGET dswy_communication_llama)
     mylib_add_executable(
         NAME test_lingshu_v1_api
         SOURCES test_lingshu_v1_api.cpp
@@ -388,7 +388,7 @@ endif()
 #   task JSON 形状 / 读后不删 / 同指令去重 / 滚动保留 / running_models 现算 /
 #   build 进度解析与字段映射 / 401/405/前缀守卫纯函数
 # ------------------------------------------------------------------------------
-if(TARGET mylib_parser AND TARGET mylib_debug_test AND TARGET mylib_communication_llama)
+if(TARGET dswy_parser AND TARGET dswy_debug_test AND TARGET dswy_communication_llama)
     mylib_add_executable(
         NAME test_lingshu_task_api
         SOURCES test_lingshu_task_api.cpp
@@ -451,7 +451,7 @@ endif()
 #   test_lingshu_external_unload 按 token 卸载闭环 / C6 身份确认桩拒绝不终止 /
 #   外部任务 token 别名 / token 校验失败退 3 语义不变
 # ------------------------------------------------------------------------------
-if(TARGET mylib_network AND TARGET mylib_runtime_device)
+if(TARGET dswy_network AND TARGET dswy_runtime_device)
     mylib_add_executable(
         NAME test_lingshu_external_unload
         SOURCES test_lingshu_external_unload.cpp
@@ -466,7 +466,7 @@ if(TARGET mylib_network AND TARGET mylib_runtime_device)
     endif()
     add_test(NAME test_lingshu_external_unload COMMAND test_lingshu_external_unload)
 else()
-    message(WARNING "mylib_network / mylib_runtime_device 目标未定义，跳过 test_lingshu_external_unload 构建")
+    message(WARNING "dswy_network / dswy_runtime_device 目标未定义，跳过 test_lingshu_external_unload 构建")
 endif()
 
 # ------------------------------------------------------------------------------
@@ -476,8 +476,8 @@ endif()
 #   -> 进程内 llama 桩：多轮流式 / C12 前端 history 逐轮携带 / C11 v1_auth
 #   两态 / 后端拒绝经 SSE 透出
 # ------------------------------------------------------------------------------
-if(TARGET mylib_parser AND TARGET mylib_debug_test AND TARGET mylib_communication_llama
-        AND TARGET mylib_network AND TARGET mylib_runtime_device)
+if(TARGET dswy_parser AND TARGET dswy_debug_test AND TARGET dswy_communication_llama
+        AND TARGET dswy_network AND TARGET dswy_runtime_device)
     mylib_add_executable(
         NAME test_lingshu_run_api
         SOURCES test_lingshu_run_api.cpp
@@ -547,7 +547,7 @@ endif()
 #                     --port 不随 --TUI / 操作数与未知变体退 2 / 帮助文本列两别名 /
 #                     端口口径复用 launcher_resolve_port
 # ------------------------------------------------------------------------------
-if(TARGET mylib_parser AND TARGET mylib_debug_test)
+if(TARGET dswy_parser AND TARGET dswy_debug_test)
     mylib_add_executable(
         NAME test_lingshu_tui
         SOURCES test_lingshu_tui.cpp
@@ -589,7 +589,7 @@ endif()
 #   test_lingshu_task_cmd  解析/互斥/帮助优先/规则 12 / running_models 解析容错 /
 #                          format_task_snapshot 多任务/空任务/非法 JSON 展示
 # ------------------------------------------------------------------------------
-if(TARGET mylib_parser AND TARGET mylib_debug_test AND TARGET mylib_network)
+if(TARGET dswy_parser AND TARGET dswy_debug_test AND TARGET dswy_network)
     mylib_add_executable(
         NAME test_lingshu_task_cmd
         SOURCES test_lingshu_task_cmd.cpp
@@ -609,7 +609,7 @@ endif()
 #                           导航与页枚举映射 / 分栏比例钳制与 bounds / 状态条文本 /
 #                           注册表占位与覆盖还原 / 页面切换状态机 / 整屏绘制烟雾
 # ------------------------------------------------------------------------------
-if(TARGET mylib_parser AND TARGET mylib_debug_test AND TARGET mylib_ui_terminal)
+if(TARGET dswy_parser AND TARGET dswy_debug_test AND TARGET dswy_ui_terminal)
     mylib_add_executable(
         NAME test_lingshu_tui_pages
         SOURCES test_lingshu_tui_pages.cpp
@@ -635,7 +635,7 @@ endif()
 #                              节流 / tasks+running_models 渲染行 /
 #                              markdown_renderer 中文按码点与 bounds 裁剪回归
 # ------------------------------------------------------------------------------
-if(TARGET mylib_parser AND TARGET mylib_file AND TARGET mylib_ui_terminal AND TARGET mylib_debug_test)
+if(TARGET dswy_parser AND TARGET dswy_file AND TARGET dswy_ui_terminal AND TARGET dswy_debug_test)
     mylib_add_executable(
         NAME test_lingshu_model_search
         SOURCES test_lingshu_model_search.cpp
@@ -659,9 +659,9 @@ endif()
 #                              模型库两层扫描与详情键值 / 加载 SSE 错误判定与
 #                              running_models 状态查询
 # ------------------------------------------------------------------------------
-if(TARGET mylib_parser AND TARGET mylib_file AND TARGET mylib_id AND TARGET mylib_network
-        AND TARGET mylib_ui_terminal AND TARGET mylib_debug_test
-        AND TARGET mylib_communication_git AND TARGET mylib_communication_llama)
+if(TARGET dswy_parser AND TARGET dswy_file AND TARGET dswy_id AND TARGET dswy_network
+        AND TARGET dswy_ui_terminal AND TARGET dswy_debug_test
+        AND TARGET dswy_communication_git AND TARGET dswy_communication_llama)
     mylib_add_executable(
         NAME test_lingshu_tui_settings
         SOURCES test_lingshu_tui_settings.cpp
@@ -690,9 +690,9 @@ endif()
 #                                  折行与滚动窗口钳制 / 离线绘制与按键烟雾
 #                                  （port = 0，零网络零线程）
 # ------------------------------------------------------------------------------
-if(TARGET mylib_parser AND TARGET mylib_file AND TARGET mylib_id AND TARGET mylib_network
-        AND TARGET mylib_ui_terminal AND TARGET mylib_debug_test
-        AND TARGET mylib_communication_git AND TARGET mylib_communication_llama)
+if(TARGET dswy_parser AND TARGET dswy_file AND TARGET dswy_id AND TARGET dswy_network
+        AND TARGET dswy_ui_terminal AND TARGET dswy_debug_test
+        AND TARGET dswy_communication_git AND TARGET dswy_communication_llama)
     mylib_add_executable(
         NAME test_lingshu_tui_server_chat
         SOURCES test_lingshu_tui_server_chat.cpp
@@ -715,8 +715,8 @@ endif()
 #   variants data JSON 解析与大小格式化 / install 第二参数校验与收窄 /
 #   前端变体键位、键鼠命中几何与下载命令载荷组装
 # ------------------------------------------------------------------------------
-if(TARGET mylib_parser AND TARGET mylib_network AND TARGET mylib_ui_terminal
-        AND TARGET mylib_debug_test)
+if(TARGET dswy_parser AND TARGET dswy_network AND TARGET dswy_ui_terminal
+        AND TARGET dswy_debug_test)
     mylib_add_executable(
         NAME test_lingshu_variants
         SOURCES test_lingshu_variants.cpp

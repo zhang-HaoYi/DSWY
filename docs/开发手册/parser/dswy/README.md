@@ -51,10 +51,10 @@ dswy 子分支负责把协议 §5 的各张表落地为 C++ 结构，并提供�
 
 ## 3. 最小开始
 
-库目标由 src/parser/CMakeLists.txt 定义，名字 mylib_parser，依赖 file 模块。业务方链接：
+库目标由 src/parser/CMakeLists.txt 定义，名字 dswy_parser，依赖 file 模块。业务方链接：
 
 ```cmake
-target_link_libraries(my_app PRIVATE mylib_parser)
+target_link_libraries(my_app PRIVATE dswy_parser)
 ```
 
 最小示例：读入 DSWY 文件、校验、写回。

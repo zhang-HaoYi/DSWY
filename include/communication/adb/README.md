@@ -2,7 +2,7 @@
 
 > 位置：`include/communication/adb/`（公共头）+ `src/communication/adb/`（实现，细节在 `detail/`）
 > 命名空间：`comm::adb`（detail 层在 `comm::adb::detail`）
-> CMake 目标：`mylib_communication_adb`（`mylib_add_library`，PUBLIC 依赖 `communication` + `runtime`）
+> CMake 目标：`dswy_communication_adb`（`mylib_add_library`，PUBLIC 依赖 `communication` + `runtime`）
 
 ## 模块概述
 
@@ -40,7 +40,7 @@
 |-------------|--------|----------|------|
 | `adb_error` | `adb_error.hpp` | 二十余项枚举 | 模块领域错误；`error_string()` 经 ADL 输出中文描述 |
 | `adb_result<T>` | `adb_error.hpp` | `ok()` / `value()` / `error_string()` | 统一返回类型 |
-| `adb_config` | `adb_types.hpp` | `adb_path`、`serial`、`exec_timeout_ms`、`max_output_bytes`、`allow_unsafe_raw` | 传输层配置；路径解析「显式 > `MYLIB_ADB_PATH` > PATH」 |
+| `adb_config` | `adb_types.hpp` | `adb_path`、`serial`、`exec_timeout_ms`、`max_output_bytes`、`allow_unsafe_raw` | 传输层配置；路径解析「显式 > `DSWY_ADB_PATH` > PATH」 |
 | `adb_client` | `adb_client.hpp` | `list_devices()`、`connect(host_port)`、`disconnect()`、`create_session(serial)`、`version()`、`set_adb_path()` | 设备层门面；`create_session` 默认 `auto_connect + verify_device` |
 | `adb_session` | `adb_session.hpp` | `bind()`、`close()`、`shell(argv)`、`exec_out(argv)`、`exec_in(argv, data)`、`push()`、`pull()`、`install()`、`screen()`、`touch()`、`ui()`、`stats()` | 一台设备一条会话：状态机 `created→bound→ready→closed/failed`；argv 逐项校验 + 设备侧单引号转义；`shell_raw()` 需 `allow_raw_shell` + `allow_unsafe` 双开关 |
 | `screen_stream` | `screen_stream.hpp` | `start(stream_config)`、`stop()`、`state()`、`capability()`、`stats()`、`set_frame_sink()`、`next_frame()` | 屏幕流（PIMPL）；帧交付二选一：回调（仅回调期有效）或有界队列副本 |
@@ -50,7 +50,7 @@
 | `frame_envelope` | `envelope_view.hpp` | `version`、`flags`、`seq`、`timestamp_us`、`payload_size`、`checksum`、`checksum_ok`、`payload` | POD 视图；`codec_type()` / `restart()` / `keyframe()` |
 | `codec` | `envelope_view.hpp` | `h264=0` / `h265=1` / `png=2` | 与线上 codec 位一一对应，不得重排 |
 | `touch_input` | `touch_input.hpp` | `connect()`、`tap()`、`swipe()`、`perform(gesture)`、`probe()`、`active_mode()`、`stats()` | 单指手势；sendevent/input 双模 |
-| `touch_config` | `touch_input.hpp` | `serial`、`adb_path`、`mode`、`move_merge_window_ms`、`batch_max_points`、`ack_timeout_ms`、`probe_samples`、`probe_success_ratio`、`max_retries`、`rotation_override`、`adaptive_batching`、`degrade_after_failures` | 触控参数；`adb_path` 空 = 按「显式 > `MYLIB_ADB_PATH` > PATH」解析，经 `adb_session::touch()` 创建时自动继承会话已解析路径；显式无效直接报错不回退 |
+| `touch_config` | `touch_input.hpp` | `serial`、`adb_path`、`mode`、`move_merge_window_ms`、`batch_max_points`、`ack_timeout_ms`、`probe_samples`、`probe_success_ratio`、`max_retries`、`rotation_override`、`adaptive_batching`、`degrade_after_failures` | 触控参数；`adb_path` 空 = 按「显式 > `DSWY_ADB_PATH` > PATH」解析，经 `adb_session::touch()` 创建时自动继承会话已解析路径；显式无效直接报错不回退 |
 | `ui_inspector` | `ui_inspector.hpp` | `dump()`、`find_by_text()`、`find_by_resource_id()`、`find_by_class()`、`parse()`、`clear_cache()` | 布局树查询（文本命中含 content-desc 兜底） |
 
 ### C5 envelope 规格（逐字节，小端）
@@ -88,7 +88,7 @@ include/communication/adb/
 ├── touch_input.hpp         # 单指触控推流
 ├── ui_inspector.hpp        # UI 布局树（ui_node/ui_dump/ui_options）
 ├── README.md               # 本文件
-└── detail/                 # 实现细节头（不加 MYLIB_API，公共头不得包含）
+└── detail/                 # 实现细节头（不加 DSWY_API，公共头不得包含）
     ├── envelope.hpp        # 编解码器 / NAL 切分 / CRC32C / 重同步
     ├── nal.hpp             # Annex-B 起始码扫描
     ├── screenrecord_backend.hpp # 可注入后端面（进程工厂/时钟/探测/stream_engine）
@@ -154,13 +154,13 @@ if (auto node = ui->find_by_text("确定"); node.ok()) {
   - 模拟器 `127.0.0.1:16480` 是默认测试设备（serial 含 `:`，测试/程序内自动 `adb connect`）；
   - 真机 `078BD08041A00540` **只允许用于视频推流验证**（screenrecord h26x 链路、envelope 收流、观看程序），
     禁止在其上跑触控注入 / push / pull / install / shell 直传等有副作用的用例；真机用例由独立开关
-    `MYLIB_ADB_TEST_REAL_DEVICE` 门控，未设置时 SKIP；真机号不得硬编码进 `src/`。
-  - **真机套件白名单**：即使 `MYLIB_ADB_TEST_REAL_DEVICE=1`，设备用例也只在 `adb_stream`
+    `DSWY_ADB_TEST_REAL_DEVICE` 门控，未设置时 SKIP；真机号不得硬编码进 `src/`。
+  - **真机套件白名单**：即使 `DSWY_ADB_TEST_REAL_DEVICE=1`，设备用例也只在 `adb_stream`
     （屏幕流 / PNG 兜底 / 能力探测只读）套件运行；`adb_touch`、`adb_ui`、`adb_facade` 等其余套件
     一律 SKIP 并打印原因（套件名 + C15），绝不进入设备操作。每个设备用例启动时打印
     `serial=<serial> mode=REAL|SIMULATOR`，便于核对本次运行落在哪台设备。
-  - 门控环境变量：`MYLIB_ADB_TEST_DEVICE=<serial>`、`MYLIB_ADB_PATH=<adb.exe>`、
-    `MYLIB_ADB_TEST_REAL_DEVICE=1`（仅真机视频推流）。
+  - 门控环境变量：`DSWY_ADB_TEST_DEVICE=<serial>`、`DSWY_ADB_PATH=<adb.exe>`、
+    `DSWY_ADB_TEST_REAL_DEVICE=1`（仅真机视频推流）。
 - **延迟归因**：库侧（解析 + envelope + 回调分发）是 **µs 级**；端到端延迟的主要来源是设备侧
   `sendevent` 每事件 **27–48 ms** 的注入开销与 `screenrecord` 编码/重启（重启断流约 1.4–4.2s）。
   统计帧率低时先分清「设备发送慢」还是「客户端读慢」，`stats().drops/resyncs` 与 `last_error` 是分界证据。
@@ -178,4 +178,4 @@ if (auto node = ui->find_by_text("确定"); node.ok()) {
 - **协议安全**：`shell`/`exec_out`/`exec_in` 只接受 argv 向量，逐项拒绝 NUL/CR/LF/控制字符并做设备侧单引号转义；
   `shell_raw()` 必须同时满足 `session_options::allow_raw_shell` 与调用参数 `allow_unsafe`，放行/拒绝都写审计日志。
 - **公共头约束**：本目录公开头不得 include `communication/process_pipe.hpp`、`runtime/thread_pool.hpp` 等实现细节头；
-  实现细节只能放 `detail/`，detail 头不加 `MYLIB_API`。
+  实现细节只能放 `detail/`，detail 头不加 `DSWY_API`。

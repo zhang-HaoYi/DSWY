@@ -14,38 +14,39 @@ if(NOT MYLIB_RHI_VULKAN_ENABLED)
 endif()
 
 # Vulkan 后端库（T3 仅 1 个注册 TU，仿 src/rhi_dx12 结构；T4+ 追加实现 TU）
-add_library(mylib_rhi_vulkan STATIC
+add_library(dswy_rhi_vulkan STATIC
     vk_backend_register.cpp
 )
 
-target_include_directories(mylib_rhi_vulkan
+add_library(mylib_rhi_vulkan ALIAS dswy_rhi_vulkan)
+target_include_directories(dswy_rhi_vulkan
     PUBLIC
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
         $<INSTALL_INTERFACE:include>
 )
 
-# 依赖 RHI 核心接口（注册 TU 只消费头文件接口，与 mylib_rhi_dx12 同款）
-target_link_libraries(mylib_rhi_vulkan
-    PUBLIC mylib_rhi
-    PRIVATE mylib_message
+# 依赖 RHI 核心接口（注册 TU 只消费头文件接口，与 dswy_rhi_dx12 同款）
+target_link_libraries(dswy_rhi_vulkan
+    PUBLIC dswy_rhi
+    PRIVATE dswy_message
 )
 
 # Vulkan loader（门禁已通过 ⇒ 目标必在）：PRIVATE 链接，仅进本目标的
 # LINK_LIBRARIES / $<LINK_ONLY:>，与 MYLIB_RHI_HAS_VULKAN 宏无关（Q 门禁只约束宏）
 if(TARGET Vulkan::Vulkan)
-    target_link_libraries(mylib_rhi_vulkan PRIVATE Vulkan::Vulkan)
+    target_link_libraries(dswy_rhi_vulkan PRIVATE Vulkan::Vulkan)
 elseif(TARGET Vulkan::Loader)
-    target_link_libraries(mylib_rhi_vulkan PRIVATE Vulkan::Loader)
+    target_link_libraries(dswy_rhi_vulkan PRIVATE Vulkan::Loader)
 endif()
 
 # 编译定义
-target_compile_definitions(mylib_rhi_vulkan
+target_compile_definitions(dswy_rhi_vulkan
     PRIVATE
         MYLIB_EXPORTS
 )
 
 # 设置属性
-set_target_properties(mylib_rhi_vulkan PROPERTIES
+set_target_properties(dswy_rhi_vulkan PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )

@@ -24,10 +24,9 @@ mylib_add_library(
 )
 
 # ------------------------------------------------------------------------------
-# 变量别名向后兼容区（保留 mylib_message 目标名与 MYLIB_MESSAGE_SOURCES）
+# 变量别名向后兼容区（保留 dswy_message 目标名与 MYLIB_MESSAGE_SOURCES）
 # ------------------------------------------------------------------------------
 set(MYLIB_MESSAGE_SOURCES "${DSWY_MESSAGE_SOURCES}")
-add_library(dswy_message ALIAS mylib_message)
 
 # ------------------------------------------------------------------------------
 # 正文要求合规区（仅使用 DSWY_* 变量与 dswy_* 目标名）

@@ -3,7 +3,7 @@
 // 方案：docs/compose/plans/2026-11-21-v3-executor-perf-profiling.md §6 T2 质量门。
 //
 // 本用例在**两种编译态都能编译并通过**（开关是编译期宏 MYLIB_V3_PROFILE，
-// 定义点已迁至中立头 include/mylib/debug_profile.h，缺省 `_DEBUG ? 1 : 0` ——
+// 定义点已迁至中立头 include/debug/debug_config.hpp，缺省 `_DEBUG ? 1 : 0` ——
 // Debug 构型缺省开、Release 构型缺省关；文件内 `#if MYLIB_V3_PROFILE` 两态分支
 // 兜底，两种缺省构型下本用例都能编译并通过）：
 //   · MYLIB_V3_PROFILE == 0（Release 构型缺省）：验证关闭态执行器语义不变——同输入两帧

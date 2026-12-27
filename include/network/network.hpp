@@ -5,6 +5,9 @@
  * 提供网络模块的统一入口和初始化功能
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include "types.hpp"
@@ -14,9 +17,16 @@
 #include "tcp_server.hpp"
 #include "udp_socket.hpp"
 #include "network_error.hpp"
-#include "config.hpp"
 #include "http_api.hpp"
 #include <functional>
+#include "../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
 
 namespace network {
 
@@ -25,7 +35,7 @@ namespace network {
  * 
  * RAII方式管理网络子系统的初始化和清理
  */
-class MYLIB_API network_init {
+class DSWY_API network_init {
 public:
     network_init();
     ~network_init();
@@ -43,7 +53,7 @@ private:
  * 
  * RAII方式管理连接的生命周期
  */
-class MYLIB_API scoped_connection {
+class DSWY_API scoped_connection {
 public:
     scoped_connection(std::function<void()> disconnect_func);
     ~scoped_connection();
@@ -61,6 +71,6 @@ private:
  * @brief 初始化网络子系统
  * @return 是否成功
  */
-MYLIB_API bool init();
+DSWY_API bool init();
 
 }

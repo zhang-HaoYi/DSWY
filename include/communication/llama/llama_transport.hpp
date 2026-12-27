@@ -7,6 +7,22 @@
  */
 
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 #include "llama_error.hpp"
 #include <cstdint>
@@ -50,7 +66,7 @@ struct HttpResponse {
  *          传输层失败用 LlamaError 表达（connection_failed/request_failed/
  *          timeout/invalid_argument/parse_error），HTTP 状态码不是传输错误。
  */
-class MYLIB_API HttpTransport {
+class DSWY_API HttpTransport {
 public:
     HttpTransport() = default;
     virtual ~HttpTransport() = default;
@@ -69,6 +85,6 @@ public:
  * @details 每次请求独立建连、发完即关（Connection: close），面向本机
  *          llama-server 的小 JSON 报文场景。
  */
-MYLIB_API std::shared_ptr<HttpTransport> make_socket_transport();
+DSWY_API std::shared_ptr<HttpTransport> make_socket_transport();
 
 } // namespace comm::llama

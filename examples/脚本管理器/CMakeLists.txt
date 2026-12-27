@@ -20,13 +20,13 @@ target_include_directories(example_script_manager PRIVATE
 )
 
 # 链接：tool 模块（扫描/执行）+ Terminal UI + 日志 + JSON
-# mylib_ai_tool 传递依赖 python/file/parser/message
+# dswy_ai_tool 传递依赖 python/file/parser/message
 target_link_libraries(example_script_manager PRIVATE
-    mylib_ai_tool
-    mylib_UI
-    mylib_ui_terminal
-    mylib_message
-    mylib_parser
+    dswy_ai_tool
+    dswy_UI
+    dswy_ui_terminal
+    dswy_message
+    dswy_parser
 )
 
 # 输出目录：对齐项目约定（见 大庚剑阵 / yolov8_demo），落 bin/<配置>/脚本管理器/

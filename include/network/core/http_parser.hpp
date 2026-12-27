@@ -5,6 +5,9 @@
  * 解析原始 HTTP 文本为请求/响应对象，支持 Content-Length 和 chunked 传输
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include "http_request.hpp"
@@ -15,14 +18,23 @@
 #include <functional>
 #include <optional>
 #include <stdexcept>
-#include "config.hpp"
+#include "../../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "../network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 namespace network::http {
 
 /**
  * @brief HTTP 解析异常
  */
-class MYLIB_API http_parse_error : public std::runtime_error {
+class DSWY_API http_parse_error : public std::runtime_error {
 public:
     explicit http_parse_error(const std::string& message);
 };
@@ -30,7 +42,7 @@ public:
 /**
  * @brief HTTP 解析器
  */
-class MYLIB_API http_parser {
+class DSWY_API http_parser {
 public:
     /**
      * @brief 从原始文本解析 HTTP 请求

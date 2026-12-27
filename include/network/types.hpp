@@ -10,10 +10,21 @@
  * - 套接字配置
  */
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与依赖）
+// ==============================================================================
 #pragma once
 
 #include <cstdint>
 #include <string>
+#include "../config.hpp"
+// ==============================================================================
+// 变量别名向后兼容区（DSWY_API / MYLIB_* 旧名统一由 network_compat.hpp 回写）
+// ==============================================================================
+#include "network_compat.hpp"
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
 
 namespace network {
 
@@ -51,7 +62,7 @@ enum class socket_state : uint8_t {
  * 
  * 包含4字节IP地址和端口号
  */
-struct ipv4_address {
+struct DSWY_API ipv4_address {
     uint8_t octet[4];   ///< 4个八位字节
     uint16_t port;      ///< 端口号
 
@@ -73,7 +84,7 @@ struct ipv4_address {
 /**
  * @brief IPv6地址结构
  */
-struct ipv6_address {
+struct DSWY_API ipv6_address {
     uint8_t zone_id;    ///< 区域ID
     uint16_t port;      ///< 端口号
 
@@ -93,7 +104,7 @@ using address = ipv4_address;
 /**
  * @brief 套接字配置结构
  */
-struct socket_config {
+struct DSWY_API socket_config {
     bool non_blocking = false;      ///< 非阻塞模式
     bool reuse_address = true;      ///< 地址重用
     bool reuse_port = false;        ///< 端口重用

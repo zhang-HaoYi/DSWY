@@ -9,6 +9,22 @@
  */
 
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 #include <string>
 #include <vector>
@@ -17,7 +33,6 @@
 #include <atomic>
 #include <memory>
 #include <functional>
-#include "config.hpp"
 #include "communication_error.hpp"
 
 namespace comm {
@@ -27,7 +42,7 @@ namespace comm {
  * 
  * 高级进程管道管理，支持异步读写和回调
  */
-class MYLIB_API ProcessPipe {
+class DSWY_API ProcessPipe {
 public:
     using OutputCallback = std::function<void(const std::string&)>;  ///< 输出回调类型
     using ErrorCallback = std::function<void(const std::string&)>;   ///< 错误回调类型

@@ -12,10 +12,27 @@
 ///
 /// 错误通过 parser_result<yaml_value> 以值返回，不抛异常。
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <string>
 #include <string_view>
 #include "../parser_error.hpp"
 #include "yaml_value.h"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 
 namespace parser::yaml {
 
@@ -23,7 +40,7 @@ namespace parser::yaml {
 using yaml_result = parser_result<yaml_value>;
 
 /// 通用 YAML 解析器（无状态，可重复使用）
-class yaml_parser {
+class DSWY_API yaml_parser {
 public:
     /// 解析 YAML 文本
     yaml_result parse(std::string_view text);
@@ -33,9 +50,9 @@ public:
 };
 
 /// 便捷接口：解析 YAML 文本为根节点
-yaml_result parse(std::string_view text);
+DSWY_API yaml_result parse(std::string_view text);
 
 /// 便捷接口：解析 YAML 文件为根节点
-yaml_result parse_file(const std::string& path);
+DSWY_API yaml_result parse_file(const std::string& path);
 
 } // namespace parser::yaml

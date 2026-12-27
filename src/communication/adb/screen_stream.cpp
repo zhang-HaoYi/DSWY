@@ -37,7 +37,7 @@ adb_result<void> screen_stream::start(const stream_config& config) {
     if (!impl_) {
         return adb_result<void>::failure(adb_error::internal_error, "屏幕流未初始化");
     }
-    // adb 路径绑定：显式 > MYLIB_ADB_PATH > PATH（与 T1 传输层同口径）
+    // adb 路径绑定：显式 > DSWY_ADB_PATH > PATH（与 T1 传输层同口径）
     auto resolved = resolve_adb_path(impl_->adb.adb_path);
     if (!resolved.ok()) {
         return adb_result<void>::failure(resolved.error(), resolved.message());

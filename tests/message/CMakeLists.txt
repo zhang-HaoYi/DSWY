@@ -36,7 +36,7 @@ mylib_add_simple_test(test_message_fmt  message)
 list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_message_fmt)
 
 # message 进阶测试（依赖 message_node 时启用；DSWY_NODE_ENABLED 由统合层
-# 依据 TARGET mylib_message_node 派生）
+# 依据 TARGET dswy_message_node 派生）
 if(DSWY_NODE_ENABLED)
     mylib_add_simple_test(test_message_node message_node)
     list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_message_node)
@@ -57,7 +57,7 @@ mylib_add_executable(
 )
 target_compile_options(test_message_comprehensive PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 if(DSWY_NODE_ENABLED)
-    target_link_libraries(test_message_comprehensive PRIVATE mylib_message_node)
+    target_link_libraries(test_message_comprehensive PRIVATE dswy_message_node)
     target_compile_definitions(test_message_comprehensive PRIVATE DSWY_NODE_ENABLED)
 endif()
 add_test(NAME test_message_comprehensive COMMAND test_message_comprehensive)
@@ -73,7 +73,7 @@ if(DSWY_NODE_ENABLED)
         SOURCES test_message_fragment.cpp
         DEPENDS message_node
     )
-    target_link_libraries(test_message_fragment PRIVATE mylib_runtime)
+    target_link_libraries(test_message_fragment PRIVATE dswy_runtime)
     target_compile_definitions(test_message_fragment PRIVATE DSWY_NODE_ENABLED)
     add_test(NAME test_message_fragment COMMAND test_message_fragment)
     list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_message_fragment)
@@ -84,7 +84,7 @@ if(DSWY_NODE_ENABLED)
         SOURCES test_udp_mcast_transport.cpp
         DEPENDS message_node debug_test network
     )
-    target_link_libraries(test_udp_mcast_transport PRIVATE mylib_runtime)
+    target_link_libraries(test_udp_mcast_transport PRIVATE dswy_runtime)
     target_compile_definitions(test_udp_mcast_transport PRIVATE DSWY_NODE_ENABLED)
     add_test(NAME test_udp_mcast_transport COMMAND test_udp_mcast_transport)
     list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_udp_mcast_transport)
@@ -95,7 +95,7 @@ if(DSWY_NODE_ENABLED)
         SOURCES test_udp_mcast_concurrency.cpp
         DEPENDS message_node debug_test network
     )
-    target_link_libraries(test_udp_mcast_concurrency PRIVATE mylib_runtime)
+    target_link_libraries(test_udp_mcast_concurrency PRIVATE dswy_runtime)
     target_compile_definitions(test_udp_mcast_concurrency PRIVATE DSWY_NODE_ENABLED)
     add_test(NAME test_udp_mcast_concurrency COMMAND test_udp_mcast_concurrency)
     list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_udp_mcast_concurrency)
@@ -123,7 +123,7 @@ target_include_directories(test_robot_dynamic_binding PRIVATE
     "${CMAKE_SOURCE_DIR}/include"
     "${CMAKE_SOURCE_DIR}/examples/Robot Control/src"
 )
-target_link_libraries(test_robot_dynamic_binding PRIVATE mylib_runtime)
+target_link_libraries(test_robot_dynamic_binding PRIVATE dswy_runtime)
 target_compile_definitions(test_robot_dynamic_binding PRIVATE DSWY_NODE_ENABLED SDL_MAIN_HANDLED)
 add_test(NAME test_robot_dynamic_binding COMMAND test_robot_dynamic_binding)
 list(APPEND _DSWY_MESSAGE_ALL_TEST_TARGETS test_robot_dynamic_binding)

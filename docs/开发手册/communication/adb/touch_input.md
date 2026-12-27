@@ -38,7 +38,7 @@
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `serial` | "" | 空=不追加 `-s` |
-| `adb_path` | "" | 空=「显式 > MYLIB_ADB_PATH > PATH」；经 `adb_session::touch()` 创建时自动继承会话已解析路径 |
+| `adb_path` | "" | 空=「显式 > DSWY_ADB_PATH > PATH」；经 `adb_session::touch()` 创建时自动继承会话已解析路径 |
 | `mode` | auto_detect | 注入模式 |
 | `move_merge_window_ms` | 8 | MOVE 合并窗口（<=0 关闭） |
 | `batch_max_points` | 8 | 单 sendevent 批最多接触点 |
@@ -71,7 +71,7 @@ touch_stats stats() const;  touch_mode active_mode() const;  bool connected() co
 touch_probe_report probe() const;
 void stop();
 // 自由函数
-MYLIB_API void clear_touch_probe_cache(const std::string& serial = "");
+DSWY_API void clear_touch_probe_cache(const std::string& serial = "");
 ```
 
 | API | 行为（与实现一致） |

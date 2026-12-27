@@ -49,6 +49,27 @@ config/
 
 ---
 
+## 构建与测试
+
+| 项目 | 声明 |
+|------|------|
+| 库目标 | dswy_config |
+| 规范导出宏 | DSWY_API（定义于 include/config.hpp，消费 DSWY_EXPORTS / MYLIB_EXPORTS 兼容入口） |
+| 规范 CMake 变量 | DSWY_CONFIG_SOURCES、DSWY_CONFIG_PUBLIC_INCLUDE_DIRS、DSWY_CONFIG_COMPILE_DEFS |
+| 兼容别名 | MYLIB_API、MYLIB_EXPORTS、MYLIB_CONFIG_*（保留向后兼容） |
+| 模块总编译目标 | test_config（同时为本模块唯一单测目标） |
+| 测试输出 | build/tests/<Release|Debug>/config/test_config.exe |
+| CTest 注册名 | test_config |
+
+构建与回归命令：
+
+```bat
+cmake --build build --config Release --target dswy_config test_config
+ctest --test-dir build -C Release -R "^test_config$" --output-on-failure
+```
+
+---
+
 ## 使用示例
 
 ### 基本用法
@@ -184,7 +205,7 @@ void load_from_string() {
 config.hpp
     ├── nlohmann/json.hpp    # JSON 解析库
     ├── message/print.hpp    # 日志输出模块
-    └── config.hpp (根目录)   # 库配置头文件
+    └── ../config.hpp         # 根目录库配置头文件（DSWY_API 定义点）
 ```
 
 ---

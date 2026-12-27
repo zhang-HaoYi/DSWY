@@ -15,7 +15,7 @@
 //
 // 关键：本 target 用 COMPILE_DEFS 带 MYLIB_V3_PROFILE=1（见 probe/CMakeLists.txt），
 // 且把 executor.cpp / profile_layer.cpp **直接编进本 target**，因此不需要重编
-// mylib_ai_neural_network_v3_executor 库、不改 include/mylib/debug_profile.h、
+// mylib_ai_neural_network_v3_executor 库、不改 include/debug/debug_config.hpp、
 // 不加命令行 -D、不碰 CMakeCache（C7/C9）。
 
 #include <algorithm>

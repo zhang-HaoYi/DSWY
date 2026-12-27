@@ -1,63 +1,40 @@
-// e2e_profile.h - 端到端分段计时（T12-A，编译期开关 MYLIB_V3_E2E_PROFILE）
+// e2e_profile.hpp - 端到端分段计时（编译期开关 DSWY_V3_E2E_PROFILE）
 //
-// 方案：docs/compose/plans/2026-12-05-t12-real-e2e-profile.md（T12-A · 计时插桩）。
+// 三段结构：头文件声明区 -> 变量别名向后兼容区 -> 正文要求合规区。
 //
-// ── 问题形状 ───────────────────────────────────────────────────────────────
-// demo 能看到的唯一耗时是 v3 执行器的 submit→done（run_yolov8.cpp 的 frame_ms），
-// 它不含 letterbox 预处理，也不含 decode/NMS 与 pose 裁剪链。于是「真实图片 → letterbox
-// → 逐节点 → decode/NMS → pose 裁剪」这条链上，最贵的几段没有读数，占比无从谈起。
-//
-// ── 本头提供什么 ───────────────────────────────────────────────────────────
-// 一个 scope 计时器 + 一个 CSV 落盘器（C stdio，UTF-8 源码、ASCII 标识符）：
+// 本头提供 scope 计时器与 CSV 落盘器（C stdio，UTF-8 源码、ASCII 标识符）：
 //   · CSV 字段固定为 frame,segment,wall_us,thread_hint（首行是表头）；
 //   · 逐条即刷，退出期汇总一行打到 stderr（不经过 iostream）。
-// 段名是调用方给的 ASCII 字符串，规范段名见下方 SEGMENT 注释。
+// 段名是调用方给的 ASCII 字符串，规范段名见下方正文区注释。
 //
-// ── 为什么不用 iostream / 不用静态对象 ─────────────────────────────────────
-// 库内已有教训：src/AI/neural_network/v3/run/profile_layer.cpp 的 profile 层禁用
-// iostream（退出期静态析构竞态，0xC0000005）。这里同样只用 C stdio；recorder 单例
-// 用 new 分配、**从析构**（堆上的对象不参与静态析构），退出期走 std::atexit 收尾。
+// 为什么不用 iostream / 不用静态对象：库内已有教训，profile 层禁用 iostream
+//（退出期静态析构竞态），这里同样只用 C stdio；recorder 单例用 new 分配、
+// 从不析构（堆上的对象不参与静态析构），退出期走 std::atexit 收尾。
 //
-// ── 关闭态零成本（硬性）────────────────────────────────────────────────────
-// MYLIB_V3_E2E_PROFILE 缺省 0。关闭态下：本头只展开成 4 个空宏（do{}while(0)），
-// 不含命名空间、不含类型、不含函数、不包含任何标准库头 ⇒ 产物零符号、零字符串。
-// 宏参数在关闭态**不被求值**，所以调用点可以照写表达式而没有任何运行期代价。
+// 关闭态零成本（硬性）：DSWY_V3_E2E_PROFILE 缺省 0，且不随 _DEBUG 派生 ——
+// 端到端计时是显式的取证行为，不该被构型静默打开。关闭态下本头只展开成
+// 4 个空宏（do{}while(0)），不含命名空间、不含类型、不含函数、不包含任何
+// 标准库头，产物零符号、零字符串；宏参数在关闭态不被求值。
 //
-// ── 打开方式（只该给探针 target 用，不要开在默认产物上）────────────────────
-// CMake：target_compile_definitions(<probe> PRIVATE MYLIB_V3_E2E_PROFILE=1)
-// 直接的编译命令：/DMYLIB_V3_E2E_PROFILE=1 或 -DMYLIB_V3_E2E_PROFILE=1
-// 注意：宏只对**被编译进插桩代码的 TU**有效。默认 Release 产物必须保持 0（C2）。
+// 打开方式（只该给探针 target 用，不要开在默认产物上）：
+// CMake：target_compile_definitions(<probe> PRIVATE DSWY_V3_E2E_PROFILE=1)
+// 旧开关 MYLIB_V3_E2E_PROFILE=1 仍由别名区兼容；默认 Release 产物必须保持 0。
 
 #pragma once
 
-// ════════════════════════════════════════════════════════════════════════════
-// 开关：MYLIB_V3_E2E_PROFILE（0 = 关闭，1 = 开启）
-// ════════════════════════════════════════════════════════════════════════════
-// 缺省 0，且**不随 _DEBUG 派生**：端到端计时是显式的取证行为，不该被构型静默打开。
-#ifndef MYLIB_V3_E2E_PROFILE
-#  define MYLIB_V3_E2E_PROFILE 0
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名与 dswy::e2e_profile 类型声明）
+// ==============================================================================
+
+#ifndef DSWY_V3_E2E_PROFILE
+#  ifdef MYLIB_V3_E2E_PROFILE
+#    define DSWY_V3_E2E_PROFILE MYLIB_V3_E2E_PROFILE
+#  else
+#    define DSWY_V3_E2E_PROFILE 0
+#  endif
 #endif
 
-// 合法性自检：只接受 0/1（写错值 = 编译期确定性报错，而不是静默当成「未定义」）。
-#if MYLIB_V3_E2E_PROFILE != 0 && MYLIB_V3_E2E_PROFILE != 1
-#  error "MYLIB_V3_E2E_PROFILE 只允许 0（关闭）或 1（开启）"
-#endif
-
-// ════════════════════════════════════════════════════════════════════════════
-// 关闭态：全部空展开
-// ════════════════════════════════════════════════════════════════════════════
-#if !MYLIB_V3_E2E_PROFILE
-
-// MYLIB_E2E_FRAME(f)          —— 设定「当前帧号」（无显式帧号可传的调用点用）
-// MYLIB_E2E_SCOPE(seg)        —— 取当前帧号，计一段 wall
-// MYLIB_E2E_SCOPE_F(seg, f)   —— 显式给帧号，计一段 wall
-// MYLIB_E2E_CLOSE()           —— 收尾（刷盘 + 汇总）；不调用则由 atexit 兜底
-#define MYLIB_E2E_FRAME(f)            do { } while (0)
-#define MYLIB_E2E_SCOPE(seg)          do { } while (0)
-#define MYLIB_E2E_SCOPE_F(seg, f)     do { } while (0)
-#define MYLIB_E2E_CLOSE()             do { } while (0)
-
-#else  // MYLIB_V3_E2E_PROFILE
+#if DSWY_V3_E2E_PROFILE
 
 #include <atomic>
 #include <chrono>
@@ -68,11 +45,11 @@
 #include <cstring>
 #include <mutex>
 
-namespace mylib {
+namespace dswy {
 namespace e2e_profile {
 
-// ── 规范段名（调用点传字面量，不要在这里取常量）────────────────────────────
-// letterbox    预处理：图片 → 1x3x640x640 张量
+// 规范段名（调用点传字面量，不要在这里取常量）
+// letterbox    预处理：图片 -> 1x3x640x640 张量
 // decode_nms   det-only 路径：decode_detections（内含 nms_per_class + DFL 逆映射）
 // det_decode   det-only 路径：v3_decode_det_only 整段（make_head + 解码）
 // pose_crop    pose 路径：v3pp::run_postprocess 四步裁剪链
@@ -83,9 +60,7 @@ namespace e2e_profile {
 // scope_timer 的帧号哨兵：表示「用 recorder 里记着的当前帧号」。
 inline constexpr std::uint64_t k_frame_hint = ~static_cast<std::uint64_t>(0);
 
-// ════════════════════════════════════════════════════════════════════════════
 // recorder：CSV 落盘 + 分段聚合
-// ════════════════════════════════════════════════════════════════════════════
 class recorder {
 public:
     // 单例：堆上分配、从不析构（不参与静态析构期竞态），首次构造时挂 atexit 收尾。
@@ -105,7 +80,7 @@ public:
         open_locked_ansi(path);
     }
 
-    // 当前帧号（给没有帧号参数的调用点用 MYLIB_E2E_SCOPE）。
+    // 当前帧号（给没有帧号参数的调用点用 DSWY_E2E_SCOPE）。
     void set_frame(std::uint64_t f) noexcept { frame_.store(f, std::memory_order_relaxed); }
     std::uint64_t frame() const noexcept { return frame_.load(std::memory_order_relaxed); }
 
@@ -117,7 +92,7 @@ public:
         slot_hits_[slot].fetch_add(1, std::memory_order_relaxed);
         rows_.fetch_add(1, std::memory_order_relaxed);
         const int hint = thread_hint();
-        // 每条即刷：demo 有多条早点 return 的失败路径，未走到 MYLIB_E2E_CLOSE()
+        // 每条即刷：demo 有多条早点 return 的失败路径，未走到 DSWY_E2E_CLOSE()
         // 时已记录的行也不会丢。一次 fprintf+fflush 约十微秒，对毫秒级段可忽略。
         std::lock_guard<std::mutex> lk(mu_);
         if (!file_ && !open_tried_) open_locked_default();
@@ -238,9 +213,7 @@ private:
     std::atomic<std::uint64_t> slot_hits_[k_slot_count];
 };
 
-// ════════════════════════════════════════════════════════════════════════════
 // scope_timer：进入记 t0，离开记一段
-// ════════════════════════════════════════════════════════════════════════════
 class scope_timer {
 public:
     scope_timer(const char* segment, std::uint64_t frame_no) noexcept
@@ -248,8 +221,8 @@ public:
           frame_((frame_no == k_frame_hint) ? recorder::instance().frame() : frame_no),
           t0_(clock::now()) {}
 
-    // 显式收尾。**跨 statements 用计时靠它**：C9 要求关闭态下被插桩的语句本身一字不改
-    // （不用 lambda/变量重构去挤出一对花括号），于是计时器只能声明在外层，用 stop()
+    // 显式收尾。跨 statements 用计时靠它：C9 要求关闭态下被插桩的语句本身一字不改
+    //（不用 lambda/变量重构去挤出一对花括号），于是计时器只能声明在外层，用 stop()
     // 在目标语句之后截断。重复调用只生效第一次。
     void stop() noexcept {
         if (stopped_) return;
@@ -274,26 +247,75 @@ private:
 };
 
 }  // namespace e2e_profile
+}  // namespace dswy
+
+#endif  // DSWY_V3_E2E_PROFILE
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 宏与 mylib::e2e_profile 命名空间别名）
+// ==============================================================================
+
+#ifndef MYLIB_V3_E2E_PROFILE
+#  define MYLIB_V3_E2E_PROFILE DSWY_V3_E2E_PROFILE
+#endif
+
+#ifndef MYLIB_E2E_FRAME
+#  define MYLIB_E2E_FRAME(f) DSWY_E2E_FRAME(f)
+#endif
+#ifndef MYLIB_E2E_SCOPE
+#  define MYLIB_E2E_SCOPE(seg) DSWY_E2E_SCOPE(seg)
+#endif
+#ifndef MYLIB_E2E_SCOPE_F
+#  define MYLIB_E2E_SCOPE_F(seg, f) DSWY_E2E_SCOPE_F(seg, f)
+#endif
+#ifndef MYLIB_E2E_CLOSE
+#  define MYLIB_E2E_CLOSE() DSWY_E2E_CLOSE()
+#endif
+
+#if DSWY_V3_E2E_PROFILE
+namespace mylib {
+namespace e2e_profile = ::dswy::e2e_profile;
 }  // namespace mylib
+#endif
 
-// ════════════════════════════════════════════════════════════════════════════
-// 开启态宏
-// ════════════════════════════════════════════════════════════════════════════
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
+#define DSWY_E2E_PROFILE_LOADED 1
+
+#if DSWY_V3_E2E_PROFILE != 0 && DSWY_V3_E2E_PROFILE != 1
+#  error "DSWY_V3_E2E_PROFILE 只允许 0（关闭）或 1（开启）"
+#endif
+
+#if !DSWY_V3_E2E_PROFILE
+
+// DSWY_E2E_FRAME(f)          设定「当前帧号」（无显式帧号可传的调用点用）
+// DSWY_E2E_SCOPE(seg)        取当前帧号，计一段 wall
+// DSWY_E2E_SCOPE_F(seg, f)   显式给帧号，计一段 wall
+// DSWY_E2E_CLOSE()           收尾（刷盘 + 汇总）；不调用则由 atexit 兜底
+#define DSWY_E2E_FRAME(f)            do { } while (0)
+#define DSWY_E2E_SCOPE(seg)          do { } while (0)
+#define DSWY_E2E_SCOPE_F(seg, f)     do { } while (0)
+#define DSWY_E2E_CLOSE()             do { } while (0)
+
+#else  // DSWY_V3_E2E_PROFILE
+
 // 变量名用 __LINE__ 拼，避免同一作用域内两处计时撞名。
-#define MYLIB_E2E_DETAIL_CAT_(a, b) a##b
-#define MYLIB_E2E_DETAIL_CAT(a, b) MYLIB_E2E_DETAIL_CAT_(a, b)
+#define DSWY_E2E_DETAIL_CAT_(a, b) a##b
+#define DSWY_E2E_DETAIL_CAT(a, b) DSWY_E2E_DETAIL_CAT_(a, b)
 
-#define MYLIB_E2E_FRAME(f) \
-    ::mylib::e2e_profile::recorder::instance().set_frame(static_cast<std::uint64_t>(f))
+#define DSWY_E2E_FRAME(f) \
+    ::dswy::e2e_profile::recorder::instance().set_frame(static_cast<std::uint64_t>(f))
 
-#define MYLIB_E2E_SCOPE(seg) \
-    ::mylib::e2e_profile::scope_timer MYLIB_E2E_DETAIL_CAT(mylib_e2e_scope_, __LINE__)( \
-        (seg), ::mylib::e2e_profile::k_frame_hint)
+#define DSWY_E2E_SCOPE(seg) \
+    ::dswy::e2e_profile::scope_timer DSWY_E2E_DETAIL_CAT(dswy_e2e_scope_, __LINE__)( \
+        (seg), ::dswy::e2e_profile::k_frame_hint)
 
-#define MYLIB_E2E_SCOPE_F(seg, f) \
-    ::mylib::e2e_profile::scope_timer MYLIB_E2E_DETAIL_CAT(mylib_e2e_scope_, __LINE__)( \
+#define DSWY_E2E_SCOPE_F(seg, f) \
+    ::dswy::e2e_profile::scope_timer DSWY_E2E_DETAIL_CAT(dswy_e2e_scope_, __LINE__)( \
         (seg), static_cast<std::uint64_t>(f))
 
-#define MYLIB_E2E_CLOSE() ::mylib::e2e_profile::recorder::instance().close()
+#define DSWY_E2E_CLOSE() ::dswy::e2e_profile::recorder::instance().close()
 
-#endif  // MYLIB_V3_E2E_PROFILE
+#endif  // DSWY_V3_E2E_PROFILE

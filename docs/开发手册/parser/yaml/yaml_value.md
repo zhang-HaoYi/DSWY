@@ -33,7 +33,7 @@
 #include <parser/yaml/yaml_value.h>
 ```
 
-头文件内部引入 `<string>`、`<string_view>`、`<vector>`、`<variant>`、`<utility>`。部分方法（`type`、`as_*`、运算符、`size`、`has`、`keys`、`operator==`）的实现在 `src/parser/yaml_parser.cpp`，编译进 `mylib_parser` 目标。
+头文件内部引入 `<string>`、`<string_view>`、`<vector>`、`<variant>`、`<utility>`。部分方法（`type`、`as_*`、运算符、`size`、`has`、`keys`、`operator==`）的实现在 `src/parser/yaml_parser.cpp`，编译进 `dswy_parser` 目标。
 
 ## 3. 类型定义
 

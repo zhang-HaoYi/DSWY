@@ -40,9 +40,9 @@
 # glm：T4 起 engine 反哺头（core/coordinate.h 的投影/拾取、orbit_camera、pick_math）
 #      以 glm 为数学底座，与 tests/engine 同口径 find_package(glm CONFIG)。
 find_package(glm CONFIG QUIET)
-if(NOT (TARGET SDL2::SDL2 AND TARGET mylib_ui_core AND TARGET mylib_ui_sdl2 AND
-        TARGET mylib_ui_rhi AND TARGET mylib_message AND TARGET mylib_message_node AND
-        TARGET mylib_parser AND TARGET mylib_file AND TARGET mylib_python AND
+if(NOT (TARGET SDL2::SDL2 AND TARGET dswy_ui_core AND TARGET dswy_ui_sdl2 AND
+        TARGET dswy_ui_rhi AND TARGET dswy_message AND TARGET dswy_message_node AND
+        TARGET dswy_parser AND TARGET dswy_file AND TARGET dswy_python AND
         OpenGL_FOUND AND GLEW_FOUND AND
         TARGET glm::glm))
     message(WARNING
@@ -66,12 +66,12 @@ target_include_directories(ext_node_demo PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(ext_node_demo PRIVATE
-    mylib_message
-    mylib_message_node
-    mylib_parser
-    mylib_file
-    mylib_runtime
-    mylib_network
+    dswy_message
+    dswy_message_node
+    dswy_parser
+    dswy_file
+    dswy_runtime
+    dswy_network
 )
 # 输出目录（方案 2026-11-29 D1）：sim/ext 移入 package/<包名>/，rocore 留根；
 # config/MSVC 运行时/vcpkg DLL 复制均走 $<TARGET_FILE_DIR> 自动跟随
@@ -111,12 +111,12 @@ target_include_directories(camera_fps_probe PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(camera_fps_probe PRIVATE
-    mylib_message
-    mylib_message_node
-    mylib_parser
-    mylib_file
-    mylib_runtime
-    mylib_network
+    dswy_message
+    dswy_message_node
+    dswy_parser
+    dswy_file
+    dswy_runtime
+    dswy_network
 )
 set_target_properties(camera_fps_probe PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/Robot Control/package/camera_fps_probe"
@@ -156,23 +156,23 @@ foreach(_rc_target robot_control sim_robot_node)
     # 基础链接面：ui core + message（组播节点）+ parser（配置 JSON）+ file（exe 路径/读文件）
     # + runtime（线程池：TCP_Server accept 线程要投任务，未 init 会持续抛错）
     # + python（T2/D9：--run 的 python 包用 python::uv/venv_check/venv_create，
-    #   只调用不修改库；传递依赖 mylib_communication 由 mylib_python PUBLIC 带入）
+    #   只调用不修改库；传递依赖 dswy_communication 由 dswy_python PUBLIC 带入）
     target_link_libraries(${_rc_target} PRIVATE
-        mylib_ui_core
-        mylib_message
-        mylib_message_node
-        mylib_parser
-        mylib_file
-        mylib_runtime
-        mylib_python
+        dswy_ui_core
+        dswy_message
+        dswy_message_node
+        dswy_parser
+        dswy_file
+        dswy_runtime
+        dswy_python
     )
 
     # SDL2 后端 + RHI OpenGL 适配器工厂：WHOLE_ARCHIVE 保证静态注册器不被剥除。
-    # SDL2::SDL2main 在 mylib_ui_sdl2 中为 PRIVATE 链接不向下传递，故显式补链
+    # SDL2::SDL2main 在 dswy_ui_sdl2 中为 PRIVATE 链接不向下传递，故显式补链
     # （提供真正的入口 main/WinMain，回调 SDL_main）。
     target_link_libraries(${_rc_target} PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_sdl2>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_rhi>
         SDL2::SDL2
         $<IF:$<TARGET_EXISTS:SDL2::SDL2main>,SDL2::SDL2main,>
         $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,$<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image-static>,SDL2_image::SDL2_image-static,>>
@@ -191,11 +191,11 @@ foreach(_rc_target robot_control sim_robot_node)
 
     # RHI 后端符号面补链（force_register_all / 后端注册 TU）
     target_link_libraries(${_rc_target} PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_opengl>
     )
-    if(WIN32 AND TARGET mylib_rhi_dx12)
+    if(WIN32 AND TARGET dswy_rhi_dx12)
         target_link_libraries(${_rc_target} PRIVATE
-            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_rhi_dx12>
             d3d12
             dxgi
             dxguid
@@ -219,16 +219,16 @@ foreach(_rc_target robot_control sim_robot_node)
 endforeach()
 
 # 门禁补链（2 期 T4）：stl_model 自 T1 起为库内 TU（stl_model.cpp），robot_control
-# 与 sim_robot_node 须链 mylib_engine —— 链接面按 T3 验证过的配方放 python 段之后。
-# mylib_engine DEPENDS rhi/message/runtime/parser（CMake 传递依赖自动展开），
-# 本示例已显式链 mylib_ui_core/mylib_message/mylib_parser/mylib_file/mylib_runtime/
-# mylib_python + rhi_opengl —— 无循环（engine 不依赖 ui 示例侧目标）、无重复符号
+# 与 sim_robot_node 须链 dswy_engine —— 链接面按 T3 验证过的配方放 python 段之后。
+# dswy_engine DEPENDS rhi/message/runtime/parser（CMake 传递依赖自动展开），
+# 本示例已显式链 dswy_ui_core/dswy_message/dswy_parser/dswy_file/dswy_runtime/
+# dswy_python + rhi_opengl —— 无循环（engine 不依赖 ui 示例侧目标）、无重复符号
 # （同一静态库多目标共享 T3 实测通过）。
-if(TARGET mylib_engine)
-    target_link_libraries(robot_control PRIVATE mylib_engine)
-    target_link_libraries(sim_robot_node PRIVATE mylib_engine)
+if(TARGET dswy_engine)
+    target_link_libraries(robot_control PRIVATE dswy_engine)
+    target_link_libraries(sim_robot_node PRIVATE dswy_engine)
 else()
-    message(WARNING "mylib_engine 目标不存在，robot_control 的 stl_model 符号将无法解析")
+    message(WARNING "dswy_engine 目标不存在，robot_control 的 stl_model 符号将无法解析")
 endif()
 
 # 输出目录（方案 2026-11-29 D1）：项目约定 build/bin/<配置>/<示例目录>/ ——
@@ -409,18 +409,18 @@ add_custom_command(TARGET robot_control POST_BUILD
 #   realsense_camera_node  —— CV::RealSenseCamera（PIMPL 零 SDK 泄漏，D13），
 #                             同构三路，红外两路不发布（D16）
 #
-# R10 红线：上方主门禁（:34-44）是「缺依赖整体 return()」，绝不可把 mylib_CV /
+# R10 红线：上方主门禁（:34-44）是「缺依赖整体 return()」，绝不可把 dswy_CV /
 # OpenCV 加进去 —— 那会把依赖面小得多的 rocore/sim/ext 一并连累。故本段单独开
-# 一道小门禁：mylib_CV 或 OpenCV 缺失时只跳过这两个包并告警，主门禁三产物照常。
+# 一道小门禁：dswy_CV 或 OpenCV 缺失时只跳过这两个包并告警，主门禁三产物照常。
 # ==============================================================================
 find_package(OpenCV QUIET)
 find_package(realsense2 CONFIG QUIET)
 
-if(NOT (TARGET mylib_CV AND TARGET mylib_message_node AND TARGET mylib_parser AND
-        TARGET mylib_file AND TARGET mylib_runtime AND TARGET mylib_engine AND
+if(NOT (TARGET dswy_CV AND TARGET dswy_message_node AND TARGET dswy_parser AND
+        TARGET dswy_file AND TARGET dswy_runtime AND TARGET dswy_engine AND
         OpenCV_FOUND))
     message(WARNING
-        "mylib_CV / OpenCV / message·parser·file·runtime·engine 任一未齐备，"
+        "dswy_CV / OpenCV / message·parser·file·runtime·engine 任一未齐备，"
         "跳过 stereo_camera_node 与 realsense_camera_node 两个官方包"
         "（3 期 T3 小门禁 R10，不影响 robot_control / sim_robot_node / ext_node_demo）。")
 else()
@@ -434,17 +434,17 @@ else()
         )
 
         # 链接面（方案 §6 T3）：组播节点 + 配置 JSON + exe 路径 + 线程池/定时器
-        # + 网络（network::init）+ mylib_CV（相机类，D13）+ mylib_engine
+        # + 网络（network::init）+ dswy_CV（相机类，D13）+ dswy_engine
         # （depth_backproject.h 内参反投影，纯头实现）+ glm（反投影数学底座）
         target_link_libraries(${_cam_target} PRIVATE
-            mylib_message
-            mylib_message_node
-            mylib_parser
-            mylib_file
-            mylib_runtime
-            mylib_network
-            mylib_CV
-            mylib_engine
+            dswy_message
+            dswy_message_node
+            dswy_parser
+            dswy_file
+            dswy_runtime
+            dswy_network
+            dswy_CV
+            dswy_engine
             glm::glm
         )
 

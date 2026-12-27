@@ -29,10 +29,10 @@
 ## 3. API 参考
 
 ```cpp
-MYLIB_API std::filesystem::path& get_uv_path();
-MYLIB_API python_result<void> set_uv_path(std::filesystem::path path);
-MYLIB_API std::string uv(std::string cmd);
-MYLIB_API UvCommandResult uv_run(std::string cmd);
+DSWY_API std::filesystem::path& get_uv_path();
+DSWY_API python_result<void> set_uv_path(std::filesystem::path path);
+DSWY_API std::string uv(std::string cmd);
+DSWY_API UvCommandResult uv_run(std::string cmd);
 ```
 
 | API | 行为（与实现一致） |

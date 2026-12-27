@@ -7,12 +7,12 @@
 # 运行：build/bin/<配置>/网关/网关主程序/网关主程序.exe（POST_BUILD 复制 res/web → web/、examples/网关/插件 → 插件/）
 
 # ── 门禁：网关依赖的库目标不齐则整体跳过本目标（贴 云杼/模型预览 先例，告警不判失败）──
-if(NOT (TARGET mylib_network AND TARGET mylib_file AND TARGET mylib_communication AND
-        TARGET mylib_parser AND TARGET mylib_message AND TARGET mylib_runtime AND
-        TARGET mylib_id))
+if(NOT (TARGET dswy_network AND TARGET dswy_file AND TARGET dswy_communication AND
+        TARGET dswy_parser AND TARGET dswy_message AND TARGET dswy_runtime AND
+        TARGET dswy_id))
     message(WARNING
-        "网关依赖库目标（mylib_network/mylib_file/mylib_communication/"
-        "mylib_parser/mylib_message/mylib_runtime/mylib_id）未齐备，跳过 网关主程序 构建")
+        "网关依赖库目标（dswy_network/dswy_file/dswy_communication/"
+        "dswy_parser/dswy_message/dswy_runtime/dswy_id）未齐备，跳过 网关主程序 构建")
     return()
 endif()
 
@@ -44,19 +44,19 @@ target_include_directories(gateway PRIVATE
 )
 
 # 链接面对齐 docker-helper：http 客户端/服务端 + 进程拉起 + 文件 + 日志 + JSON/argparse
-# （线程池 runtime::get_pool 在 mylib_runtime —— docker-helper 所链的 mylib_thread
+# （线程池 runtime::get_pool 在 dswy_runtime —— docker-helper 所链的 mylib_thread
 #   在本仓库并不存在，属预存 LNK1181 失败面，网关不复制该历史项）
-# mylib_id：T4 的 sk-32 token 生成/校验/常量时间比较（uid::generate_sk_token 等，C13）
-# OpenSSL::Crypto 由 mylib_network 以 PUBLIC 传递（MYLIB_SSL_ENABLED 亦为 PUBLIC），
+# dswy_id：T4 的 sk-32 token 生成/校验/常量时间比较（uid::generate_sk_token 等，C13）
+# OpenSSL::Crypto 由 dswy_network 以 PUBLIC 传递（MYLIB_SSL_ENABLED 亦为 PUBLIC），
 # 故 PBKDF2-HMAC-SHA256 无需在此重复声明依赖。
 target_link_libraries(gateway PRIVATE
-    mylib_network
-    mylib_file
-    mylib_message
-    mylib_communication
-    mylib_runtime
-    mylib_parser
-    mylib_id
+    dswy_network
+    dswy_file
+    dswy_message
+    dswy_communication
+    dswy_runtime
+    dswy_parser
+    dswy_id
 )
 
 # ASCII target 名 + 中文 OUTPUT_NAME（中文 OUTPUT_NAME 需 UTF-8 BOM，MSVC 下核对产物名）

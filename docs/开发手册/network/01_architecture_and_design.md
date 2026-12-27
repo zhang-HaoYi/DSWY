@@ -171,25 +171,29 @@ http_connection_pool
 ## [S6] 构建系统
 
 ```cmake
-# CMakeLists.txt
-cmake_minimum_required(VERSION 3.20)
-project(mylib_network)
+# src/network/CMakeLists.txt（三段结构：声明区 -> 兼容区 -> 合规区）
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/DSWYDebugConfig.cmake")
 
-set(CMAKE_CXX_STANDARD 20)
-
-# 源文件
-file(GLOB_RECURSE NETWORK_SOURCES 
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/network/*.cpp"
+mylib_add_library(
+    NAME network
+    SOURCES ${DSWY_NETWORK_SOURCES}
+    DEPENDS message runtime communication
 )
 
-add_library(mylib_network ${NETWORK_SOURCES})
+# 兼容区：mylib_network 为 dswy_network 的 ALIAS，回写 MYLIB_* 旧入口
+add_library(mylib_network ALIAS dswy_network)
 
-target_include_directories(mylib_network PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
-)
-
-# 平台特定链接
+# 合规区：真实目标名即 dswy_network
+set(_DSWY_NETWORK_REAL_TARGET dswy_network)
+if(DSWY_NETWORK_SSL_ENABLED)
+    target_link_libraries(${_DSWY_NETWORK_REAL_TARGET}
+        PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(${_DSWY_NETWORK_REAL_TARGET}
+        PUBLIC DSWY_SSL_ENABLED=1 MYLIB_SSL_ENABLED)
+endif()
 if(WIN32)
-    target_link_libraries(mylib_network PRIVATE ws2_32 iphlpapi)
+    target_link_libraries(${_DSWY_NETWORK_REAL_TARGET} PUBLIC ws2_32)
 endif()
 ```
+
+实际构建目标为 dswy_network，mylib_network 为其 ALIAS；调试与条件变量由 cmake/DSWYDebugConfig.cmake 统一调控。测试总编译目标 test_network 聚合 tests/network 下全部 5 个单测，输出至 build/tests/<Release|Debug>/network/<目标名>.exe。

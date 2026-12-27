@@ -21,11 +21,27 @@
  * - stopping 只能由调用方 stop() 触发，落到 stopped；
  * - failed 只能由 start()/stop() 离开（允许显式重启或收尾到 stopped）。
  *
- * 本头属于 detail 层：不加 MYLIB_API，不 include process_pipe/thread_pool/memory_token，
+ * 本头属于 detail 层：不加 DSWY_API，不 include process_pipe/thread_pool/memory_token，
  * 非线程安全（由 screen_stream/stream_engine 在互斥锁内调用）。
  */
 
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 #include "../adb_error.hpp"
 #include "../screen_stream.hpp"

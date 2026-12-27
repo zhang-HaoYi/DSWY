@@ -1,7 +1,7 @@
 # rhi 模块构建配置
 # 渲染硬件接口模块（依赖 message, config, file）
 
-add_library(mylib_rhi STATIC
+add_library(dswy_rhi STATIC
     active_device.cpp
     event_manager.cpp
     shader_loader.cpp
@@ -9,25 +9,26 @@ add_library(mylib_rhi STATIC
     fence_wait_counter.cpp
     webui/http_server.cpp
 )
+add_library(mylib_rhi ALIAS dswy_rhi)
 
-target_include_directories(mylib_rhi PUBLIC
+target_include_directories(dswy_rhi PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
     $<INSTALL_INTERFACE:include>
 )
 
 # 依赖
-target_link_libraries(mylib_rhi PUBLIC
-    mylib_message
-    mylib_config
-    mylib_file
-    mylib_runtime
-    mylib_network
+target_link_libraries(dswy_rhi PUBLIC
+    dswy_message
+    dswy_config
+    dswy_file
+    dswy_runtime
+    dswy_network
 )
 
 # Windows 平台 DirectX 12 依赖
 if(WIN32)
-    target_link_libraries(mylib_rhi PUBLIC d3d12 dxgi dxguid)
+    target_link_libraries(dswy_rhi PUBLIC d3d12 dxgi dxguid)
 
     # ---- T16：Agility SDK 1.621 + DXC 1.10 工具链 ----
     # third_party 头目录作为 PUBLIC include：Agility d3d12.h 覆盖 Windows SDK 旧头
@@ -38,27 +39,28 @@ if(WIN32)
     set(_mylib_dxc_dir "${PROJECT_SOURCE_DIR}/third_party/dxc-1.10.2611.19")
     if(EXISTS "${_mylib_agility_dir}/include/d3d12.h" AND
        EXISTS "${_mylib_dxc_dir}/include/dxcapi.h")
-        target_include_directories(mylib_rhi PUBLIC
+        target_include_directories(dswy_rhi PUBLIC
             $<BUILD_INTERFACE:${_mylib_agility_dir}/include>
             $<BUILD_INTERFACE:${_mylib_dxc_dir}/include>)
         # BUILD_INTERFACE：两个宏与上面的 third_party include 目录同为构建树限定。
         # 安装树不携带 Agility/DXC 头，若把宏导出给安装消费者会导致头文件按“有
         # Agility 头”分支编译却找不到头；改为仅构建树生效，安装树消费者走 #else 回退。
-        target_compile_definitions(mylib_rhi PUBLIC
+        target_compile_definitions(dswy_rhi PUBLIC
             $<BUILD_INTERFACE:MYLIB_RHI_AGILITY_SDK=1>
             $<BUILD_INTERFACE:MYLIB_RHI_DXC_1_10=1>)
 
         # D3D12SDKVersion / D3D12SDKPath 导出：对象必须进入最终 exe。
-        # mylib_rhi_agility_exports 静态库 + INTERFACE /INCLUDE 强制拉入。
-        add_library(mylib_rhi_agility_exports STATIC dx12_agility_exports.cpp)
-        target_include_directories(mylib_rhi_agility_exports PRIVATE
+        # dswy_rhi_agility_exports 静态库 + INTERFACE /INCLUDE 强制拉入。
+        add_library(dswy_rhi_agility_exports STATIC dx12_agility_exports.cpp)
+add_library(mylib_rhi_agility_exports ALIAS dswy_rhi_agility_exports)
+        target_include_directories(dswy_rhi_agility_exports PRIVATE
             $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
         # BUILD_INTERFACE：导出符号库与 /INCLUDE 仅构建树生效（安装树导出集未收录
-        # mylib_rhi_agility_exports，且安装消费者不带 D3D12SDKPath 部署文件）。
-        target_link_libraries(mylib_rhi PUBLIC
-            $<BUILD_INTERFACE:mylib_rhi_agility_exports>)
+        # dswy_rhi_agility_exports，且安装消费者不带 D3D12SDKPath 部署文件）。
+        target_link_libraries(dswy_rhi PUBLIC
+            $<BUILD_INTERFACE:dswy_rhi_agility_exports>)
         if(MSVC)
-            target_link_options(mylib_rhi INTERFACE
+            target_link_options(dswy_rhi INTERFACE
                 "$<BUILD_INTERFACE:/INCLUDE:D3D12SDKVersion>"
                 "$<BUILD_INTERFACE:/INCLUDE:D3D12SDKPath>")
         endif()
@@ -98,12 +100,12 @@ if(BUILD_WEBUI)
     )
     
     # 添加 WebUI 头文件到源文件列表
-    target_sources(mylib_rhi PRIVATE ${WEBUI_HEADERS})
+    target_sources(dswy_rhi PRIVATE ${WEBUI_HEADERS})
     
     # 查找 nlohmann_json
     find_package(nlohmann_json QUIET)
     if(nlohmann_json_FOUND)
-        target_link_libraries(mylib_rhi PUBLIC nlohmann_json::nlohmann_json)
+        target_link_libraries(dswy_rhi PUBLIC nlohmann_json::nlohmann_json)
         message(STATUS "[WebUI] nlohmann_json found")
     else()
         message(STATUS "[WebUI] nlohmann_json not found, some features may be disabled")

@@ -1,4 +1,4 @@
-/// @file test_parser.cpp
+/// @file test_parser_entry.cpp
 /// @brief parser 模块单元测试
 ///
 /// 使用 debug::test 框架测试 parser 模块的各子功能。

@@ -1,4 +1,20 @@
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 /**
  * @file script_manager.hpp
@@ -33,7 +49,6 @@
  * @endcode
  */
 
-#include "../../config.hpp"
 #include "../../mylib/result.hpp"
 #include <filesystem>
 #include <string>
@@ -83,7 +98,7 @@ inline std::string error_message(script_manager_error e) {
  * 该类会递归扫描指定目录，建立脚本名称到路径的映射，
  * 支持快速查找和获取所有脚本信息。
  */
-class MYLIB_API ScriptManager {
+class DSWY_API ScriptManager {
 private:
     using PathList = std::vector<std::filesystem::path>;
     std::unordered_map<std::string, PathList> script_map_; ///< 脚本名称到路径列表的映射

@@ -172,33 +172,61 @@ bool set_env_wide(const char* name, const std::string& utf8_value) {
 /// 保存/恢复环境变量（测试结束自动还原）
 class env_guard {
 public:
-    explicit env_guard(const char* name) : name_(name) {
-        const char* value = std::getenv(name);
-        if (value != nullptr) {
-            had_value_ = true;
-            old_value_ = value;
+    explicit env_guard(const char* name) {
+        entries_[0] = capture(name);
+        const std::string legacy = legacy_key(name);
+        if (!legacy.empty()) {
+            entries_[1] = capture(legacy);
         }
     }
 
     ~env_guard() {
-        if (had_value_) {
-            set_env_raw(name_.c_str(), old_value_);
-        } else {
-#ifdef _WIN32
-            _putenv_s(name_.c_str(), "");
-#else
-            unsetenv(name_.c_str());
-#endif
-        }
+        restore(entries_[0]);
+        restore(entries_[1]);
     }
 
     env_guard(const env_guard&) = delete;
     env_guard& operator=(const env_guard&) = delete;
 
 private:
-    std::string name_;
-    bool had_value_ = false;
-    std::string old_value_;
+    struct slot {
+        std::string name;
+        bool had_value = false;
+        std::string old_value;
+    };
+
+    static std::string legacy_key(const std::string& name) {
+        if (name.compare(0, 5, "DSWY_") == 0) {
+            return "MYLIB_" + name.substr(5);
+        }
+        return {};
+    }
+
+    static slot capture(const std::string& name) {
+        slot s;
+        s.name = name;
+        const char* value = std::getenv(name.c_str());
+        if (value != nullptr) {
+            s.had_value = true;
+            s.old_value = value;
+        }
+        return s;
+    }
+
+    static void restore(const slot& s) {
+        if (s.name.empty()) return;
+        if (s.had_value) {
+            set_env_raw(s.name.c_str(), s.old_value);
+        } else {
+#ifdef _WIN32
+            _putenv_s(s.name.c_str(), "");
+#else
+            unsetenv(s.name.c_str());
+#endif
+        }
+    }
+
+    slot entries_[2];
 };
 
 /// UTF-8 文本 → path（测试侧构造用；与库侧 path_from_utf8 的严格/回退语义不同，
@@ -363,11 +391,11 @@ DEBUG_TEST(adb_config, path_resolution_priority) {
     const auto other_adb = tmp.make_file("other_adb.exe", "other");
     const std::string other_utf8 = to_utf8(other_adb);
 
-    env_guard adb_env("MYLIB_ADB_PATH");
+    env_guard adb_env("DSWY_ADB_PATH");
     env_guard path_env("PATH");
 
     // 1) 显式路径优先于环境变量
-    set_env("MYLIB_ADB_PATH", other_utf8);
+    set_env("DSWY_ADB_PATH", other_utf8);
     auto resolved = resolve_adb_path(fake_utf8);
     DEBUG_ASSERT_TRUE(resolved.ok());
     DEBUG_EXPECT_STREQ(resolved.value().c_str(), fake_utf8.c_str());
@@ -378,14 +406,14 @@ DEBUG_TEST(adb_config, path_resolution_priority) {
     DEBUG_EXPECT_FALSE(resolved.ok());
     DEBUG_EXPECT_EQ(resolved.error(), adb_error::adb_path_invalid);
 
-    // 3) 环境变量 MYLIB_ADB_PATH
-    set_env("MYLIB_ADB_PATH", fake_utf8);
+    // 3) 环境变量 DSWY_ADB_PATH
+    set_env("DSWY_ADB_PATH", fake_utf8);
     resolved = resolve_adb_path("");
     DEBUG_ASSERT_TRUE(resolved.ok());
     DEBUG_EXPECT_STREQ(resolved.value().c_str(), fake_utf8.c_str());
 
     // 4) PATH 搜索
-    set_env("MYLIB_ADB_PATH", "");
+    set_env("DSWY_ADB_PATH", "");
     set_env("PATH", to_utf8(tmp.path()));
     resolved = resolve_adb_path("");
     DEBUG_ASSERT_TRUE(resolved.ok());
@@ -395,14 +423,14 @@ DEBUG_TEST(adb_config, path_resolution_priority) {
     std::error_code ec;
     const auto empty_dir = tmp.path() / "empty";
     std::filesystem::create_directories(empty_dir, ec);
-    set_env("MYLIB_ADB_PATH", "");
+    set_env("DSWY_ADB_PATH", "");
     set_env("PATH", to_utf8(empty_dir));
     resolved = resolve_adb_path("");
     DEBUG_EXPECT_FALSE(resolved.ok());
     DEBUG_EXPECT_EQ(resolved.error(), adb_error::adb_not_found);
 
     // 6) 环境变量非法：不回退 PATH
-    set_env("MYLIB_ADB_PATH", to_utf8(empty_dir / "not_here.exe"));
+    set_env("DSWY_ADB_PATH", to_utf8(empty_dir / "not_here.exe"));
     set_env("PATH", to_utf8(tmp.path()));
     resolved = resolve_adb_path("");
     DEBUG_EXPECT_FALSE(resolved.ok());
@@ -440,8 +468,8 @@ DEBUG_TEST(adb_config, non_ascii_path_survives_utf8_locale) {
     });
     DEBUG_ASSERT_TRUE(has_non_ascii);
 
-    env_guard adb_env("MYLIB_ADB_PATH");
-    set_env("MYLIB_ADB_PATH", "");
+    env_guard adb_env("DSWY_ADB_PATH");
+    set_env("DSWY_ADB_PATH", "");
 
     locale_guard locale_utf8("zh_CN.UTF-8");
     if (!locale_utf8.active()) {
@@ -449,17 +477,17 @@ DEBUG_TEST(adb_config, non_ascii_path_survives_utf8_locale) {
         return;
     }
 
-    // 1) 环境变量 MYLIB_ADB_PATH（UTF-8 文本），在 UTF-8 locale 下解析。
+    // 1) 环境变量 DSWY_ADB_PATH（UTF-8 文本），在 UTF-8 locale 下解析。
     //    用 _wputenv_s 写入宽环境：模拟父进程/命令行传入（不经 CRT 的 locale 相关窄→宽转换）。
 #ifdef _WIN32
-    DEBUG_ASSERT_TRUE(set_env_wide("MYLIB_ADB_PATH", adb_utf8));
+    DEBUG_ASSERT_TRUE(set_env_wide("DSWY_ADB_PATH", adb_utf8));
 #else
-    set_env("MYLIB_ADB_PATH", adb_utf8);
+    set_env("DSWY_ADB_PATH", adb_utf8);
 #endif
     auto resolved = resolve_adb_path("");
     DEBUG_ASSERT_TRUE(resolved.ok());
     DEBUG_EXPECT_STREQ(resolved.value().c_str(), adb_utf8.c_str());
-    set_env("MYLIB_ADB_PATH", "");
+    set_env("DSWY_ADB_PATH", "");
 
     // 2) 显式 UTF-8 路径
     resolved = resolve_adb_path(adb_utf8);
@@ -751,19 +779,19 @@ DEBUG_TEST(adb_transport, output_limit_rejected) {
 DEBUG_TEST(adb_transport, exec_out_adb_tolerant) {
     auto resolved = resolve_adb_path("");
     if (!resolved.ok()) {
-        // 无 adb 环境：显式断言「清空 PATH / MYLIB_ADB_PATH 后解析必须返回 adb_not_found」，
+        // 无 adb 环境：显式断言「清空 PATH / DSWY_ADB_PATH 后解析必须返回 adb_not_found」，
         // 再按 SKIP 处理（env_guard 在本作用域结束时还原环境变量）。
         temp_dir tmp;
         env_guard path_env("PATH");
-        env_guard adb_env("MYLIB_ADB_PATH");
-        set_env("MYLIB_ADB_PATH", "");
+        env_guard adb_env("DSWY_ADB_PATH");
+        set_env("DSWY_ADB_PATH", "");
         set_env("PATH", to_utf8(tmp.path()));
         auto fallback = resolve_adb_path("");
         DEBUG_EXPECT_FALSE(fallback.ok());
         if (!fallback.ok()) {
             DEBUG_EXPECT_EQ(fallback.error(), adb_error::adb_not_found);
         }
-        print_skip("adb_transport.exec_out_adb_tolerant: 本机无 adb（PATH/MYLIB_ADB_PATH 均未命中）");
+        print_skip("adb_transport.exec_out_adb_tolerant: 本机无 adb（PATH/DSWY_ADB_PATH 均未命中）");
         return;
     }
     adb_config config;
@@ -844,7 +872,7 @@ DEBUG_TEST(adb_shell, ack_not_matched_by_token_substring) {
     session.close();
 }
 
-/// ack 判定不能命中 PTY 回显的整行命令（行内含 `echo <token>` 文本）；
+/// ack 判定不能命中 PTY 回显的整行命令（行内含 echo <token> 文本）；
 /// ack 行被剔除且会话可继续处理下一条命令
 DEBUG_TEST(adb_shell, ack_ignores_echoed_command_line) {
     if (g_self_exe.empty()) {
@@ -876,7 +904,7 @@ DEBUG_TEST(adb_shell, ack_ignores_echoed_command_line) {
     DEBUG_EXPECT_FALSE(session.running());
 }
 
-/// ack 行带设备侧退出码（`echo <token>$?`）：失败命令必须报 nonzero_exit，不能再被当成成功
+/// ack 行带设备侧退出码（echo <token>$?）：失败命令必须报 nonzero_exit，不能再被当成成功
 DEBUG_TEST(adb_shell, ack_reports_device_exit_status) {
     if (g_self_exe.empty()) {
         print_skip("adb_shell.ack_reports_device_exit_status: 取不到测试程序自身路径");
@@ -985,12 +1013,12 @@ DEBUG_TEST(adb_shell, not_started_reports_error) {
 DEBUG_TEST(adb_shell, adb_session_without_device_tolerant) {
     auto resolved = resolve_adb_path("");
     if (!resolved.ok()) {
-        // 无 adb 环境：显式断言「清空 PATH / MYLIB_ADB_PATH 后解析必须返回 adb_not_found」，
+        // 无 adb 环境：显式断言「清空 PATH / DSWY_ADB_PATH 后解析必须返回 adb_not_found」，
         // 再按 SKIP 处理（env_guard 在本作用域结束时还原环境变量）。
         temp_dir tmp;
         env_guard path_env("PATH");
-        env_guard adb_env("MYLIB_ADB_PATH");
-        set_env("MYLIB_ADB_PATH", "");
+        env_guard adb_env("DSWY_ADB_PATH");
+        set_env("DSWY_ADB_PATH", "");
         set_env("PATH", to_utf8(tmp.path()));
         auto fallback = resolve_adb_path("");
         DEBUG_EXPECT_FALSE(fallback.ok());
@@ -2230,7 +2258,7 @@ DEBUG_TEST(adb_stream_backend, probe_skips_already_tested_codecs) {
 }
 
 DEBUG_TEST(adb_stream_backend, empty_help_retried_next_probe) {
-    // F4① 正向守门：`screenrecord --help` 输出全空时 help_parsed 不得置位，
+    // F4① 正向守门：screenrecord --help 输出全空时 help_parsed 不得置位，
     // 且下一次探测必须重试 --help（不能一次空输出把设备永久判成未知/不支持）。
     fake_adb_factory recorder;
     recorder.handler = [](const std::vector<std::string>& argv, int) {
@@ -3307,7 +3335,7 @@ std::string touch_join(const touch_command& command) {
     return text;
 }
 
-/// 拆分 pack_sendevent_batch 产生的 `sh -c` 脚本为单条 sendevent 命令行
+/// 拆分 pack_sendevent_batch 产生的 sh -c 脚本为单条 sendevent 命令行
 std::vector<std::string> touch_split_script(const touch_command& command) {
     std::vector<std::string> lines;
     if (command.size() < 3 || command[0] != "sh" || command[1] != "-c") {
@@ -4422,7 +4450,7 @@ DEBUG_TEST(adb_touch, retry_then_success) {
 }
 
 DEBUG_TEST(adb_touch, input_mode_forced_release) {
-    // input 模式：批执行器失败 → 发 `input motionevent UP` 抢救抬起
+    // input 模式：批执行器失败 → 发 input motionevent UP 抢救抬起
     touch_config config;
     config.max_retries = 0;
     config.move_merge_window_ms = 0;
@@ -4763,7 +4791,7 @@ DEBUG_TEST(adb_touch, public_api_auto_degrade_after_failures) {
 }
 
 // ----------------------------------------------------------------------------
-// T3-6 设备冒烟（门控：MYLIB_ADB_TEST_DEVICE + MYLIB_ADB_PATH）
+// T3-6 设备冒烟（门控：DSWY_ADB_TEST_DEVICE + DSWY_ADB_PATH）
 // 无设备时 SKIP，不阻塞离线门禁；默认只用模拟器 127.0.0.1:16480。
 // ----------------------------------------------------------------------------
 
@@ -4777,14 +4805,14 @@ bool is_real_device_serial(const std::string& serial) {
     return serial == k_real_device_serial;
 }
 
-/// MYLIB_ADB_TEST_REAL_DEVICE 开关值判定（纯函数，不读环境变量，供离线守门）
+/// DSWY_ADB_TEST_REAL_DEVICE 开关值判定（纯函数，不读环境变量，供离线守门）
 bool real_device_switch_value(const std::string& value) {
     return value == "1" || value == "true" || value == "TRUE" || value == "yes" || value == "YES";
 }
 
-/// MYLIB_ADB_TEST_REAL_DEVICE 是否显式开启（"1"/"true"/"yes"）
+/// DSWY_ADB_TEST_REAL_DEVICE 是否显式开启（"1"/"true"/"yes"）
 bool real_device_switch_enabled() {
-    return real_device_switch_value(get_env("MYLIB_ADB_TEST_REAL_DEVICE"));
+    return real_device_switch_value(get_env("DSWY_ADB_TEST_REAL_DEVICE"));
 }
 
 /// C15 真机白名单：只有纯视频推流套件允许在真机运行。
@@ -4806,7 +4834,7 @@ device_mode_decision decide_device_mode(const std::string& serial, bool real_swi
                                         std::string_view suite) {
     device_mode_decision decision;
     if (serial.empty()) {
-        decision.skip_reason = "未设置 MYLIB_ADB_TEST_DEVICE";
+        decision.skip_reason = "未设置 DSWY_ADB_TEST_DEVICE";
         return decision;
     }
     const bool real = is_real_device_serial(serial);
@@ -4817,7 +4845,7 @@ device_mode_decision decide_device_mode(const std::string& serial, bool real_swi
     }
     if (!real_switch_on) {
         decision.skip_reason = "真机 " + serial +
-                               " 未设置 MYLIB_ADB_TEST_REAL_DEVICE=1（C15：真机只允许视频推流）";
+                               " 未设置 DSWY_ADB_TEST_REAL_DEVICE=1（C15：真机只允许视频推流）";
         return decision;
     }
     if (!real_device_suite_allowed(suite)) {
@@ -4836,13 +4864,13 @@ struct device_context {
     std::string skip_reason;
     std::string device;
     std::string adb_path;
-    bool real_device = false;  ///< 是否真机（C15：需 MYLIB_ADB_TEST_REAL_DEVICE 才允许）
+    bool real_device = false;  ///< 是否真机（C15：需 DSWY_ADB_TEST_REAL_DEVICE 才允许）
     std::unique_ptr<detail::adb_transport> cli;
 };
 
 device_context open_test_device(const char* suite) {
     device_context context;
-    context.device = get_env("MYLIB_ADB_TEST_DEVICE");
+    context.device = get_env("DSWY_ADB_TEST_DEVICE");
     context.real_device = is_real_device_serial(context.device);
     // 启动时打印当前 serial 与模式（REAL/SIMULATOR），真机 SKIP 时也有据可查
     if (!context.device.empty()) {
@@ -4856,7 +4884,7 @@ device_context open_test_device(const char* suite) {
         context.skip_reason = decision.skip_reason;
         return context;
     }
-    auto resolved = resolve_adb_path(get_env("MYLIB_ADB_PATH"));
+    auto resolved = resolve_adb_path(get_env("DSWY_ADB_PATH"));
     if (!resolved.ok()) {
         context.skip_reason = "无 adb 可执行文件";
         return context;
@@ -4900,7 +4928,7 @@ DEBUG_TEST(adb_device_gate, real_device_whitelist) {
     const auto real_off = decide_device_mode(real, false, "adb_stream");
     DEBUG_EXPECT_FALSE(real_off.allowed);
     DEBUG_EXPECT_STREQ(real_off.mode, "REAL");
-    DEBUG_EXPECT_TRUE(real_off.skip_reason.find("MYLIB_ADB_TEST_REAL_DEVICE") != std::string::npos);
+    DEBUG_EXPECT_TRUE(real_off.skip_reason.find("DSWY_ADB_TEST_REAL_DEVICE") != std::string::npos);
 
     // 3) 真机 + 开关开：仅 adb_stream（视频推流/能力探测只读）放行
     const auto stream_on = decide_device_mode(real, true, "adb_stream");
@@ -4922,7 +4950,7 @@ DEBUG_TEST(adb_device_gate, real_device_whitelist) {
     const auto none = decide_device_mode("", true, "adb_stream");
     DEBUG_EXPECT_FALSE(none.allowed);
     DEBUG_EXPECT_STREQ(none.mode, "");
-    DEBUG_EXPECT_TRUE(none.skip_reason.find("MYLIB_ADB_TEST_DEVICE") != std::string::npos);
+    DEBUG_EXPECT_TRUE(none.skip_reason.find("DSWY_ADB_TEST_DEVICE") != std::string::npos);
 
     // 6) 开关值解析是纯函数（不读 env）
     DEBUG_EXPECT_TRUE(real_device_switch_value("1"));
@@ -5279,7 +5307,7 @@ DEBUG_TEST(adb_stream, device_png_cache_and_restart) {
 }
 
 // ----------------------------------------------------------------------------
-// T4-6 触控设备冒烟（门控：MYLIB_ADB_TEST_DEVICE + MYLIB_ADB_PATH）
+// T4-6 触控设备冒烟（门控：DSWY_ADB_TEST_DEVICE + DSWY_ADB_PATH）
 // 无设备时 SKIP，不阻塞离线门禁；默认只用模拟器 127.0.0.1:16480（C15）。
 // tap/swipe 全部使用**默认配置**（不调 ack_timeout_ms / batch_max_points），
 // 只做触控注入（探针内部会有一次屏幕中心试注入），不涉及 UI 树/文件/安装。
@@ -5288,9 +5316,9 @@ DEBUG_TEST(adb_stream, device_png_cache_and_restart) {
 
 namespace {
 
-/// 读 `dumpsys input` 的 TouchStates（判断设备侧是否还有按下的指针）
-/// @details 没有按下时输出 `TouchStates: <no displays touched>`；有按下时输出
-///          `TouchStatesByDisplay:` 段（逐 display 列出按下点），两种都要能读到。
+/// 读 dumpsys input 的 TouchStates（判断设备侧是否还有按下的指针）
+/// @details 没有按下时输出 TouchStates: <no displays touched>；有按下时输出
+///          TouchStatesByDisplay: 段（逐 display 列出按下点），两种都要能读到。
 std::string read_touch_states(const detail::adb_transport& cli, const std::string& adb_path,
                               const std::string& device, bool& ok) {
     ok = false;
@@ -5324,7 +5352,7 @@ std::string read_focused_window(const detail::adb_transport& cli, const std::str
     return text.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
 }
 
-/// 解析 `getevent -lt` 输出里的 ABS_MT_POSITION_X/Y 依次配对（十六进制值）
+/// 解析 getevent -lt 输出里的 ABS_MT_POSITION_X/Y 依次配对（十六进制值）
 std::vector<std::pair<int, int>> parse_mt_positions(const std::string& text) {
     std::vector<std::pair<int, int>> positions;
     int pending_x = 0;
@@ -5387,7 +5415,7 @@ std::vector<std::size_t> match_ordered_positions(
     return matched;
 }
 
-/// 在后台跑 `getevent -lt <node>`（请求数远大于实际事件，靠超时收尾），
+/// 在后台跑 getevent -lt <node>（请求数远大于实际事件，靠超时收尾），
 /// 注入后等它退出并把已到达的输出取回
 std::string capture_getevent(const detail::adb_transport& cli, const std::string& adb_path,
                              const std::string& device, const std::string& node, int timeout_ms,
@@ -5411,7 +5439,7 @@ std::string capture_getevent(const detail::adb_transport& cli, const std::string
     return captured;
 }
 
-/// 在后台跑 `getevent -c <count> -lt <node>`，注入后等它自然退出（退出时缓冲区会刷新）
+/// 在后台跑 getevent -c <count> -lt <node>，注入后等它自然退出（退出时缓冲区会刷新）
 
 } // namespace
 
@@ -5426,9 +5454,9 @@ DEBUG_TEST(adb_touch, device_touch_smoke) {
     const std::string& adb_path = context.adb_path;
     const detail::adb_transport& cli = *context.cli;
 
-    // touch_input::connect 按「显式 > MYLIB_ADB_PATH > PATH」解析 adb：显式指向测试用 adb
-    env_guard adb_env("MYLIB_ADB_PATH");
-    set_env("MYLIB_ADB_PATH", adb_path);
+    // touch_input::connect 按「显式 > DSWY_ADB_PATH > PATH」解析 adb：显式指向测试用 adb
+    env_guard adb_env("DSWY_ADB_PATH");
+    set_env("DSWY_ADB_PATH", adb_path);
     clear_touch_probe_cache(device);
 
     // 全默认配置：不调 ack_timeout_ms / batch_max_points，验证开箱可用
@@ -5767,7 +5795,7 @@ DEBUG_TEST(adb_touch, device_touch_smoke) {
 // ============================================================================
 // T5 UI 布局树（uiautomator dump → XML → 节点树）
 // 离线：自包含 XML 解析器 + 采集层（fake adb runner 注入）+ ui_inspector（fake 设备执行面）。
-// 设备：门控 MYLIB_ADB_TEST_DEVICE + MYLIB_ADB_PATH，只用模拟器 127.0.0.1:16480（C15）。
+// 设备：门控 DSWY_ADB_TEST_DEVICE + DSWY_ADB_PATH，只用模拟器 127.0.0.1:16480（C15）。
 // ----------------------------------------------------------------------------
 
 namespace {
@@ -6056,7 +6084,7 @@ DEBUG_TEST(adb_ui_xml, fixture_real_dump) {
 }
 
 DEBUG_TEST(adb_ui_xml, leading_trailing_noise_and_crlf) {
-    // 参考模拟器 `uiautomator dump /dev/tty` 会在 stdout 打这一行；CRLF 与末尾垃圾也要容忍
+    // 参考模拟器 uiautomator dump /dev/tty 会在 stdout 打这一行；CRLF 与末尾垃圾也要容忍
     std::string noisy = "UI hierchary dumped to: /dev/tty\r\n";
     noisy += "some log line before xml\r\n";
     noisy += "<hierarchy rotation=\"0\">\r\n";
@@ -6662,7 +6690,7 @@ DEBUG_TEST(adb_ui_inspector, empty_queries_rejected) {
 }
 
 // ----------------------------------------------------------------------------
-// T5-5 设备冒烟（门控：MYLIB_ADB_TEST_DEVICE + MYLIB_ADB_PATH；只用模拟器，C15）
+// T5-5 设备冒烟（门控：DSWY_ADB_TEST_DEVICE + DSWY_ADB_PATH；只用模拟器，C15）
 // 无设备/设备不可用时打印 SKIP 与证据，不假装成功。
 // ----------------------------------------------------------------------------
 
@@ -6686,8 +6714,8 @@ DEBUG_TEST(adb_ui, device_dump_smoke) {
         orientation_known = surface_orientation >= 0;
     }
 
-    env_guard adb_env("MYLIB_ADB_PATH");
-    set_env("MYLIB_ADB_PATH", adb_path);
+    env_guard adb_env("DSWY_ADB_PATH");
+    set_env("DSWY_ADB_PATH", adb_path);
 
     adb_config config;
     config.adb_path = adb_path;
@@ -6784,7 +6812,7 @@ DEBUG_TEST(adb_ui, device_dump_smoke) {
 // 离线用例全部走「测试程序自身充当 adb」的 fake adb（main 内的 fake_adb_main）：
 // 覆盖 devices -l 解析、argv 构造与转义、命令直传安全、raw 审计、auto_connect、
 // verify_device、push/pull/install 失败路径、惰性组件与 close/析构语义；
-// 设备冒烟（adb_facade.device_session_smoke）由 MYLIB_ADB_TEST_DEVICE + MYLIB_ADB_PATH 门控。
+// 设备冒烟（adb_facade.device_session_smoke）由 DSWY_ADB_TEST_DEVICE + DSWY_ADB_PATH 门控。
 // ============================================================================
 
 namespace {
@@ -6995,7 +7023,7 @@ void expect_argv(const std::vector<std::string>& actual, const std::vector<std::
     }
 }
 
-/// fake adb 环境（测试程序自身充当 adb 可执行文件，行为由 MYLIB_ADB_FAKE_* 环境变量控制）
+/// fake adb 环境（测试程序自身充当 adb 可执行文件，行为由 DSWY_ADB_FAKE_* 环境变量控制）
 struct fake_adb_env {
     scoped_env env;
 
@@ -7003,18 +7031,18 @@ struct fake_adb_env {
 
     /// 所有 fake 开关回到「无设备/state=device/无失败」的默认值
     void reset() {
-        env.set("MYLIB_ADB_FAKE_DEVICES", "");
-        env.set("MYLIB_ADB_FAKE_DEVICES_FAIL", "");
-        env.set("MYLIB_ADB_FAKE_STATE", "device");
-        env.set("MYLIB_ADB_FAKE_STATE_FAIL", "");
-        env.set("MYLIB_ADB_FAKE_CONNECT_MARKER", "");
-        env.set("MYLIB_ADB_FAKE_CONNECT_FAIL", "");
-        env.set("MYLIB_ADB_FAKE_PUSH_FAIL", "");
-        env.set("MYLIB_ADB_FAKE_PULL_FAIL", "");
-        env.set("MYLIB_ADB_FAKE_PULL_WRITE", "");
-        env.set("MYLIB_ADB_FAKE_INSTALL_FAIL", "");
-        env.set("MYLIB_ADB_FAKE_SHELL_PID", "");
-        env.set("MYLIB_ADB_FAKE_ARGV_DUMP", "");
+        env.set("DSWY_ADB_FAKE_DEVICES", "");
+        env.set("DSWY_ADB_FAKE_DEVICES_FAIL", "");
+        env.set("DSWY_ADB_FAKE_STATE", "device");
+        env.set("DSWY_ADB_FAKE_STATE_FAIL", "");
+        env.set("DSWY_ADB_FAKE_CONNECT_MARKER", "");
+        env.set("DSWY_ADB_FAKE_CONNECT_FAIL", "");
+        env.set("DSWY_ADB_FAKE_PUSH_FAIL", "");
+        env.set("DSWY_ADB_FAKE_PULL_FAIL", "");
+        env.set("DSWY_ADB_FAKE_PULL_WRITE", "");
+        env.set("DSWY_ADB_FAKE_INSTALL_FAIL", "");
+        env.set("DSWY_ADB_FAKE_SHELL_PID", "");
+        env.set("DSWY_ADB_FAKE_ARGV_DUMP", "");
     }
 
     /// fake adb 可执行文件路径（测试程序自身）
@@ -7022,7 +7050,7 @@ struct fake_adb_env {
 
     /// 让 devices -l 返回一条在线设备
     void online_device(const std::string& serial) {
-        env.set("MYLIB_ADB_FAKE_DEVICES",
+        env.set("DSWY_ADB_FAKE_DEVICES",
                 serial + "        device product:fake_product model:FakeModel device:fake_device "
                          "transport_id:9\n");
     }
@@ -7044,7 +7072,7 @@ std::shared_ptr<adb_session> make_fake_session(const std::string& serial = "127.
     return std::make_shared<adb_session>(options);
 }
 
-/// F1（C8）：`adb_session::touch()` 创建的触控必须继承会话已解析的 adb 路径。
+/// F1（C8）：adb_session::touch() 创建的触控必须继承会话已解析的 adb 路径。
 /// 用假触控后端（桩）记录工厂收到的 adb_config，不要求真设备。
 DEBUG_TEST(adb_facade, session_touch_inherits_adb_path) {
     fake_adb_env fixture;
@@ -7070,7 +7098,7 @@ DEBUG_TEST(adb_facade, session_touch_inherits_adb_path) {
         DEBUG_ASSERT_TRUE(connected.ok());
 
         // 会话 bind 时解析出的 adb 路径（fake adb = 本测试程序）被触控继承；
-        // 本用例未设置 MYLIB_ADB_PATH，因此这也是「显式路径优先」的实证。
+        // 本用例未设置 DSWY_ADB_PATH，因此这也是「显式路径优先」的实证。
         DEBUG_EXPECT_STREQ(inherited_path.c_str(), g_self_exe.c_str());
         DEBUG_EXPECT_STREQ(inherited_serial.c_str(), "127.0.0.1:16480");
         touch.value()->stop();
@@ -7301,8 +7329,8 @@ DEBUG_TEST(adb_facade, acp_local_path_argv_is_utf8) {
     // 2) 门面 + 子进程全链路：fake adb 记录 CreateProcessW 收到的命令行。
     //    修复前 argv 是 GBK 原始字节 → process_pipe 按 UTF-8 解释 → adb 收到 U+FFFD。
     const std::string dump = to_utf8(tmp.path() / "argv_dump.txt");
-    fixture.env.set("MYLIB_ADB_FAKE_ARGV_DUMP", dump);
-    fixture.env.set("MYLIB_ADB_FAKE_PULL_WRITE", "1");
+    fixture.env.set("DSWY_ADB_FAKE_ARGV_DUMP", dump);
+    fixture.env.set("DSWY_ADB_FAKE_PULL_WRITE", "1");
 
     auto session = make_fake_session();
     DEBUG_ASSERT_TRUE(session->bind().ok());
@@ -7465,7 +7493,7 @@ DEBUG_TEST(adb_facade, shell_exec_via_fake_adb) {
     DEBUG_ASSERT_TRUE(sdk.ok());
     DEBUG_EXPECT_STREQ(sdk.value().c_str(), "'getprop' 'ro.build.version.sdk'\n");
 
-    // exec-in：设备命令 `head -c N` 消费完 N 字节后退出（ProcessPipe 无 stdin 半关闭）
+    // exec-in：设备命令 head -c N 消费完 N 字节后退出（ProcessPipe 无 stdin 半关闭）
     std::string payload;
     payload.push_back('A');
     payload.push_back('\r');
@@ -7538,7 +7566,7 @@ DEBUG_TEST(adb_facade, auto_connect_and_verify) {
         fake_adb_env fixture;
         temp_dir tmp;
         const std::string marker = to_utf8(tmp.path() / "connect.marker");
-        fixture.env.set("MYLIB_ADB_FAKE_CONNECT_MARKER", marker);
+        fixture.env.set("DSWY_ADB_FAKE_CONNECT_MARKER", marker);
 
         auto session = make_fake_session("127.0.0.1:16480", /*allow_raw=*/false,
                                          /*auto_connect=*/true, /*verify=*/true);
@@ -7552,7 +7580,7 @@ DEBUG_TEST(adb_facade, auto_connect_and_verify) {
     // 2) verify_device：get-state 返回 offline / unauthorized → 专门错误码
     {
         fake_adb_env fixture;
-        fixture.env.set("MYLIB_ADB_FAKE_STATE", "offline");
+        fixture.env.set("DSWY_ADB_FAKE_STATE", "offline");
         session_options options;
         options.adb_path = g_self_exe;
         options.serial = "127.0.0.1:16480";
@@ -7569,7 +7597,7 @@ DEBUG_TEST(adb_facade, auto_connect_and_verify) {
     }
     {
         fake_adb_env fixture;
-        fixture.env.set("MYLIB_ADB_FAKE_STATE", "unauthorized");
+        fixture.env.set("DSWY_ADB_FAKE_STATE", "unauthorized");
         session_options options;
         options.adb_path = g_self_exe;
         options.serial = "127.0.0.1:16480";
@@ -7585,7 +7613,7 @@ DEBUG_TEST(adb_facade, auto_connect_and_verify) {
     // 3) get-state 命令失败（device not found）→ 明确错误码 + stderr 摘要
     {
         fake_adb_env fixture;
-        fixture.env.set("MYLIB_ADB_FAKE_STATE_FAIL", "1");
+        fixture.env.set("DSWY_ADB_FAKE_STATE_FAIL", "1");
         session_options options;
         options.adb_path = g_self_exe;
         options.serial = "127.0.0.1:16480";
@@ -7602,7 +7630,7 @@ DEBUG_TEST(adb_facade, auto_connect_and_verify) {
     // 4) verify_device = false：跳过 get-state（即使 fake 报失败也能 ready）
     {
         fake_adb_env fixture;
-        fixture.env.set("MYLIB_ADB_FAKE_STATE_FAIL", "1");
+        fixture.env.set("DSWY_ADB_FAKE_STATE_FAIL", "1");
         auto session = make_fake_session("127.0.0.1:16480", false, false, /*verify=*/false);
         auto bound = session->bind();
         DEBUG_EXPECT_TRUE(bound.ok());
@@ -7668,7 +7696,7 @@ DEBUG_TEST(adb_facade, transfer_and_install_paths) {
 #endif
 
     // push 失败：stderr 摘要进 message（nonzero_exit）
-    fixture.env.set("MYLIB_ADB_FAKE_PUSH_FAIL", "1");
+    fixture.env.set("DSWY_ADB_FAKE_PUSH_FAIL", "1");
     auto failed_push = session->push(local_utf8, "/data/local/tmp/mylib_t6_push.txt");
     DEBUG_EXPECT_FALSE(failed_push.ok());
     if (!failed_push.ok()) {
@@ -7676,10 +7704,10 @@ DEBUG_TEST(adb_facade, transfer_and_install_paths) {
         DEBUG_EXPECT_TRUE(failed_push.message().find("No such file") != std::string::npos);
         DEBUG_EXPECT_TRUE(failed_push.message().find("push") != std::string::npos);
     }
-    fixture.env.set("MYLIB_ADB_FAKE_PUSH_FAIL", "");
+    fixture.env.set("DSWY_ADB_FAKE_PUSH_FAIL", "");
 
     // pull：本地父目录不存在时自动创建（fake adb 会写回目标文件）
-    fixture.env.set("MYLIB_ADB_FAKE_PULL_WRITE", "1");
+    fixture.env.set("DSWY_ADB_FAKE_PULL_WRITE", "1");
     const auto pulled_path = tmp.path() / "pulled" / "nested" / "pulled.txt";
     auto pulled = session->pull("/data/local/tmp/mylib_t6_push.txt", to_utf8(pulled_path));
     DEBUG_EXPECT_TRUE(pulled.ok());
@@ -7689,8 +7717,8 @@ DEBUG_TEST(adb_facade, transfer_and_install_paths) {
                        "pulled:/data/local/tmp/mylib_t6_push.txt");
 
     // pull 失败：远端不存在 → nonzero_exit + stderr 摘要
-    fixture.env.set("MYLIB_ADB_FAKE_PULL_WRITE", "");
-    fixture.env.set("MYLIB_ADB_FAKE_PULL_FAIL", "1");
+    fixture.env.set("DSWY_ADB_FAKE_PULL_WRITE", "");
+    fixture.env.set("DSWY_ADB_FAKE_PULL_FAIL", "1");
     auto failed_pull = session->pull("/data/local/tmp/missing.txt",
                                      to_utf8(tmp.path() / "pull-fail.txt"));
     DEBUG_EXPECT_FALSE(failed_pull.ok());
@@ -7721,7 +7749,7 @@ DEBUG_TEST(adb_facade, transfer_and_install_paths) {
 
     // install 失败：stderr 摘要进 message
     const auto apk = tmp.make_file("fake.apk", "not-a-real-apk");
-    fixture.env.set("MYLIB_ADB_FAKE_INSTALL_FAIL", "1");
+    fixture.env.set("DSWY_ADB_FAKE_INSTALL_FAIL", "1");
     auto failed_install = session->install(to_utf8(apk));
     DEBUG_EXPECT_FALSE(failed_install.ok());
     if (!failed_install.ok()) {
@@ -7730,7 +7758,7 @@ DEBUG_TEST(adb_facade, transfer_and_install_paths) {
     }
 
     // install 成功（fake adb 打印 Success）
-    fixture.env.set("MYLIB_ADB_FAKE_INSTALL_FAIL", "");
+    fixture.env.set("DSWY_ADB_FAKE_INSTALL_FAIL", "");
     auto installed = session->install(to_utf8(apk));
     DEBUG_EXPECT_TRUE(installed.ok());
     DEBUG_EXPECT_EQ(session->stats().installs, 1u);
@@ -7749,7 +7777,7 @@ DEBUG_TEST(adb_facade, lazy_components_and_destructor) {
     fake_adb_env fixture;
     temp_dir tmp;
     const std::string pid_path = to_utf8(tmp.path() / "shell.pid");
-    fixture.env.set("MYLIB_ADB_FAKE_SHELL_PID", pid_path);
+    fixture.env.set("DSWY_ADB_FAKE_SHELL_PID", pid_path);
 
     auto session = make_fake_session();
     DEBUG_ASSERT_TRUE(session->bind().ok());
@@ -7821,14 +7849,14 @@ DEBUG_TEST(adb_facade, client_devices_connect_version) {
     }
 
     // list_devices 失败：adb 非零退出 → nonzero_exit + stderr 摘要
-    fixture.env.set("MYLIB_ADB_FAKE_DEVICES_FAIL", "1");
+    fixture.env.set("DSWY_ADB_FAKE_DEVICES_FAIL", "1");
     auto failed = adb_client::list_devices(g_self_exe);
     DEBUG_EXPECT_FALSE(failed.ok());
     if (!failed.ok()) {
         DEBUG_EXPECT_EQ(failed.error(), adb_error::nonzero_exit);
         DEBUG_EXPECT_TRUE(failed.message().find("no devices") != std::string::npos);
     }
-    fixture.env.set("MYLIB_ADB_FAKE_DEVICES_FAIL", "");
+    fixture.env.set("DSWY_ADB_FAKE_DEVICES_FAIL", "");
 
     // 路径非法 → adb_path_invalid；未找到 → adb_not_found
     auto bad_path = adb_client::list_devices(to_utf8(std::filesystem::temp_directory_path() /
@@ -7839,9 +7867,9 @@ DEBUG_TEST(adb_facade, client_devices_connect_version) {
     }
     {
         temp_dir empty_dir;
-        env_guard adb_env("MYLIB_ADB_PATH");
+        env_guard adb_env("DSWY_ADB_PATH");
         env_guard path_env("PATH");
-        set_env("MYLIB_ADB_PATH", "");
+        set_env("DSWY_ADB_PATH", "");
         set_env("PATH", to_utf8(empty_dir.path()));
         auto not_found = adb_client::list_devices("");
         DEBUG_EXPECT_FALSE(not_found.ok());
@@ -7869,8 +7897,8 @@ DEBUG_TEST(adb_facade, client_devices_connect_version) {
     // connect / disconnect（fake adb 记录 connect 目标）
     temp_dir tmp;
     const std::string marker = to_utf8(tmp.path() / "connect.marker");
-    fixture.env.set("MYLIB_ADB_FAKE_CONNECT_MARKER", marker);
-    fixture.env.set("MYLIB_ADB_FAKE_DEVICES", "");  // 初始不在线，但 connect 本身成功
+    fixture.env.set("DSWY_ADB_FAKE_CONNECT_MARKER", marker);
+    fixture.env.set("DSWY_ADB_FAKE_DEVICES", "");  // 初始不在线，但 connect 本身成功
     auto connected = client.connect("127.0.0.1:16480");
     DEBUG_EXPECT_TRUE(connected.ok());
     DEBUG_EXPECT_TRUE(read_all_bytes(marker).find("127.0.0.1:16480") != std::string::npos);
@@ -7880,13 +7908,13 @@ DEBUG_TEST(adb_facade, client_devices_connect_version) {
     DEBUG_EXPECT_TRUE(disconnect_all.ok());
 
     // connect 失败：output 明确报 failed to connect → device_not_found
-    fixture.env.set("MYLIB_ADB_FAKE_CONNECT_FAIL", "1");
+    fixture.env.set("DSWY_ADB_FAKE_CONNECT_FAIL", "1");
     auto connect_failed = client.connect("127.0.0.1:16480");
     DEBUG_EXPECT_FALSE(connect_failed.ok());
     if (!connect_failed.ok()) {
         DEBUG_EXPECT_EQ(connect_failed.error(), adb_error::device_not_found);
     }
-    fixture.env.set("MYLIB_ADB_FAKE_CONNECT_FAIL", "");
+    fixture.env.set("DSWY_ADB_FAKE_CONNECT_FAIL", "");
 
     // connect 参数非法：serial_invalid（在进入 adb 之前拒绝）
     auto bad_host = client.connect("127.0.0.1:16480;id");
@@ -7948,7 +7976,7 @@ DEBUG_TEST(adb_facade, error_enum_completeness) {
 }
 
 // ----------------------------------------------------------------------------
-// T6 设备冒烟（门控：MYLIB_ADB_TEST_DEVICE + MYLIB_ADB_PATH；只用模拟器，C15）
+// T6 设备冒烟（门控：DSWY_ADB_TEST_DEVICE + DSWY_ADB_PATH；只用模拟器，C15）
 // ----------------------------------------------------------------------------
 
 DEBUG_TEST(adb_facade, device_session_smoke) {
@@ -8115,7 +8143,7 @@ DEBUG_TEST(adb_facade, device_session_smoke) {
 namespace {
 
 /// 从持久 shell 夹具收到的命令行中提取 ack 哨兵：
-/// 真实设备 shell 执行行尾的 `echo <token>$?`，夹具按同样语义回显 token + 退出码。
+/// 真实设备 shell 执行行尾的 echo <token>$?，夹具按同样语义回显 token + 退出码。
 std::string extract_ack_token(const std::string& line) {
     const std::string marker = "; echo ";
     const std::size_t pos = line.rfind(marker);
@@ -8149,10 +8177,10 @@ std::string raw_env_value(const char* name) {
  * @brief fake adb 侧记录 CreateProcessW 实际收到的完整命令行（宽字符 → UTF-8）
  * @details 用途（T10/P2）：断言库交给 adb 的 argv 已是 UTF-8。取 GetCommandLineW 而非
  *          CRT argv（后者会按 ACP 转回窄字符，掩盖「UTF-8 是否传对」这一事实）。
- *          输出文件由 MYLIB_ADB_FAKE_ARGV_DUMP 指定（测试临时目录，ASCII 路径）。
+ *          输出文件由 DSWY_ADB_FAKE_ARGV_DUMP 指定（测试临时目录，ASCII 路径）。
  */
 void dump_fake_command_line(const char* tag) {
-    const std::string path = raw_env_value("MYLIB_ADB_FAKE_ARGV_DUMP");
+    const std::string path = raw_env_value("DSWY_ADB_FAKE_ARGV_DUMP");
     if (path.empty()) {
         return;
     }
@@ -8186,14 +8214,14 @@ void dump_fake_command_line(const char*) {}
 
 /**
  * @brief 持久 shell 循环（--fake-shell / --fake-shell-noisy / fake adb 的 shell 命令共用）
- * @details 协议：命令行为 `{ <cmd>; } 2>/dev/null; echo <token>$?`，夹具回显命令输出后
- *          单独一行输出 `<token><status>`（整行 == token + 数字才算 ack）。
+ * @details 协议：命令行为 { <cmd>; } 2>/dev/null; echo <token>$?，夹具回显命令输出后
+ *          单独一行输出 <token><status>（整行 == token + 数字才算 ack）。
  *          - 命令里含 __EMIT_FAIL__ 时状态为 1（验证失败命令不再被当成成功）；
  *          - noisy 额外注入「行内相似 token」与「PTY 回显整行命令」两类干扰。
- *          可选：MYLIB_ADB_FAKE_SHELL_PID 指向的文件写入本进程 pid（门面析构清理用例）。
+ *          可选：DSWY_ADB_FAKE_SHELL_PID 指向的文件写入本进程 pid（门面析构清理用例）。
  */
 int run_fake_shell_loop(bool noisy) {
-    const std::string pid_path = raw_env_value("MYLIB_ADB_FAKE_SHELL_PID");
+    const std::string pid_path = raw_env_value("DSWY_ADB_FAKE_SHELL_PID");
     if (!pid_path.empty()) {
         std::ofstream pid_file(pid_path, std::ios::trunc);
         if (pid_file) {
@@ -8257,10 +8285,10 @@ bool is_fake_adb_invocation(int argc, char** argv) {
 /**
  * @brief fake adb：把测试程序自身当作 adb 可执行文件，离线跑通门面全链路
  * @details 行为由环境变量控制（见 tests 里的 fake_adb_env）：
- *          - devices：表头 + MYLIB_ADB_FAKE_DEVICES + connect 标记文件里的设备行；
- *          - get-state：MYLIB_ADB_FAKE_STATE（默认 device），MYLIB_ADB_FAKE_STATE_FAIL 模拟失败；
- *          - connect：输出 connected to，并把目标追加到 MYLIB_ADB_FAKE_CONNECT_MARKER；
- *          - push/pull/install：成功/失败文本与退出码由 MYLIB_ADB_FAKE_*_FAIL 控制；
+ *          - devices：表头 + DSWY_ADB_FAKE_DEVICES + connect 标记文件里的设备行；
+ *          - get-state：DSWY_ADB_FAKE_STATE（默认 device），DSWY_ADB_FAKE_STATE_FAIL 模拟失败；
+ *          - connect：输出 connected to，并把目标追加到 DSWY_ADB_FAKE_CONNECT_MARKER；
+ *          - push/pull/install：成功/失败文本与退出码由 DSWY_ADB_FAKE_*_FAIL 控制；
  *          - shell（带 -T）：持久 shell 循环；shell 无 -T：一次性 raw，原样回显命令；
  *          - exec-out：原样回显设备侧命令（断言转义结果）；exec-in：读取 N 字节并回显。
  */
@@ -8284,16 +8312,16 @@ int fake_adb_main(int argc, char** argv) {
     const auto flag_enabled = [](const char* name) { return raw_env_value(name) == "1"; };
 
     if (command == "devices") {
-        if (flag_enabled("MYLIB_ADB_FAKE_DEVICES_FAIL")) {
+        if (flag_enabled("DSWY_ADB_FAKE_DEVICES_FAIL")) {
             std::cerr << "error: no devices/emulators found\n";
             return 1;
         }
         std::cout << "List of devices attached\n";
-        const std::string devices = raw_env_value("MYLIB_ADB_FAKE_DEVICES");
+        const std::string devices = raw_env_value("DSWY_ADB_FAKE_DEVICES");
         if (!devices.empty()) {
             std::cout << devices;
         }
-        const std::string marker = raw_env_value("MYLIB_ADB_FAKE_CONNECT_MARKER");
+        const std::string marker = raw_env_value("DSWY_ADB_FAKE_CONNECT_MARKER");
         if (!marker.empty()) {
             std::ifstream marker_file(marker);
             std::string line;
@@ -8316,11 +8344,11 @@ int fake_adb_main(int argc, char** argv) {
     }
     if (command == "connect") {
         const std::string host = rest.empty() ? std::string() : rest.front();
-        if (flag_enabled("MYLIB_ADB_FAKE_CONNECT_FAIL")) {
+        if (flag_enabled("DSWY_ADB_FAKE_CONNECT_FAIL")) {
             std::cerr << "failed to connect to '" << host << "': Connection refused\n";
             return 0;  // 真实 adb 在部分版本上失败仍返回 0，靠输出文本判定
         }
-        const std::string marker = raw_env_value("MYLIB_ADB_FAKE_CONNECT_MARKER");
+        const std::string marker = raw_env_value("DSWY_ADB_FAKE_CONNECT_MARKER");
         if (!marker.empty() && !host.empty()) {
             std::ofstream marker_file(marker, std::ios::app | std::ios::binary);
             marker_file << host << "\n";
@@ -8336,18 +8364,18 @@ int fake_adb_main(int argc, char** argv) {
         return 0;
     }
     if (command == "get-state") {
-        if (flag_enabled("MYLIB_ADB_FAKE_STATE_FAIL")) {
+        if (flag_enabled("DSWY_ADB_FAKE_STATE_FAIL")) {
             std::cerr << "error: device '" << serial << "' not found\n";
             return 1;
         }
-        const std::string state = raw_env_value("MYLIB_ADB_FAKE_STATE");
+        const std::string state = raw_env_value("DSWY_ADB_FAKE_STATE");
         std::cout << (state.empty() ? "device" : state) << "\n";
         std::cout.flush();
         return 0;
     }
     if (command == "push") {
         dump_fake_command_line("push");
-        if (flag_enabled("MYLIB_ADB_FAKE_PUSH_FAIL")) {
+        if (flag_enabled("DSWY_ADB_FAKE_PUSH_FAIL")) {
             std::cerr << "adb: error: failed to copy '" << (rest.size() > 0 ? rest[0] : "?")
                       << "' to '" << (rest.size() > 1 ? rest[1] : "?")
                       << "': remote No such file or directory\n";
@@ -8359,12 +8387,12 @@ int fake_adb_main(int argc, char** argv) {
     }
     if (command == "pull") {
         dump_fake_command_line("pull");
-        if (flag_enabled("MYLIB_ADB_FAKE_PULL_FAIL")) {
+        if (flag_enabled("DSWY_ADB_FAKE_PULL_FAIL")) {
             std::cerr << "adb: error: failed to stat remote object '"
                       << (rest.size() > 0 ? rest[0] : "?") << "': No such file or directory\n";
             return 1;
         }
-        if (flag_enabled("MYLIB_ADB_FAKE_PULL_WRITE") && rest.size() >= 2) {
+        if (flag_enabled("DSWY_ADB_FAKE_PULL_WRITE") && rest.size() >= 2) {
             std::ofstream local_file(rest[1], std::ios::binary | std::ios::trunc);
             local_file << "pulled:" << rest[0];
         }
@@ -8374,7 +8402,7 @@ int fake_adb_main(int argc, char** argv) {
     }
     if (command == "install") {
         dump_fake_command_line("install");
-        if (flag_enabled("MYLIB_ADB_FAKE_INSTALL_FAIL")) {
+        if (flag_enabled("DSWY_ADB_FAKE_INSTALL_FAIL")) {
             std::cerr << "adb: failed to install " << (rest.empty() ? "?" : rest.back())
                       << ": Failure [INSTALL_FAILED_INVALID_APK]\n";
             return 1;
@@ -8405,7 +8433,7 @@ int fake_adb_main(int argc, char** argv) {
         return 0;
     }
     if (command == "exec-in") {
-        // 设备侧命令 `head -c N` 的 N 从最后一个 token 解析（去单引号后全数字）
+        // 设备侧命令 head -c N 的 N 从最后一个 token 解析（去单引号后全数字）
         unsigned long long count = 0;
         bool has_count = false;
         if (!rest.empty()) {

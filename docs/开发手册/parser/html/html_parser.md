@@ -42,7 +42,7 @@ html_parser.h
 └── "../parser_error.hpp"    → include/parser/parser_error.hpp
 ```
 
-实现文件额外引入 `message/print.hpp`、`<algorithm>`、`<fstream>`、`<sstream>`。实现编译进 `mylib_parser` 目标。
+实现文件额外引入 `message/print.hpp`、`<algorithm>`、`<fstream>`、`<sstream>`。实现编译进 `dswy_parser` 目标。
 
 ## 3. 类型定义
 

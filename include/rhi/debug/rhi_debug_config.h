@@ -20,7 +20,7 @@
 // hazard_heavythen_trace.cpp 在 E0/E1 两态都编不过（C2065 verbose、C3861 RHI_TRACE）。
 //
 // ── 依赖边界（C1）────────────────────────────────────────────────────────
-// 只允许：标准库 + ../../message/print.hpp + 中立头 ../../mylib/debug_profile.h
+// 只允许：标准库 + ../../message/print.hpp + 中立头 ../../debug/debug_config.hpp
 // + 零依赖的纯头 ../../debug/env.hpp（T3 统一 env 解析，仅开启态包含）。
 // 不含任何 AI/ 头，RHI_DEBUG_ENABLE 也不由 AI 头派生：它取自中立头里的
 // MYLIB_DEBUG_PROFILE，而那里只有预处理器逻辑。
@@ -60,7 +60,7 @@
 // ════════════════════════════════════════════════════════════════════════════
 // 主开关：RHI_DEBUG_ENABLE
 // ════════════════════════════════════════════════════════════════════════════
-// 无条件派生自中立头（include/mylib/debug_profile.h）的 MYLIB_DEBUG_PROFILE
+// 无条件派生自中立头（include/debug/debug_config.hpp）的 MYLIB_DEBUG_PROFILE
 // —— 那个头又派生自 MYLIB_V3_PROFILE（缺省 _DEBUG ? 1 : 0；全局置 1 走统一
 // cmake 入口 cmake/Variables.cmake 的 MYLIB_DEBUG_LAYER）。所以「打开 AI 调试层」
 // 与「打开 rhi 追踪」是同一个开关，一处生效，且没有 rhi→AI 依赖。
@@ -70,7 +70,7 @@
 // ODR 混态）。现在外部一旦定义本宏（命令行 -D 或上层头私带）直接编译期 #error，
 // 提示改走统一 cmake 入口；派生链 RHI_DEBUG_ENABLE == MYLIB_DEBUG_PROFILE ==
 // MYLIB_V3_PROFILE 严格成立，是结构性保证而非约定。
-#include "../../mylib/debug_profile.h"
+#include "../../debug/debug_config.hpp"
 
 #ifdef RHI_DEBUG_ENABLE
 #  error "RHI_DEBUG_ENABLE 禁止外部覆盖：请走统一 cmake 入口 -DMYLIB_DEBUG_LAYER=ON（cmake/Variables.cmake）；派生链 RHI_DEBUG_ENABLE == MYLIB_DEBUG_PROFILE == MYLIB_V3_PROFILE 必须严格相等"

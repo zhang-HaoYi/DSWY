@@ -63,15 +63,15 @@ struct HttpResponse {
     bool ok() const noexcept;        // 2xx 视为成功
 };
 
-class MYLIB_API HttpTransport {      // 传输层抽象（可注入、可 mock）
+class DSWY_API HttpTransport {      // 传输层抽象（可注入、可 mock）
     virtual llama_result<HttpResponse> send(const HttpRequest& request) = 0;
 };
-MYLIB_API std::shared_ptr<HttpTransport> make_socket_transport();
+DSWY_API std::shared_ptr<HttpTransport> make_socket_transport();
 ```
 
 - 传输层失败用 LlamaError 表达（connection_failed / request_failed / timeout / invalid_argument / parse_error）；HTTP 状态码不是传输错误。
 - 默认传输 `make_socket_transport()`：内置最小 HTTP/1.1 客户端（detail/socket_transport），每请求独立建连、发完即关（Connection: close），无外部依赖（不依赖 httplib、不依赖 network 模块）；响应支持 Content-Length 与 chunked 两种收齐判定。
-- 请求序列化 / 响应解析 / 顶层 JSON 字段提取在 `detail/http_codec` 与 `detail/json_field`（不导出 MYLIB_API，公共头不得包含）。
+- 请求序列化 / 响应解析 / 顶层 JSON 字段提取在 `detail/http_codec` 与 `detail/json_field`（不导出 DSWY_API，公共头不得包含）。
 
 ## 4 完整示例
 

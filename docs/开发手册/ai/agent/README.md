@@ -105,7 +105,7 @@ int main() {
 预期输出：包含 [system]、[history]（user: 你好）、[tools]（read_file 与 write_file）、[subagents]（restricted_writer 与 data_only_summarizer）四段的确定性文本；默认配置的工具与子代理均已注册，无 [omitted] 段。
 ## 5 构建与依赖
 
-CMake 目标 mylib_ai_agent（STATIC），DEPENDS 仅 parser、runtime、message、file。已登记到根 CMakeLists.txt 伞状目标、cmake/InstallRules.cmake、src/AI/CMakeLists.txt、tests/ai/CMakeLists.txt 与 include/mylib_modules.h（register_ai_agent_module）。
+CMake 目标 mylib_ai_agent（STATIC），DEPENDS 仅 parser、runtime、message、file。已登记到根 CMakeLists.txt 伞状目标、cmake/InstallRules.cmake、src/AI/CMakeLists.txt、tests/ai/CMakeLists.txt （原 include/mylib_modules.h 静态登记已于二期删除）。
 
 构建与测试步骤见根 README.md：配置、构建 mylib_ai_agent 与 test_ai_agent，再用 CTest 过滤 ^test_ai_agent_ 运行六个用例；test_ai_agent_config 的 POST_BUILD 规则把 res/AI/agent/default_agent.json 复制到测试工作目录 res/AI/agent/ 下。
 ## 6 验收测试清单

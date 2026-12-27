@@ -5,6 +5,11 @@
 ///
 /// 将 HTML 文本解析为 DOM 树，支持自定义标签、属性解析、嵌套结构。
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <string>
 #include <string_view>
 #include <memory>
@@ -13,17 +18,29 @@
 #include "dom_node.h"
 #include "../parser_error.hpp"
 
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 namespace parser::html {
 
 // HTML 解析选项结构体
-struct html_parse_options {
+struct DSWY_API html_parse_options {
     bool tolerant = true; // 是否以宽容模式解析
     bool strip_comments = false; // 是否去除注释
     bool lower_tag_names = true; // 是否将标签名转换为小写
 };
 
 // HTML 解析器类
-class html_parser {
+class DSWY_API html_parser {
 public:
     using dom_ptr = std::shared_ptr<dom_node>; // DOM 节点指针类型
 

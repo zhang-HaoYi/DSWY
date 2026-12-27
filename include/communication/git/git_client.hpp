@@ -34,8 +34,23 @@
  */
 
 #pragma once
-
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
 #include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
+
 #include "git_error.hpp"
 #include "git_types.hpp"
 
@@ -50,9 +65,9 @@ class CommandRunner;
 
 /**
  * @brief git 客户端（PIMPL，不可拷贝、可移动）
- * @details git 路径解析优先级：GitConfig::git_path > MYLIB_GIT_PATH > PATH。
+ * @details git 路径解析优先级：GitConfig::git_path > DSWY_GIT_PATH > PATH。
  */
-class MYLIB_API GitClient {
+class DSWY_API GitClient {
 public:
     /**
      * @brief 构造客户端

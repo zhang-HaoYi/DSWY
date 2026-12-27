@@ -36,10 +36,10 @@
 ## 4. API 参考
 
 ```cpp
-MYLIB_API std::filesystem::path get_python_path();
-MYLIB_API bool check_python();
-MYLIB_API python_result<void> set_python(std::filesystem::path python_path);
-MYLIB_API std::string python_run(std::filesystem::path py_path);
+DSWY_API std::filesystem::path get_python_path();
+DSWY_API bool check_python();
+DSWY_API python_result<void> set_python(std::filesystem::path python_path);
+DSWY_API std::string python_run(std::filesystem::path py_path);
 ```
 
 | API | 返回 | 行为（与实现一致） |

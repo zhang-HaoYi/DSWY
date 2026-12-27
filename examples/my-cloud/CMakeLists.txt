@@ -28,22 +28,22 @@ set(SERVER_SOURCES
 # 客户端可执行文件
 add_executable(my-cloud ${CLIENT_SOURCES})
 target_link_libraries(my-cloud PRIVATE
-    mylib_ui_core
-    mylib_message
-    mylib_file
-    mylib_network
-    mylib_config
-    mylib_id
+    dswy_ui_core
+    dswy_message
+    dswy_file
+    dswy_network
+    dswy_config
+    dswy_id
 )
 
 if(SDL2_FOUND OR TARGET SDL2::SDL2)
     target_link_libraries(my-cloud PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_sdl2>
     )
     target_compile_definitions(my-cloud PRIVATE MYLIB_UI_SDL2_ENABLED)
-elseif(TARGET mylib_ui_rhi)
+elseif(TARGET dswy_ui_rhi)
     target_link_libraries(my-cloud PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,dswy_ui_rhi>
     )
     target_compile_definitions(my-cloud PRIVATE MYLIB_UI_RHI_ENABLED)
 endif()
@@ -51,13 +51,13 @@ endif()
 # 服务器可执行文件
 add_executable(my-cloud-server ${SERVER_SOURCES})
 target_link_libraries(my-cloud-server PRIVATE
-    mylib_network
-    mylib_file
-    mylib_message
-    mylib_config
-    mylib_id
-    mylib_rhi
-    mylib_rhi_opengl
+    dswy_network
+    dswy_file
+    dswy_message
+    dswy_config
+    dswy_id
+    dswy_rhi
+    dswy_rhi_opengl
 )
 
 # 输出目录统一登记（T5，STANDARDS §5）：客户端与服务器同落 <构建根>/bin/<cfg>/my-cloud/

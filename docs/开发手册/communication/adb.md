@@ -1,7 +1,7 @@
 # communication / adb 开发手册
 
 > 模块根：`include/communication/adb/`（公共头）、`src/communication/adb/`（实现与 `detail/`）
-> 命名空间：`comm::adb` / `comm::adb::detail`　CMake 目标：`mylib_communication_adb`
+> 命名空间：`comm::adb` / `comm::adb::detail`　CMake 目标：`dswy_communication_adb`
 > 对应模块 README：`include/communication/adb/README.md`
 
 ## 模块定位
@@ -34,8 +34,8 @@ mylib_add_library(
 
 - 头文件引入：`#include "communication/adb/adb_session.hpp"`（伞入口，内含 screen_stream/touch_input/ui_inspector）；
   只用流时 `#include "communication/adb/screen_stream.hpp"` 更轻。
-- 链接：`mylib_communication_adb`（PUBLIC 依赖 `communication`、`runtime`）。
-- 路径解析：`adb_config::adb_path` 为空时按 **显式 > 环境变量 `MYLIB_ADB_PATH` > PATH** 解析；
+- 链接：`dswy_communication_adb`（PUBLIC 依赖 `communication`、`runtime`）。
+- 路径解析：`adb_config::adb_path` 为空时按 **显式 > 环境变量 `DSWY_ADB_PATH` > PATH** 解析；
   显式路径非法时不回退（直接 `adb_path_invalid`）。
 - 路径编码（T10）：所有「文本 → `std::filesystem::path`」统一走 `src/communication/adb/detail/path_text.hpp`
   的 `from_utf8()`（严格 UTF-8 → 失败按 `CP_ACP` 显式解码 → 仍失败返回空 path，按 `adb_path_invalid` 处理）；
@@ -46,9 +46,9 @@ mylib_add_library(
   `process_pipe` 按 `CP_UTF8` 解释 argv 后 `CreateProcessW`，若直接把 ACP（GBK）原始字节交给 argv，adb 会收到
   U+FFFD 并报「文件不存在」。这样「本地存在性校验的路径」与「adb 实际打开的路径」是同一文件；
   错误 message 中的本地路径同样以 UTF-8 呈现（`describe_path`）。
-- 测试与观看程序：`MYLIB_ADB_TEST_DEVICE=<serial>`、`MYLIB_ADB_PATH=<adb.exe>`；serial 含 `:` 时测试/程序内自动
+- 测试与观看程序：`DSWY_ADB_TEST_DEVICE=<serial>`、`DSWY_ADB_PATH=<adb.exe>`；serial 含 `:` 时测试/程序内自动
   `adb connect`（adb server 可能随调用进程回收，务必**同一进程内 connect + 使用**）。真机另需
-  `MYLIB_ADB_TEST_REAL_DEVICE=1`，且只有 `adb_stream` 视频推流套件放行（详见「测试与设备门控」）。
+  `DSWY_ADB_TEST_REAL_DEVICE=1`，且只有 `adb_stream` 视频推流套件放行（详见「测试与设备门控」）。
 
 ## 类型定义
 
@@ -67,7 +67,7 @@ mylib_add_library(
 | `stream_config` | `screen_stream.hpp` | `codec_preference{h265,h264,png}`、`width=720`、`height=1280`、`bit_rate=8'000'000`、`time_limit_sec=0`（0=自动策略）、`restart_margin_sec=10`、`watchdog_timeout_ms=5000`、`png_interval_ms=200`、`max_queue_bytes=16MiB`、`max_restarts=5`、`use_capability_cache=true`、`max_payload_bytes=8MiB` |
 | `stream_capability` | `screen_stream.hpp` | `screenrecord_version`、`supports_*`、`probed_*`、`help_parsed`、`supports_time_limit_zero`、`size_supported`、`probe_error`；`any_supported()/supported(c)/probed(c)` |
 | `stream_stats` / `frame_data` | `screen_stream.hpp` | 统计快照；`frame_data{envelope, payload}` 与 `view()` |
-| `touch_config` / `touch_stats` / `gesture` / `touch_mode` / `touch_probe_report` | `touch_input.hpp` | 触控参数、统计、单指手势、模式（sendevent/input）、探针报告；`touch_config::adb_path` 为空时按「显式 > `MYLIB_ADB_PATH` > PATH」解析，`adb_session::touch()` 自动继承会话已解析路径（C8） |
+| `touch_config` / `touch_stats` / `gesture` / `touch_mode` / `touch_probe_report` | `touch_input.hpp` | 触控参数、统计、单指手势、模式（sendevent/input）、探针报告；`touch_config::adb_path` 为空时按「显式 > `DSWY_ADB_PATH` > PATH」解析，`adb_session::touch()` 自动继承会话已解析路径（C8） |
 | `ui_node` / `ui_dump` / `ui_options` / `ui_stats` | `ui_inspector.hpp` | 布局节点（bounds/attributes/children，可拷贝、`find_first`）、dump 结果、查询选项、统计 |
 
 C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][payload][crc32c:u32]`；
@@ -82,7 +82,7 @@ C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][p
 | API | 签名 | 说明 |
 |-----|------|------|
 | `validate_adb_executable` | `adb_result<void> validate_adb_executable(const std::string& path)` | 存在且为普通文件，否则 `adb_path_invalid` |
-| `resolve_adb_path` | `adb_result<std::string> resolve_adb_path(const std::string& explicit_path = "")` | 显式 > `MYLIB_ADB_PATH` > PATH |
+| `resolve_adb_path` | `adb_result<std::string> resolve_adb_path(const std::string& explicit_path = "")` | 显式 > `DSWY_ADB_PATH` > PATH |
 | `validate_serial` | `adb_result<void> validate_serial(const std::string& serial)` | 首字符字母/数字，其后 `[A-Za-z0-9._:-]`，长度 1..64 |
 | `adb_client::list_devices` | `static adb_result<std::vector<device_entry>> list_devices(const std::string& adb_path = "", ...)` | 解析 `adb devices -l` |
 | `adb_client::connect` | `adb_result<void> connect(const std::string& host_port)` | `adb connect`（TCP 设备） |
@@ -170,12 +170,12 @@ C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][p
 
 ### 测试与设备门控（C15）
 
-- **离线门禁**：`build/tests/Release/communication/test_adb.exe`（不设 `MYLIB_ADB_TEST_DEVICE`）全过；设备用例打印
+- **离线门禁**：`build/tests/Release/communication/test_adb.exe`（不设 `DSWY_ADB_TEST_DEVICE`）全过；设备用例打印
   SKIP 并退出 0，不阻塞离线门禁。
-- **设备用例门控**：`MYLIB_ADB_TEST_DEVICE=<serial>` + `MYLIB_ADB_PATH=<adb.exe>`；serial 含 `:` 时测试 setup 自动
+- **设备用例门控**：`DSWY_ADB_TEST_DEVICE=<serial>` + `DSWY_ADB_PATH=<adb.exe>`；serial 含 `:` 时测试 setup 自动
   `adb connect`（adb server 可能随调用进程回收，同一进程内 connect + 使用）。
 - **模式与白名单**：每个设备用例启动打印 `serial=<serial> mode=REAL|SIMULATOR`。默认设备 `127.0.0.1:16480` 为模拟器；
-  真机 `078BD08041A00540` 需 `MYLIB_ADB_TEST_REAL_DEVICE=1`，且**只有 `adb_stream`**（屏幕流 / PNG 兜底 / 能力探测只读）
+  真机 `078BD08041A00540` 需 `DSWY_ADB_TEST_REAL_DEVICE=1`，且**只有 `adb_stream`**（屏幕流 / PNG 兜底 / 能力探测只读）
   套件放行，`adb_touch` / `adb_ui` / `adb_facade` 等非视频套件一律 SKIP 并打印原因（C15：真机只允许视频推流）。
   判定逻辑为纯函数 `decide_device_mode(serial, 开关值, 套件名)`，由离线单测
   `adb_device_gate.real_device_whitelist` 守门（不读环境变量、不触碰设备）。
@@ -188,7 +188,7 @@ C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][p
   （`720p` / `1080p` 横竖随帧朝向自适应，或 `<宽>:<高>` 显式尺寸，帧等比缩放到该尺寸后再显示，不改变采集尺寸）。
   解码管线在 `phone_pipe.hpp`；输出目录 `build/bin/<CFG>/手机管理/`（依赖复制到同目录 `bin/ADB`、`bin/FFMPEG`）。
   依赖可执行文件查找顺序：显式参数 `--adb`/`--ffmpeg` > 程序位置/bin/<名称>/<exe>
-  > 程序位置/res/bin/<名称>/<exe> > 环境变量 `MYLIB_ADB_PATH`/`MYLIB_FFMPEG_PATH` > PATH；
+  > 程序位置/res/bin/<名称>/<exe> > 环境变量 `DSWY_ADB_PATH`/`DSWY_FFMPEG_PATH` > PATH；
   「程序位置」由 file 模块解析真实 exe 路径，与当前工作目录无关。控制台输出统一走 message
   （`MES::get_console().set_console_utf8()` + `print`），直接 `std::cout` 中文在 Windows 控制台会乱码。
   - **采集尺寸 / 显示比例自适应横竖屏**（demo 与观看程序同口径）：采集尺寸取设备当前显示几何
@@ -233,7 +233,7 @@ C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][p
   再看 `capability().probe_error`；部分模拟器 `screenrecord --help` 输出在 stderr 且不含 `--output-format`，
   以「试跑首字节」为准，不要只信 help。
 - **H.265 不可用**：`--output-format=h265` 支持**因机型而异**（127.0.0.1:16480 实测不支持，h264 可用）；
-  需要 h265 时用真机做**视频推流验证**，且必须由 `MYLIB_ADB_TEST_REAL_DEVICE` 门控并打印 serial。
+  需要 h265 时用真机做**视频推流验证**，且必须由 `DSWY_ADB_TEST_REAL_DEVICE` 门控并打印 serial。
 - **流跑 ~180s 后重启**：设备忽略了 `--time-limit 0`；这是预期兜底（EOF → 重启 → `RESTART`），
   长跑判据看 `restarts/seq_last/decoded` 是否连续，而不是「有没有重启」。
 - **`test_adb.exe` 首次运行报 adb not found / 设备丢失**：adb server 随上一个调用进程被回收，
@@ -242,14 +242,14 @@ C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][p
 - **回调里调 `stop()` 卡住**：违反线程约定（自我等待）；把停止动作移出回调线程（投递到主线程或置标志）。
 - **多流并发内存偏大**：默认 `max_queue_bytes=16 MiB` ⇒ 约 16.9 MB/流记账；按分辨率/并发数调小。
 - **PNG 路径帧率极低**：正常（1–3s/帧）。要连续画面就得用 H.26x；PNG 只验证 envelope/重启/降级逻辑。
-- **`mylib_adb` 报错/找不到**：旧目标已删除，改用 `mylib_communication_adb`；伞目标与 `cmake/InstallRules.cmake`
+- **`mylib_adb` 报错/找不到**：旧目标已删除，改用 `dswy_communication_adb`；伞目标与 `cmake/InstallRules.cmake`
   均已同步，若仍出现说明有并行改动或旧 build 缓存，重新 configure 即可。
 
 ## 待确认清单
 
 - [x] 设备侧 >3 分钟长跑：2026-11-28 用 C14 观看程序在 127.0.0.1:16480 跑 200s（实测 201.2s），
   连续解码 4079 帧 / 20.3fps / 0 restarts；170s/180s 时限重启分支仍只在假时钟单测覆盖。
-- [ ] H.265 实机链路（真机 `078BD08041A00540`）尚未验证：需 `MYLIB_ADB_TEST_REAL_DEVICE` 门控下单独跑视频推流用例。
+- [ ] H.265 实机链路（真机 `078BD08041A00540`）尚未验证：需 `DSWY_ADB_TEST_REAL_DEVICE` 门控下单独跑视频推流用例。
 - [ ] PNG 兜底在真实设备上的连续性/重启表现只用假 screencap 覆盖（本机 h264 可用，探测短路）。
 - [ ] 触控端到端 P50≤5ms / P95≤15ms 的验收仍需在 USB 真机与模拟器上分别记录样本（模拟器本机已可用）。
 - [ ] sendevent 坐标映射在「多分辨率 + 旋转」组合下的覆盖度：当前有 override 配置，缺系统性真机矩阵。

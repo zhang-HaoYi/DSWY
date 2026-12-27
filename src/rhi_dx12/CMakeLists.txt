@@ -8,11 +8,12 @@ if(NOT WIN32)
 endif()
 
 # DirectX12 后端库
-add_library(mylib_rhi_dx12 STATIC
+add_library(dswy_rhi_dx12 STATIC
     dx12_backend_register.cpp
 )
+add_library(mylib_rhi_dx12 ALIAS dswy_rhi_dx12)
 
-target_include_directories(mylib_rhi_dx12
+target_include_directories(dswy_rhi_dx12
     PUBLIC
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
@@ -20,13 +21,13 @@ target_include_directories(mylib_rhi_dx12
 )
 
 # 依赖 RHI 核心接口
-target_link_libraries(mylib_rhi_dx12
-    PUBLIC mylib_rhi
-    PRIVATE mylib_message
+target_link_libraries(dswy_rhi_dx12
+    PUBLIC dswy_rhi
+    PRIVATE dswy_message
 )
 
 # Windows 平台库依赖
-target_link_libraries(mylib_rhi_dx12
+target_link_libraries(dswy_rhi_dx12
     PUBLIC
         d3d12
         dxgi
@@ -34,12 +35,12 @@ target_link_libraries(mylib_rhi_dx12
 )
 
 # 编译定义
-target_compile_definitions(mylib_rhi_dx12
+target_compile_definitions(dswy_rhi_dx12
     PRIVATE
         MYLIB_EXPORTS
 )
 
 # 设置属性
-set_target_properties(mylib_rhi_dx12 PROPERTIES
+set_target_properties(dswy_rhi_dx12 PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )

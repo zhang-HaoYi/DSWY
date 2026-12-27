@@ -5,17 +5,32 @@
  */
 
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 #include <string>
 #include <memory>
 #include <filesystem>
 
-#include "../../../config.hpp"
 
 namespace ffmpeg::detail {
 
 /// 路径管理器：查找和管理 ffmpeg/ffprobe 可执行文件
-class MYLIB_API path_manager {
+class DSWY_API path_manager {
 public:
     path_manager() = default;
     explicit path_manager(const std::string& user_ffmpeg_path);

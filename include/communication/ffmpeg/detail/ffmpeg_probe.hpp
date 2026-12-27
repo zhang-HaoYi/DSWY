@@ -5,18 +5,33 @@
  */
 
 #pragma once
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 
 #include <string>
 #include <vector>
 #include <optional>
 #include <memory>
 
-#include "../../../config.hpp"
 
 namespace ffmpeg::detail {
 
 /// 媒体流信息
-struct MYLIB_API StreamInfo {
+struct DSWY_API StreamInfo {
     int index = -1;                      ///< 流索引
     std::string codec_type;              ///< 编码类型 (video/audio/subtitle)
     std::string codec_name;              ///< 编码器名称
@@ -34,7 +49,7 @@ struct MYLIB_API StreamInfo {
 };
 
 /// 媒体信息
-struct MYLIB_API MediaInfo {
+struct DSWY_API MediaInfo {
     std::string file_path;               ///< 文件路径
     std::string format_name;             ///< 封装格式名称
     std::string format_long_name;        ///< 封装格式全名
@@ -54,7 +69,7 @@ struct MYLIB_API MediaInfo {
 };
 
 /// 媒体探测：通过 ffprobe 获取文件信息
-class MYLIB_API probe {
+class DSWY_API probe {
 public:
     probe() = default;
     ~probe() = default;

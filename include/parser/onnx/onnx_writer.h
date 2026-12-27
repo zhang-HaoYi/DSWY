@@ -5,6 +5,11 @@
 
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏与 DSWY_API 导出宏）
+// ==============================================================================
+
+#include "../../config.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -12,14 +17,26 @@
 #include "../parser_error.hpp"
 #include "onnx_proto.h"
 
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名，正文不使用）
+// ==============================================================================
+
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
+
 namespace parser {
 namespace onnx {
 
 // 将 model 编码为标准 ONNX protobuf 字节流
-parser_result<std::vector<uint8_t>> to_buffer(const model& m);
+DSWY_API parser_result<std::vector<uint8_t>> to_buffer(const model& m);
 
 // 将 model 写为标准 ONNX 文件
-parser_result<bool> to_file(const model& m, const std::string& path);
+DSWY_API parser_result<bool> to_file(const model& m, const std::string& path);
 
 } // namespace onnx
 } // namespace parser
