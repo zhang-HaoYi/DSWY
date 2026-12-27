@@ -12,7 +12,7 @@
 3. [类型与 API 参考](#3-类型与-api-参考)
 4. [抓帧路径](#4-抓帧路径)
 5. [缓冲所有权与运行时依赖](#5-缓冲所有权与运行时依赖)
-6. [编译期门控（RHI_HOOK_ENABLE）](#6-编译期门控rhi_hook_enable)
+6. [编译期门控（DSWY_RHI_HOOK_ENABLE）](#6-编译期门控rhi_hook_enable)
 7. [最小开始](#7-最小开始)
 8. [测试清单](#8-测试清单)
 9. [易错点](#9-易错点)
@@ -41,20 +41,20 @@
 
 | 头 | 用途 | 是否受门控 |
 |---|---|---|
-| `rhi_hook_config.h` | 编译开关 `RHI_HOOK_ENABLE`（派生自中立头 `debug/debug_config.hpp`） | 永远编译 |
+| `rhi_hook_config.h` | 编译开关 `DSWY_RHI_HOOK_ENABLE`（派生自中立头 `debug/debug_config.hpp`） | 永远编译 |
 | `rhi_hook_types.h` | `frame_capture` / `capture_status`（含 `backend_type`，不引 SDK） | 永远编译（数据形态） |
-| `rhi_hook.h` | 原子槽 API + 统一入口；关闭态整头为空 | 整头 `#if RHI_HOOK_ENABLE` |
+| `rhi_hook.h` | 原子槽 API + 统一入口；关闭态整头为空 | 整头 `#if DSWY_RHI_HOOK_ENABLE` |
 | `dx12_present_hook.h` / `gl_present_hook.h` | 平台抓帧函数声明 | 整头 `#if` + 平台/后端门控 |
 
 依赖目标：
 
 | 目标 | 作用 | 来源 |
 |---|---|---|
-| `mylib_rhi_hook` | 本模块（独立 STATIC 库） | `src/rhi/hook/CMakeLists.txt`，`mylib_add_library(NAME rhi_hook ...)` |
-| `mylib_rhi` | 复用 backend_type/context/device/swapchain/backend_registry | `DEPENDS rhi` |
-| `mylib_runtime` / `mylib_runtime_memory` / `mylib_runtime_registry` | 线程池（守卫）、MemoryToken + BufferPool、registry（依赖显式声明） | `DEPENDS runtime runtime_memory runtime_registry` |
+| `dswy_rhi_hook` | 本模块（独立 STATIC 库） | `src/rhi/hook/CMakeLists.txt`，`dswy_add_library(NAME rhi_hook ...)` |
+| `dswy_rhi` | 复用 backend_type/context/device/swapchain/backend_registry | `DEPENDS rhi` |
+| `dswy_runtime` / `dswy_runtime_memory` / `dswy_runtime_registry` | 线程池（守卫）、MemoryToken + BufferPool、registry（依赖显式声明） | `DEPENDS runtime runtime_memory runtime_registry` |
 
-平台实现需要真实设备时由宿主链接对应后端库（`mylib_rhi_dx12` / `mylib_rhi_opengl`），与 rhi 其余部分「符号声明在头、实现随库、最终 exe 解析」的补链纪律一致。
+平台实现需要真实设备时由宿主链接对应后端库（`dswy_rhi_dx12` / `dswy_rhi_opengl`），与 rhi 其余部分「符号声明在头、实现随库、最终 exe 解析」的补链纪律一致。
 
 ## 3. 类型与 API 参考
 
@@ -120,16 +120,16 @@ runtime 是本库基础全局依赖，但本层只做「租借 + 拷贝 + 归还
 | `runtime::memory::BufferPool` | 固定块租借（1080p RGBA8 块） | `get_buffer` / `release_buffer` 成对；超限降级令牌直分配 |
 | `frame_buffer_lease`（内部） | RAII 租借句柄 | 析构即归还；裸指针只在租借期内有效，产出立刻拷入 `frame_capture::pixels` |
 
-## 6. 编译期门控（RHI_HOOK_ENABLE）
+## 6. 编译期门控（DSWY_RHI_HOOK_ENABLE）
 
 沿用 rhi debug 层编译期纪律（`include/rhi/debug/rhi_debug_config.h`）：
 
 | 项 | 值 |
 |---|---|
-| 开关定义 | `RHI_HOOK_ENABLE == MYLIB_DEBUG_PROFILE`（取自中立头 `debug/debug_config.hpp`，缺省 `_DEBUG ? 1 : 0`） |
-| 外部覆盖 | 禁止 `#define RHI_HOOK_ENABLE`，命令行 `-D` 直接编译期 `#error`，须走 `-DMYLIB_DEBUG_LAYER=ON` |
+| 开关定义 | `DSWY_RHI_HOOK_ENABLE == DSWY_DEBUG_PROFILE`（取自中立头 `debug/debug_config.hpp`，缺省 `_DEBUG ? 1 : 0`） |
+| 外部覆盖 | 禁止 `#define DSWY_RHI_HOOK_ENABLE`，命令行 `-D` 直接编译期 `#error`，须走 `-DDSWY_DEBUG_LAYER=ON` |
 | 关闭态 | `rhi_hook.h` 整头为空，不产生槽、符号、串联依赖；平台 TU 整段 `#if` 掉 |
-| 平台头门控 | DX12 头 `#if RHI_HOOK_ENABLE && (WIN32)`；GL 头 `#if RHI_HOOK_ENABLE && MYLIB_RHI_HAS_OPENGL` |
+| 平台头门控 | DX12 头 `#if DSWY_RHI_HOOK_ENABLE && (WIN32)`；GL 头 `#if DSWY_RHI_HOOK_ENABLE && DSWY_RHI_HAS_OPENGL` |
 
 ## 7. 最小开始
 
@@ -159,7 +159,7 @@ int main() {
 }
 ```
 
-预期输出（Debug 构型，`RHI_HOOK_ENABLE=1`；Release 构型钩子 API 不存在，需 `#if RHI_HOOK_ENABLE` 包裹上述调用）：
+预期输出（Debug 构型，`DSWY_RHI_HOOK_ENABLE=1`；Release 构型钩子 API 不存在，需 `#if DSWY_RHI_HOOK_ENABLE` 包裹上述调用）：
 
 ```text
 installed=0
@@ -172,7 +172,7 @@ status=0 frame=1
 
 ```cmake
 # 本模块作为独立库，依赖已显式声明
-target_link_libraries(your_app PRIVATE mylib_rhi_hook)
+target_link_libraries(your_app PRIVATE dswy_rhi_hook)
 ```
 
 ## 8. 测试清单
@@ -183,7 +183,7 @@ target_link_libraries(your_app PRIVATE mylib_rhi_hook)
 
 ## 9. 易错点
 
-- 关闭态（Release）`rhi_hook.h` 整头为空，任何钩子 API 调用都必须用 `#if RHI_HOOK_ENABLE` 包裹，否则编译期找不到符号。
+- 关闭态（Release）`rhi_hook.h` 整头为空，任何钩子 API 调用都必须用 `#if DSWY_RHI_HOOK_ENABLE` 包裹，否则编译期找不到符号。
 - `install_default_hook` 依 `backend_registry` 判断注册情况；未链接对应后端库时返回 `false`（软失败），不会安装钩子。
 - `capture_present_frame` 的 `ctx` 可为空，未安装钩子时安全返回 `unsupported`；不要假设返回值一定有像素。
 - DX12 抓帧的回缓冲状态必须成对还原（`PRESENT → COPY_SOURCE → PRESENT`），状态处理不当会影响渲染；默认不安装钩子是安全底线。

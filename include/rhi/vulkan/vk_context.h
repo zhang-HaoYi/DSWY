@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 // ============================================================================
 // include/rhi/vulkan/vk_context.h — Vulkan 渲染上下文（T4a）
 //
@@ -7,7 +12,7 @@
 // get_backend_type/is_valid，参照 dx12_context/gl_context 实现）：
 //   initialize()：
 //     ① C15 validation 请求判定 + VK_LAYER_PATH 注入 + layer/扩展可用性检查
-//        （请求时缺失 → **显式失败**，禁止静默跳过）
+//        （请求时缺失 → 显式失败，禁止静默跳过）
 //     ② vkCreateInstance（apiVersion = min(loader, 1.2)，下限要求 1.1）
 //     ③ debug utils messenger（消息回调落仓库日志 + error 计数）
 //     ④ 物理设备枚举 + 选择策略（vk_select_queue_families / 打分选型）
@@ -20,7 +25,7 @@
 // 手册：docs/开发手册/rhi/vulkan/vk_context.md（C12 同批产出）
 // ============================================================================
 
-#if defined(MYLIB_RHI_HAS_VULKAN)
+#if defined(DSWY_RHI_HAS_VULKAN)
 
 #include "../context.h"
 #include "../types.h"
@@ -33,6 +38,14 @@
 #include <string>
 #include <vector>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace vulkan {
 
@@ -117,7 +130,7 @@ namespace vulkan {
                   m_core->dedicated_compute_family ? "独立" : "共享",
                   m_core->transfer_family,
                   m_core->dedicated_transfer_family ? "独立" : "共享");
-            print(MES::_inf, "  - Validation: {}（MYLIB_RHI_VK_VALIDATION 可强制开关）",
+            print(MES::_inf, "  - Validation: {}（DSWY_RHI_VK_VALIDATION 可强制开关）",
                   m_core->validation_active ? "ON" : "OFF");
             return true;
         }
@@ -135,8 +148,9 @@ namespace vulkan {
         }
 
         std::unique_ptr<device> get_device() override {
+            // 抽象契约（include/rhi/context.h）：未初始化/已 shutdown 时 get_device 返回空指针
             if (!m_initialized || !m_core || m_core->device == VK_NULL_HANDLE) {
-                throw rhi_error("Vulkan上下文未初始化");
+                return nullptr;
             }
             return std::make_unique<vk_device>(m_core);
         }
@@ -331,4 +345,4 @@ namespace vulkan {
 } // namespace vulkan
 } // namespace rhi
 
-#endif // MYLIB_RHI_HAS_VULKAN
+#endif // DSWY_RHI_HAS_VULKAN

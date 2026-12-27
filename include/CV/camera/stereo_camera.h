@@ -9,6 +9,23 @@
 // - 内存池：左右拆分与深度计算的中间缓冲来自 runtime::memory BufferPool，
 //   对外交付的 cv::Mat 一律深拷贝出池
 #pragma once
+
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
 #include "camera_base.h"
 #include <memory>
 #include <mutex>
@@ -43,7 +60,7 @@ struct stereo_c2_test_access;
  * 继承 CameraBase，采集循环内把拼接帧拆分为左右目（color 输出左目），
  * 深度视差图由专用深度线程写入 m_depth_image 缓存，经 get_depth_image 获取。
  */
-class StereoCamera : public CameraBase {
+class DSWY_API StereoCamera : public CameraBase {
     friend struct stereo_c2_test_access;
 
 public:

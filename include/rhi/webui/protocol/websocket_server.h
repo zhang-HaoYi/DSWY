@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file websocket_server.h
  * @brief WebSocket 服务器实现
@@ -7,6 +12,7 @@
  * 基于项目网络模块的 WebSocket 服务器，支持文本和二进制消息。
  */
 
+#include "../../../config.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -14,6 +20,14 @@
 #include <memory>
 #include <atomic>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace webui {
 
@@ -40,7 +54,7 @@ using binary_callback = std::function<void(uint32_t client_id, const std::vector
 using connection_callback = std::function<void(uint32_t client_id)>;
 using disconnection_callback = std::function<void(uint32_t client_id)>;
 
-class websocket_server {
+class DSWY_API websocket_server {
 public:
     inline websocket_server(uint16_t port = 8081) : port_(port) {}
     inline ~websocket_server() { stop(); }

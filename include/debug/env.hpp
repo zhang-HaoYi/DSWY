@@ -87,6 +87,19 @@ inline bool env_on(const char* name) {
            value == "true" || value == "yes";
 }
 
+// 规范键优先的兼容真值读取：规范键（或同名 MYLIB_ 回退键）已设置时以其值为准，
+// 未设置时才回退到额外旧键 legacy。用于 RHI_* 等无 MYLIB_ 前缀的历史环境键，
+// 保证新键优先且旧键仍兼容（旧键真值表同 env_on）。
+inline bool env_on_compat(const char* canonical, const char* legacy) {
+    std::string raw;
+    if (env_on(canonical, raw)) {
+        const std::string value = env_canonical(canonical);
+        return value == "1" || value == "on" || value == "enable" ||
+               value == "true" || value == "yes";
+    }
+    return legacy != nullptr && env_on(legacy);
+}
+
 } // namespace debug
 } // namespace dswy
 

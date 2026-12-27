@@ -1,5 +1,22 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
+
 /**
  * @file frame_interpolation.h
  * @brief 帧插值模块 - 光流法帧插值
@@ -9,7 +26,7 @@
  * - Concept泛型层（inline template）：任意 ReadableImage 类型自动适配
  *
  * 从 CV_frame/frame_interpolation.h 迁移，
- * 命名空间改为 CV::interpolation，返回值统一为 mylib::result。
+ * 命名空间改为 CV::interpolation，返回值统一为 dswy::result。
  */
 
 #include <opencv2/opencv.hpp>
@@ -19,7 +36,7 @@
 #include <type_traits>
 
 #include "../../message/print.hpp"
-#include "../../mylib/result.hpp"
+#include "../../dswy/result.hpp"
 #include "../error.h"
 #include "../concepts/image_concepts.h"
 #include "interpolation_config.h"
@@ -37,7 +54,7 @@ namespace CV::interpolation {
  * @param cfg 插值配置
  * @return result<bool, cv_error> 成功返回 true
  */
-mylib::result<bool, cv_error> compute_optical_flow(
+DSWY_API dswy::result<bool, cv_error> compute_optical_flow(
     const cv::Mat& prev_frame,
     const cv::Mat& curr_frame,
     cv::Mat& flow,
@@ -50,7 +67,7 @@ mylib::result<bool, cv_error> compute_optical_flow(
  * @param time_ratio 时间比率 (0, 1)
  * @return result<cv::Mat, cv_error> 补偿后的帧
  */
-mylib::result<cv::Mat, cv_error> motion_compensate(
+DSWY_API dswy::result<cv::Mat, cv_error> motion_compensate(
     const cv::Mat& frame,
     const cv::Mat& flow,
     float time_ratio);
@@ -62,7 +79,7 @@ mylib::result<cv::Mat, cv_error> motion_compensate(
  * @param time_ratio 混合比率 (0, 1)，frame2 权重
  * @return result<cv::Mat, cv_error> 混合后的帧
  */
-mylib::result<cv::Mat, cv_error> blend_frames(
+DSWY_API dswy::result<cv::Mat, cv_error> blend_frames(
     const cv::Mat& frame1,
     const cv::Mat& frame2,
     float time_ratio);
@@ -75,7 +92,7 @@ mylib::result<cv::Mat, cv_error> blend_frames(
  * @param cfg 插值配置
  * @return result<cv::Mat, cv_error> 中间帧
  */
-mylib::result<cv::Mat, cv_error> generate_intermediate(
+DSWY_API dswy::result<cv::Mat, cv_error> generate_intermediate(
     const cv::Mat& prev_frame,
     const cv::Mat& curr_frame,
     float time_ratio,
@@ -89,7 +106,7 @@ mylib::result<cv::Mat, cv_error> generate_intermediate(
  * @param cfg 插值配置
  * @return result<std::vector<cv::Mat>, cv_error> 插入的中间帧序列
  */
-mylib::result<std::vector<cv::Mat>, cv_error> interpolate(
+DSWY_API dswy::result<std::vector<cv::Mat>, cv_error> interpolate(
     const cv::Mat& prev_frame,
     const cv::Mat& curr_frame,
     int factor,
@@ -104,7 +121,7 @@ mylib::result<std::vector<cv::Mat>, cv_error> interpolate(
  * @param cfg 插值配置
  * @return result<pair<vector<Mat>, vector<float>>, cv_error> 帧序列 + 时间比率
  */
-mylib::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error> interpolate_adaptive(
+DSWY_API dswy::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error> interpolate_adaptive(
     const cv::Mat& prev_frame,
     const cv::Mat& curr_frame,
     int min_factor,
@@ -134,7 +151,7 @@ inline cv::Mat interpolation_image_to_mat(const Src& src) {
 // 固定倍率插帧 - 模板化版本
 template<typename Img, typename Dst = cv::Mat>
     requires ReadableImage<Img, typename Img::value_type>
-inline mylib::result<std::vector<Dst>, cv_error> interpolate(
+inline dswy::result<std::vector<Dst>, cv_error> interpolate(
     const Img& prev, const Img& curr,
     int factor,
     const config& cfg = config())
@@ -143,7 +160,7 @@ inline mylib::result<std::vector<Dst>, cv_error> interpolate(
 
     if (factor < 2) {
         print(MES::_err, "<CV_Interpolation> 插帧倍率必须 >= 2");
-        return mylib::result<std::vector<Dst>, cv_error>::failure(
+        return dswy::result<std::vector<Dst>, cv_error>::failure(
             cv_error::invalid_param, "插帧倍率必须 >= 2");
     }
 
@@ -151,7 +168,7 @@ inline mylib::result<std::vector<Dst>, cv_error> interpolate(
     if (detect_scene_change(
             interpolation_image_to_mat(prev), interpolation_image_to_mat(curr))) {
         print(MES::_log, "<CV_Interpolation> 检测到场景切换，跳过插帧");
-        return mylib::result<std::vector<Dst>, cv_error>::success(std::move(frames));
+        return dswy::result<std::vector<Dst>, cv_error>::success(std::move(frames));
     }
 
     int num_intermediate = factor - 1;
@@ -184,13 +201,13 @@ inline mylib::result<std::vector<Dst>, cv_error> interpolate(
     print(MES::_inf, "<CV_Interpolation> 插帧完成，生成 " +
         std::to_string(frames.size()) + " 帧");
 
-    return mylib::result<std::vector<Dst>, cv_error>::success(std::move(frames));
+    return dswy::result<std::vector<Dst>, cv_error>::success(std::move(frames));
 }
 
 // 自适应插帧 - 模板化版本
 template<typename Img, typename Dst = cv::Mat>
     requires ReadableImage<Img, typename Img::value_type>
-inline mylib::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error> interpolate_adaptive(
+inline dswy::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error> interpolate_adaptive(
     const Img& prev, const Img& curr,
     int min_factor, int max_factor,
     const config& cfg = config())
@@ -200,7 +217,7 @@ inline mylib::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error> 
 
     if (min_factor < 2 || max_factor < min_factor) {
         print(MES::_err, "<CV_Interpolation> 倍率参数无效");
-        return mylib::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error>::failure(
+        return dswy::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error>::failure(
             cv_error::invalid_param, "倍率参数无效");
     }
 
@@ -208,7 +225,7 @@ inline mylib::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error> 
     if (detect_scene_change(
             interpolation_image_to_mat(prev), interpolation_image_to_mat(curr))) {
         print(MES::_log, "<CV_Interpolation> 检测到场景切换");
-        return mylib::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error>::success(
+        return dswy::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error>::success(
             std::make_pair(std::move(frames), std::move(time_ratios)));
     }
 
@@ -219,7 +236,7 @@ inline mylib::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error> 
 
     if (!flow_result) {
         print(MES::_err, "<CV_Interpolation> 光流计算失败");
-        return mylib::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error>::failure(
+        return dswy::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error>::failure(
             cv_error::gpu_failure, "光流计算失败");
     }
 
@@ -269,7 +286,7 @@ inline mylib::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error> 
     print(MES::_inf, "<CV_Interpolation> 完成，生成 " +
         std::to_string(frames.size()) + " 帧");
 
-    return mylib::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error>::success(
+    return dswy::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error>::success(
         std::make_pair(std::move(frames), std::move(time_ratios)));
 }
 

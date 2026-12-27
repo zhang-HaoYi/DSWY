@@ -4,9 +4,9 @@
 > 职责：定义 debug_context、debug_layer 等接口。
 > 交叉链接：[rhi 分支总览](../README.md)
 
-> **R1b 起：关闭态整头消失。** 本头受整头 `#if RHI_DEBUG_ENABLE` 包裹 —— `RHI_DEBUG_ENABLE=0` 时
+> **R1b 起：关闭态整头消失。** 本头受整头 `#if DSWY_RHI_DEBUG_ENABLE` 包裹 —— `DSWY_RHI_DEBUG_ENABLE=0` 时
 > 本模块的类型 / 函数 / 字符串**全部不存在**（C3 关闭态零成本），包含本头的 TU 在关闭态下只拿到宏层。
-> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约，且被
+> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `DSWY_PERF_TIMELINE` 控制（T1 契约，且被
 > `dx12_perf_timeline.h` / `dx12_backend_register.cpp` / `profile_layer.cpp` 真实包含）。
 > 运行期级别 `debug_level` 与 `RHI_TRACE` 宏在**两态都存在**，定义点见 [rhi_debug_config](rhi_debug_config.md)。
 
@@ -51,7 +51,7 @@
 | `#include` | `../context.h` | 由源码声明引入 |
 | `#include` | `memory` | 由源码声明引入 |
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 
@@ -157,7 +157,7 @@ ctx->initialize();
 auto dev = ctx->get_device();                            // 见 5.2：默认返回原生 device
 ```
 
-关闭态（`RHI_DEBUG_ENABLE == 0`）：`debug_hook.h` 整体为空，`context.h` 的包装段整段被 `#if` 剔除 ⇒ `create()` 与基线逐位一致。
+关闭态（`DSWY_RHI_DEBUG_ENABLE == 0`）：`debug_hook.h` 整体为空，`context.h` 的包装段整段被 `#if` 剔除 ⇒ `create()` 与基线逐位一致。
 
 **为什么不无条件包装**：`debug_context` 会让所有 `dynamic_cast<dx12_context*>` / `<gl_context*>` 失败（实测调用点 `src/CV/gpu/gpu_backend.cpp:98`、`src/ai_network_gpu/gpu_backend.cpp:98`、`src/AI/neural_network/compute/compute_context_vram.cpp:96`、`tests/rhi/test_dx12_buffer_pool.cpp:52` 等 8 处），DX12 缓冲池会退化成「直接创建」分支，改变行为。
 
@@ -171,7 +171,7 @@ auto dev = ctx->get_device();                            // 见 5.2：默认返�
 两种模式下 `get_device()` 都会**先**执行 `rhi::set_active_device(inner.get())`，**再**返回。因此：
 
 - `rhi::get_active_device()` **恒指向 inner**，不是 wrapper；
-- `dynamic_cast<dx12_device*>(rhi::get_active_device())` 与基线一致（`src/rhi_dx12/dx12_backend_register.cpp:36` 的 `resolve_active_dx12_target` 因此不断，`perf_timeline` 仍可用）。
+- `dynamic_cast<dx12_device*>(rhi::get_active_device())` 与基线一致（`src/rhi/dx12/dx12_backend_register.cpp:36` 的 `resolve_active_dx12_target` 因此不断，`perf_timeline` 仍可用）。
 
 **`debug_device` 为什么默认关闭**：它把 `create_buffer` / `create_texture` 的返回值换成 `debug_buffer` / `debug_texture`，而后端分派全靠 RTTI（`include/rhi/directx12/dx12_command.h:155/746`、`dx12_descriptor_set.h:111/124/136`、`include/rhi/opengl/gl_command.h:277+`），包装后这些 cast 全返回 null ⇒ 抛 `rhi_error("无效的缓冲区对象")`。
 

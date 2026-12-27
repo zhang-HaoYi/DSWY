@@ -19,6 +19,7 @@ set(MYLIB_ALL_TARGETS
     dswy_file
     dswy_argparse
     dswy_parser
+    dswy_audio
     dswy_runtime
     dswy_runtime_memory
     dswy_runtime_hwinfo

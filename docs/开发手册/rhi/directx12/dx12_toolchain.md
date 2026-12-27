@@ -31,25 +31,25 @@
 | `dxcompiler.dll`、`dxil.dll` | `<exe_dir>/` | `rhi::dxc::load()` 首查 exe 目录（DXC 1.10） |
 | `dx/linalg.h` | `<exe_dir>/DXC/include/dx/` | `rhi::dxc::include_dir()` 附加 `-I` 给 DXC |
 
-- 导出符号：`src/rhi/dx12_agility_exports.cpp` 定义 `extern "C" __declspec(dllexport) D3D12SDKVersion = 621` 与 `D3D12SDKPath = ".\D3D12\"`；经 `mylib_rhi_agility_exports` 静态库 + `mylib_rhi` 的 INTERFACE `/INCLUDE:D3D12SDKVersion` / `/INCLUDE:D3D12SDKPath` 拉入最终可执行文件（BUILD_INTERFACE 限定，安装树不引用该库）。
-- 部署钩子：`cmake/Platform.cmake` 的 `mylib_deploy_dx12_runtime(target)` 为可执行目标追加幂等 POST_BUILD；接入点为根 `CMakeLists.txt` 覆盖 `target_link_libraries`（不覆盖内建 `add_executable`，因 vcpkg toolchain 已覆盖该命令，二次覆盖会触发覆盖链递归）以及 `mylib_set_platform_definitions` / `mylib_set_platform_compile_options`。
+- 导出符号：`src/rhi/dx12_agility_exports.cpp` 定义 `extern "C" __declspec(dllexport) D3D12SDKVersion = 621` 与 `D3D12SDKPath = ".\D3D12\"`；经 `dswy_rhi_agility_exports` 静态库 + `dswy_rhi` 的 INTERFACE `/INCLUDE:D3D12SDKVersion` / `/INCLUDE:D3D12SDKPath` 拉入最终可执行文件（BUILD_INTERFACE 限定，安装树不引用该库）。
+- 部署钩子：`cmake/Platform.cmake` 的 `dswy_deploy_dx12_runtime(target)` 为可执行目标追加幂等 POST_BUILD；接入点为根 `CMakeLists.txt` 覆盖 `target_link_libraries`（不覆盖内建 `add_executable`，因 vcpkg toolchain 已覆盖该命令，二次覆盖会触发覆盖链递归）以及 `dswy_set_platform_definitions` / `dswy_set_platform_compile_options`。
 - 覆盖核对：2026-12-23 配置后 455 个含 `D3D12SDKVersion` 引用的 vcxproj 中 454 个带部署命令；未覆盖的 `tests/ai/tool/test_tool_exe_fixture` 是自包含 exe 格式 fixture，不调用 D3D12 API，缺失部署无运行时影响（已在检查点登记）。
 - 运行环境边界：本机驱动 621.40 实测 DX12 设备创建与既有测试正常；**驱动低于 621 时的运行时加载/回退行为未在本仓库验证，不作承诺**（Agility 1.621 加载失败风险，后续如需支持低版本驱动应先实测）。
 - 落位归属：部署文件落 `<exe_dir>`，该目录由目标自身输出目录决定；输出目录统一登记点、各目标修复落位与限制见 §3。
 
 ## 3. 输出目录统一登记与部署跟随
 
-构建树输出目录的统一登记点分两处：`cmake/Variables.cmake` 登记目录根变量与规则，`cmake/ModuleHelpers.cmake` 的 `mylib_set_output_directory` 是唯一登记函数。`Platform.cmake` 的 `mylib_deploy_dx12_runtime` 不决定产物落位，只把运行时分发文件复制到 `$<TARGET_FILE_DIR:target>`，因此部署目录始终跟随目标自身输出目录；dxcompiler.dll 等曾平铺在 `bin/<cfg>` 根，根因是 docker-helper 自身输出就在 `bin/<cfg>` 根，而不是部署口径。
+构建树输出目录的统一登记点分两处：`cmake/Variables.cmake` 登记目录根变量与规则，`cmake/ModuleHelpers.cmake` 的 `dswy_set_output_directory` 是唯一登记函数。`Platform.cmake` 的 `dswy_deploy_dx12_runtime` 不决定产物落位，只把运行时分发文件复制到 `$<TARGET_FILE_DIR:target>`，因此部署目录始终跟随目标自身输出目录；dxcompiler.dll 等曾平铺在 `bin/<cfg>` 根，根因是 docker-helper 自身输出就在 `bin/<cfg>` 根，而不是部署口径。
 
 | 类别 | 登记方式 | 落位（构建根 Windows 为 build/，Linux 为 build-linux/） |
 |---|---|---|
-| 交付物可执行 | `mylib_set_output_directory(<target> KIND executable [NAME <交付物名称>])` | `<构建根>/bin/<cfg>/<交付物名称>/`，NAME 缺省取目标名 |
-| 测试可执行 | `mylib_set_output_directory(<target> KIND test MODULE <模块>)` | `<构建根>/tests/<cfg>/<模块>/` |
-| 模块库 | `mylib_set_output_directory(<target> KIND library MODULE <模块>)` | `<构建根>/src/<模块>/<cfg>/`，与既有模块库默认落位一致 |
+| 交付物可执行 | `dswy_set_output_directory(<target> KIND executable [NAME <交付物名称>])` | `<构建根>/bin/<cfg>/<交付物名称>/`，NAME 缺省取目标名 |
+| 测试可执行 | `dswy_set_output_directory(<target> KIND test MODULE <模块>)` | `<构建根>/tests/<cfg>/<模块>/` |
+| 模块库 | `dswy_set_output_directory(<target> KIND library MODULE <模块>)` | `<构建根>/src/<模块>/<cfg>/`，与既有模块库默认落位一致 |
 
 - `<cfg>` 由生成器表达式 `$<CONFIG>` 求值：VS 多配置生成器按 Debug/Release 等分目录，Ninja 与 Unix Makefiles 单配置生成器取 `CMAKE_BUILD_TYPE`；新目标不用再手写 `RUNTIME_OUTPUT_DIRECTORY_DEBUG/_RELEASE`。
 - 登记函数同时设置 `RUNTIME_OUTPUT_DIRECTORY`、`LIBRARY_OUTPUT_DIRECTORY`、`ARCHIVE_OUTPUT_DIRECTORY`、`PDB_OUTPUT_DIRECTORY`、`COMPILE_PDB_OUTPUT_DIRECTORY`，MSVC 的 PDB 与产物同目录。
-- 新目标接入：在 `add_executable` 或 `add_library` 之后调用一次 `mylib_set_output_directory`，不手写输出属性。
+- 新目标接入：在 `add_executable` 或 `add_library` 之后调用一次 `dswy_set_output_directory`，不手写输出属性。
 - 既有逐目标输出设置（全仓 OUTPUT_DIRECTORY 属性约 74 行）保持原样：examples 已是 `bin/<cfg>/<交付物名称>`，tests 已在各模块 CMakeLists 用 `tests/$<CONFIG>/<模块>`；本轮只把未配置或配置错误的 4 个目标接入登记点，不重排既有设置。
 - `CMAKE_BINARY_DIR` 在 Variables.cmake 被 include 时（project() 之前）已可用；多配置与单配置生成器共用同一写法。
 
@@ -60,13 +60,13 @@
 | docker-helper | `build/bin/<cfg>/docker-helper.exe`（平铺 bin/<cfg> 根） | `build/bin/<cfg>/docker-helper/docker-helper.exe` |
 | my-cloud | `build/examples/my-cloud/<cfg>/my-cloud.exe`（未配置，落当前二进制目录） | `build/bin/<cfg>/my-cloud/my-cloud.exe` |
 | my-cloud-server | `build/examples/my-cloud/<cfg>/my-cloud-server.exe` | `build/bin/<cfg>/my-cloud/my-cloud-server.exe` |
-| mylib_runtime_hwinfo | `build/<cfg>/mylib_runtime_hwinfo.lib`（平铺构建根） | `build/src/runtime/<cfg>/mylib_runtime_hwinfo.lib`（Debug 的 PDB 同目录；Release 当前全局配置不产 PDB） |
+| dswy_runtime_hwinfo | `build/<cfg>/dswy_runtime_hwinfo.lib`（平铺构建根） | `build/src/runtime/<cfg>/dswy_runtime_hwinfo.lib`（Debug 的 PDB 同目录；Release 当前全局配置不产 PDB） |
 
-- docker-helper 的 `res/docker-web.html` POST_BUILD 用 `$<TARGET_FILE_DIR:docker-helper>`，随 exe 落 `bin/<cfg>/docker-helper/res/`；vcpkg app-local 复制的 `libcrypto-3-x64.dll`、`libssl-3-x64.dll` 与 `mylib_deploy_dx12_runtime` 复制的 `D3D12/`、`DXC/`、`dxcompiler.dll`、`dxil.dll` 均落到新 exe 目录。
+- docker-helper 的 `res/docker-web.html` POST_BUILD 用 `$<TARGET_FILE_DIR:docker-helper>`，随 exe 落 `bin/<cfg>/docker-helper/res/`；vcpkg app-local 复制的 `libcrypto-3-x64.dll`、`libssl-3-x64.dll` 与 `dswy_deploy_dx12_runtime` 复制的 `D3D12/`、`DXC/`、`dxcompiler.dll`、`dxil.dll` 均落到新 exe 目录。
 - my-cloud 不链接 RHI，但根 `CMakeLists.txt` 的 `target_link_libraries` 包装当前对全部可执行目标调用部署函数（该行为用户已裁定 A：保持现状、后续再议），故其 exe 目录同样带 D3D12/DXC 副本；`libcrypto/libssl` 来自 OpenSSL app-local。
-- 部署口径不变：`mylib_deploy_dx12_runtime` 仍按 `$<TARGET_FILE_DIR:target>` 复制，每 exe 一份 dxcompiler.dll 的冗余不收敛。
+- 部署口径不变：`dswy_deploy_dx12_runtime` 仍按 `$<TARGET_FILE_DIR:target>` 复制，每 exe 一份 dxcompiler.dll 的冗余不收敛。
 - 顶层伞状主库 dswy 仍按历史默认落 `build/<cfg>/dswy.lib`，本轮不移动（用户已裁定 A：保持现状，后续再议）；新增顶层库目标按模块登记，不再平铺构建根。
-- 旧平铺产物只记录不删除（用户已裁定 A：保持现状，后续再议）：`build/bin/<cfg>/` 根下的 docker-helper.exe、D3D12/、DXC/、dxcompiler.dll、dxil.dll、libcrypto-3-x64.dll、libssl-3-x64.dll、res/，`build/<cfg>/mylib_runtime_hwinfo.lib/.pdb`，以及 `build/examples/my-cloud/<cfg>/` 下 T5 前的旧 `my-cloud*.exe`；新产物已落新位置，旧文件无目标引用，清理后续再议。
+- 旧平铺产物只记录不删除（用户已裁定 A：保持现状，后续再议）：`build/bin/<cfg>/` 根下的 docker-helper.exe、D3D12/、DXC/、dxcompiler.dll、dxil.dll、libcrypto-3-x64.dll、libssl-3-x64.dll、res/，`build/<cfg>/dswy_runtime_hwinfo.lib/.pdb`，以及 `build/examples/my-cloud/<cfg>/` 下 T5 前的旧 `my-cloud*.exe`；新产物已落新位置，旧文件无目标引用，清理后续再议。
 
 ### 3.2 限制
 
@@ -82,7 +82,7 @@
 | `rhi::dxc::compile(source, extra_args, out, error)` | 固定 `cs_6_2` | 既有入口，行为不变 |
 | `rhi::dxc::compile_with_profile(source, profile, extra_args, out, error)` | 调用方指定 | 新入口；`cs_6_10` 路径附加 `-enable-16bit-types` 与 `-I <exe_dir>/DXC/include` |
 
-- `include/rhi/directx12/dx12_shader.h` 的 `dx12_shader`：cfg.name 含 `_sm610` 且 `RHI_SM610_LINALG` 开启 ⇒ compute 阶段走 DXC `cs_6_10`；name 含 `_fp16_native` ⇒ 仍走 DXC `cs_6_2`；其余照旧 D3DCompile/fxc `cs_5_1`。
+- `include/rhi/directx12/dx12_shader.h` 的 `dx12_shader`：cfg.name 含 `_sm610` 且 `DSWY_RHI_SM610_LINALG` 开启 ⇒ compute 阶段走 DXC `cs_6_10`；name 含 `_fp16_native` ⇒ 仍走 DXC `cs_6_2`；其余照旧 D3DCompile/fxc `cs_5_1`。
 - 开关关闭时 `_sm610` 标记不生效（回退既有路径）；`probe_dx12_sm610_linalg()` 用 DXC 1.10 编译最小 `dx/linalg` 着色器（F16 Matrix Splat + Multiply）验证静态编译能力并写缓存。
 - 不做 LinAlg 内核实现；不使用已弃用的 SM 6.9 Cooperative Vector 路线。
 
@@ -109,7 +109,7 @@
 
 | 开关 | 缺省 | 作用 |
 |---|---|---|
-| `RHI_SM610_LINALG` | 关 | 开：允许 `_sm610` 选择/编译路径；关：全部回退既有路径 |
+| `DSWY_RHI_SM610_LINALG` | 关 | 开：允许 `_sm610` 选择/编译路径；关：全部回退既有路径 |
 
 - 新增测试：`tests/rhi/test_rhi_dx12_toolchain.cpp`（6 例：Agility 导出与运行时版本、DXC 版本/加载位置、cs_6_2 与 cs_6_10+dx/linalg 静态编译、静态探针、选择层能力轴唯一名、EMULATED 分类）。
 - 回归：`test_rhi_dx12` 13 例 11 过（既有 vector_add/grayscale_conversion X3000 红）、`test_device_caps` 4/4、`test_fp16_ops` 33/33、`test_v3_train_fp16` 4/4；`bench_train_perf` 单次 batch median 97.2054 ms/图（非清洁窗）。
@@ -118,4 +118,4 @@
 
 - 2026-12-23 实现轮：DXC 手工静态编译（从 DXC NuGet 包临时提取的 `dxc.exe`，仓库未收存：`dxc.exe -T cs_6_10 -E main -enable-16bit-types -I third_party/dxc-1.10.2611.19/include ...`）输出 DXIL 成功；库内路径经 `test_rhi_dx12_toolchain` 6/6 通过。
 - 原始日志：`%TEMP%\\t16_impl_20261223\\`（实现轮证据目录，含 test 运行日志、bench 日志、下载与配置日志）。
-- 2026-12-26 T5 实现轮：`cmake -S . -B build` exit 0；`cmake --build build --config Release --target docker-helper my-cloud mylib_runtime_hwinfo dswy model test_hwinfo_snapshot` exit 0；`my-cloud-server` 单独构建 exit 0；Debug 抽查（mylib_runtime_hwinfo、docker-helper、test_hwinfo_snapshot）exit 0。docker-helper.exe 与 D3D12/、DXC/、dxcompiler.dll、dxil.dll、libcrypto-3-x64.dll、libssl-3-x64.dll、res/ 落 `build/bin/Release/docker-helper/`；my-cloud.exe 与 my-cloud-server.exe 落 `build/bin/Release/my-cloud/`；mylib_runtime_hwinfo.lib 落 `build/src/runtime/Release/`，Debug 的 lib 与 pdb 同落 `build/src/runtime/Debug/`；既有 model.exe 仍落 `build/bin/Release/model/`，test_hwinfo_snapshot.exe 仍落 `build/tests/Release/runtime/`，Release 与 Debug 均 5/5 通过。`cmake/Platform.cmake` 零改动；旧平铺产物按用户要求保留未清。
+- 2026-12-26 T5 实现轮：`cmake -S . -B build` exit 0；`cmake --build build --config Release --target docker-helper my-cloud dswy_runtime_hwinfo dswy model test_hwinfo_snapshot` exit 0；`my-cloud-server` 单独构建 exit 0；Debug 抽查（dswy_runtime_hwinfo、docker-helper、test_hwinfo_snapshot）exit 0。docker-helper.exe 与 D3D12/、DXC/、dxcompiler.dll、dxil.dll、libcrypto-3-x64.dll、libssl-3-x64.dll、res/ 落 `build/bin/Release/docker-helper/`；my-cloud.exe 与 my-cloud-server.exe 落 `build/bin/Release/my-cloud/`；dswy_runtime_hwinfo.lib 落 `build/src/runtime/Release/`，Debug 的 lib 与 pdb 同落 `build/src/runtime/Debug/`；既有 model.exe 仍落 `build/bin/Release/model/`，test_hwinfo_snapshot.exe 仍落 `build/tests/Release/runtime/`，Release 与 Debug 均 5/5 通过。`cmake/Platform.cmake` 零改动；旧平铺产物按用户要求保留未清。

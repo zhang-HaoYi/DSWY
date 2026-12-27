@@ -26,7 +26,7 @@
 ## 2. 引入方式与依赖
 
 ```cpp
-#include <rhi/vulkan/vk_buffer_pool.h>   // 仅 MYLIB_RHI_HAS_VULKAN 构建有效
+#include <rhi/vulkan/vk_buffer_pool.h>   // 仅 DSWY_RHI_HAS_VULKAN 构建有效
 ```
 
 依赖：`../buffer_pool.h`（**含 `AI/network/gpu/gpu_backend.h` 反向依赖——照收不解耦**）、`vk_resources.h`、`vk_vram_monitor.h`。构造需要 `shared_ptr<vk_gpu_core>`（设备无效抛 `rhi_error`）；**必须以 `shared_ptr` 持有**（`enable_shared_from_this`，`acquire` 的 `gpu_tensor` 删除器捕获 self 保活池）。

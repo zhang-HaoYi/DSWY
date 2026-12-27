@@ -1,6 +1,6 @@
 # screenshot_hook 模块手册
 
-> 适用范围：`include/CV/capture/screenshot_hook/` 与 `src/CV/capture/screenshot_hook/`，目标 `mylib_cv_screenshot_hook`（联合聚合 STATIC 库）。
+> 适用范围：`include/CV/capture/screenshot_hook/` 与 `src/CV/capture/screenshot_hook/`，目标 `dswy_cv_screenshot_hook`（联合聚合 STATIC 库）。
 > 职责：CV 与 rhi::hook 联合截图统一入口——同一 `grab_screenshot` API 传不同 `capture_scheme` 即切换 gdi/gdi_plus/bitblt/dx12/opengl/vulkan 六值；系统三值保持 T1 内置实现，rhi 三值经覆盖工厂调 rhi present 钩子抓帧转 cv::Mat（BGR）。
 > 交叉链接：[screenshot.md](./screenshot.md)、[../../rhi/hook/rhi_hook.md](../../rhi/hook/rhi_hook.md)、[../README.md](../README.md)、验收测试 `tests/cv/capture/test_cv_screenshot_hook.cpp`。
 
@@ -19,12 +19,12 @@
 
 | 项 | 说明 |
 |---|---|
-| 职责边界 | 聚合链接 T1 的 `mylib_cv_screenshot` 与 T2 的 `mylib_rhi_hook`，自身不写业务桥接逻辑（C9）；六 scheme 经同一 `TypeRegistry` 分派 |
-| 目标名 | `mylib_cv_screenshot_hook`，经 `mylib_add_library(NAME cv_screenshot_hook TYPE STATIC)` 创建，遵循 C1 `mylib_` 前缀 |
+| 职责边界 | 聚合链接 T1 的 `dswy_cv_screenshot` 与 T2 的 `dswy_rhi_hook`，自身不写业务桥接逻辑（C9）；六 scheme 经同一 `TypeRegistry` 分派 |
+| 目标名 | `dswy_cv_screenshot_hook`，经 `dswy_add_library(NAME cv_screenshot_hook TYPE STATIC)` 创建，遵循 C1 `dswy_` 前缀 |
 | 命名 | 命名空间 `CV::capture::screenshot_hook`；蛇形小写函数与大驼峰类型；成员无（聚合入口无状态类） |
-| 返回值 | `mylib::result<cv::Mat>`，失败码为 `mylib::error_code`（unsupported / internal_error 等） |
+| 返回值 | `dswy::result<cv::Mat>`，失败码为 `dswy::error_code`（unsupported / internal_error 等） |
 | 颜色约定 | 输出 `cv::Mat` 为 `CV_8UC3` BGR；rhi 原生像素 BGRA（DX12）/ RGBA（GL）按 backend 转 BGR |
-| 平台 | 联合构建下六值均可选；`RHI_HOOK_ENABLE=0`（Release / MYLIB_DEBUG_LAYER=OFF）时 rhi 三值走软失败分支，编译不依赖钩子符号 |
+| 平台 | 联合构建下六值均可选；`RHI_HOOK_ENABLE=0`（Release / DSWY_DEBUG_LAYER=OFF）时 rhi 三值走软失败分支，编译不依赖钩子符号 |
 
 <a id="2"></a>
 ## 2. 文件清单与依赖
@@ -33,19 +33,19 @@
 |---|---|---|
 | `include/CV/capture/screenshot_hook/screenshot_hook.h` | 公共头 | 统一转发入口、`set_active_context` / `get_active_context`、`install_rhi_overrides` |
 | `src/CV/capture/screenshot_hook/screenshot_hook.cpp` | 实现 TU | 覆盖工厂安装、context 注入、rhi 抓帧转 cv::Mat、`#if RHI_HOOK_ENABLE` 门控 |
-| `src/CV/capture/screenshot_hook/CMakeLists.txt` | 构建 | `mylib_cv_screenshot_hook` 目标定义，聚合链接两库 + runtime 三库 |
+| `src/CV/capture/screenshot_hook/CMakeLists.txt` | 构建 | `dswy_cv_screenshot_hook` 目标定义，聚合链接两库 + runtime 三库 |
 | `tests/cv/capture/test_cv_screenshot_hook.cpp` | 测试 | debug::test 验收，注册 CTest |
 
 依赖（显式直接链接，不经伞状、不 find_package 传递 runtime）：
 
 | 依赖 | 用途 |
 |---|---|
-| `mylib_cv_screenshot` | T1 系统截图实现与 `strategy_registry` / `grab_screenshot` 统一分派 |
-| `mylib_rhi_hook` | T2 present 钩子：`install_default_hook` / `capture_present_frame` |
-| `mylib_runtime` | 线程池（异步由 T1 入口承载）、`get_pool().is_initialized()` 守卫 |
-| `mylib_runtime_memory` | `MemoryToken` + `BufferPool`（经 T1/T2 传递） |
-| `mylib_runtime_registry` | `TypeRegistry` 按 scheme 覆盖无参工厂（键名带 `screenshot.` 前缀） |
-| OpenCV 4.x | `cv::Mat`；缺失时宏 `MYLIB_CV_HAS_OPENCV=0`，rhi 抓帧分支返回 unsupported |
+| `dswy_cv_screenshot` | T1 系统截图实现与 `strategy_registry` / `grab_screenshot` 统一分派 |
+| `dswy_rhi_hook` | T2 present 钩子：`install_default_hook` / `capture_present_frame` |
+| `dswy_runtime` | 线程池（异步由 T1 入口承载）、`get_pool().is_initialized()` 守卫 |
+| `dswy_runtime_memory` | `MemoryToken` + `BufferPool`（经 T1/T2 传递） |
+| `dswy_runtime_registry` | `TypeRegistry` 按 scheme 覆盖无参工厂（键名带 `screenshot.` 前缀） |
+| OpenCV 4.x | `cv::Mat`；缺失时宏 `DSWY_CV_HAS_OPENCV=0`，rhi 抓帧分支返回 unsupported |
 
 <a id="3"></a>
 ## 3. 统一 API 与分派
@@ -88,7 +88,7 @@
 1. **聚合链接（C9）**：本库只写「安装覆盖 + 转发入口」，不重写系统截图也不重写钩子抓帧逻辑；系统三值委托 T1，rhi 三值委托 T2。
 2. **范围正交**：`capture_scope` 与 scheme 正交；rhi 三值的窗口范围语义由传入 `context` 绑定的 present 帧提供（不先抓全屏再裁剪），全屏为默认。
 3. **依赖单向**：CV → rhi_hook，rhi 不反向依赖 CV；本库经聚合链接实现单向引用。
-4. **关闭态软失败**：Release / `MYLIB_DEBUG_LAYER=OFF` 下钩子整头为空，rhi 三值返回 unsupported 且编译通过；system 三值不受影响。
+4. **关闭态软失败**：Release / `DSWY_DEBUG_LAYER=OFF` 下钩子整头为空，rhi 三值返回 unsupported 且编译通过；system 三值不受影响。
 5. **帧号透传**：每次覆盖工厂抓取前调用 `next_frame_number()` 生成单调帧号，透传到 `frame_capture.frame_number`。
 
 <a id="6"></a>
@@ -126,9 +126,9 @@ int main() {
 <a id="7"></a>
 ## 7. 易错点
 
-> 注意：rhi 三值在独立 `mylib_cv_screenshot` 构建下恒返回 unsupported。必须链接聚合库 `mylib_cv_screenshot_hook` 才启用，不要误判为缺陷。
+> 注意：rhi 三值在独立 `dswy_cv_screenshot` 构建下恒返回 unsupported。必须链接聚合库 `dswy_cv_screenshot_hook` 才启用，不要误判为缺陷。
 
-> 注意：`RHI_HOOK_ENABLE=0`（Release / MYLIB_DEBUG_LAYER=OFF）下钩子整头为空，rhi 三值走软失败分支返回 unsupported，编译不会失败；若需要 rhi 抓帧须以 Debug / MYLIB_DEBUG_LAYER=ON 构型构建。
+> 注意：`RHI_HOOK_ENABLE=0`（Release / DSWY_DEBUG_LAYER=OFF）下钩子整头为空，rhi 三值走软失败分支返回 unsupported，编译不会失败；若需要 rhi 抓帧须以 Debug / DSWY_DEBUG_LAYER=ON 构型构建。
 
 > 注意：覆盖工厂无参，`context*` 必须经 `set_active_context` 或 `grab_screenshot_with_context` 注入；直接调 T1 的 `screenshot::grab_screenshot(dx12, ...)` 不会自动安装本库覆盖工厂，故不会启用 rhi 抓帧。
 

@@ -1,18 +1,23 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 // ============================================================================
-// Whole-head #if RHI_DEBUG_ENABLE wrap (R2, plan section 6 R2 "exit report".)
-// Closed state (RHI_DEBUG_ENABLE == 0): this header contributes NO type, NO
+// Whole-head #if DSWY_RHI_DEBUG_ENABLE wrap (R2, plan section 6 R2 "exit report".)
+// Closed state (DSWY_RHI_DEBUG_ENABLE == 0): this header contributes NO type, NO
 // function and NO string -- the only shape that satisfies C3 zero-cost-when-off.
 // rhi_debug_config.h (macro layer) is included unconditionally BEFORE the #if:
-// it is the single definition point of RHI_DEBUG_ENABLE (inclusion-order rule).
+// it is the single definition point of DSWY_RHI_DEBUG_ENABLE (inclusion-order rule).
 // Shape per plan section 6 R1 "C3 landing" (whole-head wrap): #pragma once ->
 // switch -> #if wrapping both the #include block and the namespace open/close.
 // Wrapping only the inside of the namespaces unbalances the braces (C1075).
 #include "rhi_debug_config.h"
 #include "../../debug/exit_io.hpp"  // T3：退出期安全写共享原语
 
-#if RHI_DEBUG_ENABLE // whole-head wrap: closed state => this header is empty
+#if DSWY_RHI_DEBUG_ENABLE // whole-head wrap: closed state => this header is empty
 
 /**
  * @file debug_exit_report.h
@@ -31,7 +36,7 @@
  * 风险论证与直接 I/O 纪律已统一收敛到 include/debug/exit_io.hpp，本文件不再复述。
  * 本文件只采集快照与组织报告文本；写句柄、一次性闸门与 fflush/fclose 全部调用
  * debug::detail::exit_write_file / exit_claim_once。路径取环境变量
- * MYLIB_RHI_DEBUG_REPORT，未设则写 stderr。详见 docs/开发手册/debug/exit_io.md。
+ * DSWY_RHI_DEBUG_REPORT（兼容旧键 DSWY_RHI_DEBUG_REPORT），未设则写 stderr。详见 docs/开发手册/debug/exit_io.md。
  *
  * @see rhi::debug::debug_context
  * @see docs/compose/plans/2026-11-29-rhi-debug-layer-rework.md section 6 R2
@@ -44,10 +49,18 @@
 #include <cstdlib>
 #include <cstdint>
 
-// GPU 时间轴是 T1 的活跃设施（自洽开关 MYLIB_PERF_TIMELINE，不叠加第二层），
+// GPU 时间轴是 T1 的活跃设施（自洽开关 DSWY_PERF_TIMELINE，不叠加第二层），
 // 见方案 section 4「perf_timeline.h 不做整头包裹」。
 #include "perf_timeline.h"
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace debug {
 
@@ -81,7 +94,7 @@ inline exit_report_snapshot collect_exit_report_snapshot() {
     s.cpu_time_ms = st.cpu_time_ms;
 
     // GPU 时间轴：可用性如实上报，不可用不伪造（方案 section 3「明确不做」）
-#if MYLIB_PERF_TIMELINE
+#if DSWY_PERF_TIMELINE
     if (perf_timeline* tl = get_perf_timeline(); tl != nullptr) {
         s.timeline_available = tl->available();
         s.timeline_backend = tl->backend_name();
@@ -149,11 +162,12 @@ inline bool write_exit_report_once() {
     if (!::debug::detail::exit_claim_once()) return false;
 
     const exit_report_snapshot s = collect_exit_report_snapshot();
-    // 目标句柄：MYLIB_RHI_DEBUG_REPORT 指定文件（追加写），未设则 stderr。
-    // 打开失败时沿用原行为回退 stderr，不静默丢报告。
-    if (const char* path = std::getenv("MYLIB_RHI_DEBUG_REPORT"); path && *path) {
+    // 目标句柄：DSWY_RHI_DEBUG_REPORT 指定文件（追加写，兼容旧键 DSWY_RHI_DEBUG_REPORT），
+    // 未设则 stderr；打开失败时沿用原行为回退 stderr，不静默丢报告。
+    std::string report_path;
+    if (dswy::debug::env_on(DSWY_RHI_DEBUG_REPORT, report_path) && !report_path.empty()) {
         const auto writer = [&s](std::FILE* out) { detail::report_body(out, s); };
-        if (::debug::detail::exit_write_file_callback(path, writer, true)) return true;
+        if (::debug::detail::exit_write_file_callback(report_path.c_str(), writer, true)) return true;
     }
     detail::report_body(stderr, s);
     std::fflush(stderr);
@@ -163,4 +177,4 @@ inline bool write_exit_report_once() {
 } // namespace debug
 } // namespace rhi
 
-#endif // RHI_DEBUG_ENABLE -- whole-head wrap end
+#endif // DSWY_RHI_DEBUG_ENABLE -- whole-head wrap end

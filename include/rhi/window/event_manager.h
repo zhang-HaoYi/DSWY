@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file event_manager.h
  * @brief 事件管理系统 - 单例模式
@@ -9,17 +14,26 @@
  */
 
 #include "event.h"
+#include "../../config.hpp"
 #include <unordered_map>
 #include <vector>
 #include <memory>
 #include <algorithm>
 #include <atomic>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace win {
 
     using listener_id = uint64_t;
 
-    class event_manager {
+    class DSWY_API event_manager {
     private:
         struct listener_info {
             event_callback callback;
@@ -244,6 +258,6 @@ namespace win {
         }
     };
 
-    extern event_manager& g_event_manager;
+    extern DSWY_API event_manager& g_event_manager;
 
 }

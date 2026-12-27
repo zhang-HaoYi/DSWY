@@ -11,6 +11,23 @@
 
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
+
 namespace CV::capture::screenshot {
 
 // 截图方案：六值齐全，蛇形小写；系统三值独立实现。
@@ -55,12 +72,12 @@ struct capture_scope {
 };
 
 // 将 scheme 转为稳定字符串名（蛇形小写），用于日志与注册表键映射。
-const char* to_string(capture_scheme scheme) noexcept;
+DSWY_API const char* to_string(capture_scheme scheme) noexcept;
 
 // 由字符串名解析 scheme；未知字符串返回 false。
-bool parse_scheme(const char* name, capture_scheme& out_scheme) noexcept;
+DSWY_API bool parse_scheme(const char* name, capture_scheme& out_scheme) noexcept;
 
 // scheme 对应的注册表键（加 screenshot. 前缀防冲突）。
-const char* registry_key(capture_scheme scheme) noexcept;
+DSWY_API const char* registry_key(capture_scheme scheme) noexcept;
 
 }  // namespace CV::capture::screenshot

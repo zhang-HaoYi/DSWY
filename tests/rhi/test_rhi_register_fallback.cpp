@@ -7,11 +7,11 @@
 //      直接 rhi::create_context() 也能成功——backend_registry::instance()
 //      首用防御注册兜底，注册符号引用本身拉入各后端 register TU，
 //      不依赖静态自动注册对象、不依赖链接器 WHOLE_ARCHIVE 行为。
-//   2) 报错口径（**双断言动态**，随本构建实际注册状态判定，带 vk / 不带 vk
+//   2) 报错口径（双断言动态，随本构建实际注册状态判定，带 vk / 不带 vk
 //      两种构建都要绿）：
-//      ① 本构建中**未注册**的后端必须抛「未注册」类 rhi_error
+//      ① 本构建中未注册的后端必须抛「未注册」类 rhi_error
 //         （文案含"未注册"；非静默空注册、非空指针崩溃）；
-//      ② **已注册**的后端不得抛「未注册」——骨架期 Vulkan 抛
+//      ② 已注册的后端不得抛「未注册」——骨架期 Vulkan 抛
 //         backend_not_implemented 或其他初始化异常（独立于未注册信号，
 //         测试可区分）。不带 vk 构建下 vulkan 未注册 ⇒ 由 ① 覆盖，
 //         并断言「宏未定义 ⇒ vulkan 不注册（自动跳过）」。
@@ -21,6 +21,7 @@
 // （符号「声明在头、实现随库、最终 exe 解析」拓扑的直接推论）。
 // ==============================================================================
 
+#include "debug/test.hpp"
 #include "rhi/context.h"
 #include "rhi/force_register_all.h"
 #include "rhi/backend_registry.h"
@@ -32,22 +33,21 @@
 
 namespace {
 
-int g_failures = 0;
-
-void check(bool cond, const std::string& what) {
-    if (cond) {
-        std::cout << "  [PASS] " << what << "\n";
-    } else {
-        std::cout << "  [FAIL] " << what << "\n";
-        ++g_failures;
-    }
-}
+// DEBUG_EXPECT_TRUE 在调用点记录行号与失败计数；失败时补打上下文说明
+#define RHI_CHECK(cond, what)                                                  \
+    do {                                                                       \
+        const bool rhi_check_value = (cond);                                   \
+        DEBUG_EXPECT_TRUE(rhi_check_value);                                    \
+        if (!rhi_check_value) {                                                \
+            std::cout << "  [FAIL] " << (what) << "\n";                       \
+        }                                                                      \
+    } while (0)
 
 // 本构建中第一个可用的后端（由存在性宏决定，与链接的后端库一致）
 rhi::backend_type first_available_backend() {
-#if defined(MYLIB_RHI_HAS_OPENGL)
+#if defined(DSWY_RHI_HAS_OPENGL)
     return rhi::backend_type::opengl;
-#elif defined(MYLIB_RHI_HAS_DX12)
+#elif defined(DSWY_RHI_HAS_DX12)
     return rhi::backend_type::directx12;
 #else
     return rhi::backend_type::none;
@@ -67,13 +67,13 @@ const char* backend_name(rhi::backend_type t) {
 
 } // namespace
 
-int main() {
+DEBUG_TEST(rhi_register_fallback, defensive_path_and_error_semantics) {
     std::cout << "=== RHI register fallback test (defensive path, no force_register_all) ===\n";
 
     const rhi::backend_type target = first_available_backend();
     if (target == rhi::backend_type::none) {
         std::cout << "  [SKIP] no RHI backend built in this configuration\n";
-        return 0;
+        return;
     }
 
     // ── 反转（防剥离门）：全程不调 force_register_all，直接走 create ──
@@ -84,12 +84,13 @@ int main() {
     } catch (const std::exception& e) {
         std::cout << "  [FAIL] create_context(" << backend_name(target)
                   << ") threw without explicit force_register_all: " << e.what() << "\n";
-        return EXIT_FAILURE;
+        DEBUG_EXPECT_TRUE(false);
+        return;
     }
-    check(ctx != nullptr, std::string("create_context(") + backend_name(target) +
+    RHI_CHECK(ctx != nullptr, std::string("create_context(") + backend_name(target) +
                               ") succeeded without force_register_all (defensive fallback)");
     if (ctx) {
-        check(ctx->get_backend_type() == target,
+        RHI_CHECK(ctx->get_backend_type() == target,
               "created context reports the requested backend type");
         ctx->shutdown();
         ctx.reset();
@@ -98,17 +99,17 @@ int main() {
     // ── 幂等：显式 force_register_all 反复调用，注册表不膨胀 ──
     const int first  = rhi::force_register_all();
     const int second = rhi::force_register_all();
-    check(first > 0, "force_register_all() registers at least one backend");
-    check(first == second, "force_register_all() is idempotent (stable return count)");
+    RHI_CHECK(first > 0, "force_register_all() registers at least one backend");
+    RHI_CHECK(first == second, "force_register_all() is idempotent (stable return count)");
 
     const auto types = rhi::backend_registry::instance().get_registered_types();
-    check(static_cast<int>(types.size()) == first,
+    RHI_CHECK(static_cast<int>(types.size()) == first,
           "registry size equals force_register_all() count (no duplicate inserts)");
 
     // ── 报错口径（双断言动态，C9 注册≠可用）──
     // 「未注册」信号：backend_registry::create_context 抛"未注册的渲染后端类型"、
     // context_factory::create 抛"后端未注册…"——两者文案均含"未注册"；
-    // 骨架期 Vulkan 的 backend_not_implemented 文案**不含**"未注册" ⇒ 可区分。
+    // 骨架期 Vulkan 的 backend_not_implemented 文案不含"未注册" ⇒ 可区分。
     auto is_unregistered_msg = [](const std::string& m) {
         return m.find("未注册") != std::string::npos;
     };
@@ -127,7 +128,7 @@ int main() {
         if (!reg.is_backend_registered(t)) { unregistered = t; break; }
     }
     if (unregistered == rhi::backend_type::none) {
-        check(true, "assertion 1 skipped: every candidate backend is registered in this build");
+        RHI_CHECK(true, "assertion 1 skipped: every candidate backend is registered in this build");
     } else {
         bool threw = false;
         bool unreg = false;
@@ -140,11 +141,11 @@ int main() {
             msg = e.what();
             unreg = is_unregistered_msg(msg);
         }
-        check(threw, std::string("assertion 1: create(") + backend_name(unregistered) +
+        RHI_CHECK(threw, std::string("assertion 1: create(") + backend_name(unregistered) +
                          ") [unregistered] throws instead of silent empty registration");
-        check(unreg, std::string("assertion 1: create(") + backend_name(unregistered) +
+        RHI_CHECK(unreg, std::string("assertion 1: create(") + backend_name(unregistered) +
                          ") [unregistered] error is the '未注册' class, msg=" + msg);
-        check(!msg.empty(), "thrown error carries a non-empty message");
+        RHI_CHECK(!msg.empty(), "thrown error carries a non-empty message");
     }
 
     // ② 已注册后端不得抛「未注册」（遍历本构建全部已注册后端；骨架期 vk 抛
@@ -165,12 +166,12 @@ int main() {
             unreg = is_unregistered_msg(msg);
         }
         std::string suffix = threw ? (", threw: " + msg) : std::string(", did not throw");
-        check(!unreg, std::string("assertion 2: registered backend create(") +
+        RHI_CHECK(!unreg, std::string("assertion 2: registered backend create(") +
                           backend_name(t) + ") must NOT throw the '未注册' error" + suffix);
     }
-    check(any_registered, "assertion 2: at least one backend is registered in this build");
+    RHI_CHECK(any_registered, "assertion 2: at least one backend is registered in this build");
 
-    // ③ T4 语义（C9 注册≠可用 的下一阶段）：已注册的 vulkan 创建必须**成功**
+    // ③ T4 语义（C9 注册≠可用 的下一阶段）：已注册的 vulkan 创建必须成功
     //    返回 vk_context（工厂真实化，T4 起不再抛 backend_not_implemented——
     //    该信号为 T3 骨架期语义，常量保留但工厂不再抛出）；创建出的上下文
     //    尚未经 initialize（is_valid false）。不带 vk 构建下宏未定义 ⇒
@@ -187,20 +188,20 @@ int main() {
             msg = e.what();
             unreg = is_unregistered_msg(msg);
         }
-        check(!threw, std::string("T4: create(vulkan) succeeds (real vk_context factory), msg=") + msg);
-        check(!unreg, "T4: create(vulkan) does NOT throw the '未注册' error");
+        RHI_CHECK(!threw, std::string("T4: create(vulkan) succeeds (real vk_context factory), msg=") + msg);
+        RHI_CHECK(!unreg, "T4: create(vulkan) does NOT throw the '未注册' error");
         if (vkctx) {
-            check(vkctx->get_backend_type() == rhi::backend_type::vulkan,
+            RHI_CHECK(vkctx->get_backend_type() == rhi::backend_type::vulkan,
                   "T4: created context reports backend_type::vulkan");
-            check(!vkctx->is_valid(),
+            RHI_CHECK(!vkctx->is_valid(),
                   "T4: created context is not valid until initialize() (factory returns uninitialized)");
             vkctx->shutdown();
         }
     } else {
-#if defined(MYLIB_RHI_HAS_VULKAN)
-        check(false, "MYLIB_RHI_HAS_VULKAN is defined but vulkan is NOT registered (gate mismatch)");
+#if defined(DSWY_RHI_HAS_VULKAN)
+        RHI_CHECK(false, "DSWY_RHI_HAS_VULKAN is defined but vulkan is NOT registered (gate mismatch)");
 #else
-        check(true, "no-vk build: vulkan not registered (auto-skipped, MYLIB_RHI_HAS_VULKAN undefined)");
+        RHI_CHECK(true, "no-vk build: vulkan not registered (auto-skipped, DSWY_RHI_HAS_VULKAN undefined)");
 #endif
     }
 
@@ -214,34 +215,34 @@ int main() {
         auto& registry = rhi::backend_registry::instance();
         registry.clear();
 
-#if defined(MYLIB_RHI_HAS_DX12) && defined(MYLIB_RHI_HAS_VULKAN)
+#if defined(DSWY_RHI_HAS_DX12) && defined(DSWY_RHI_HAS_VULKAN)
         rhi::directx12::register_backend();
         rhi::vulkan::register_vulkan_backend();
-        check(rhi::context_factory::select_backend() == rhi::backend_type::directx12,
+        RHI_CHECK(rhi::context_factory::select_backend() == rhi::backend_type::directx12,
               "auto order: {dx12, vulkan} -> select_backend picks directx12 (dx12 precedes vulkan)");
         registry.clear();
 #endif
 
-#if defined(MYLIB_RHI_HAS_VULKAN) && defined(MYLIB_RHI_HAS_OPENGL)
+#if defined(DSWY_RHI_HAS_VULKAN) && defined(DSWY_RHI_HAS_OPENGL)
         rhi::vulkan::register_vulkan_backend();
         rhi::opengl::register_backend();
-        check(rhi::context_factory::select_backend() == rhi::backend_type::vulkan,
+        RHI_CHECK(rhi::context_factory::select_backend() == rhi::backend_type::vulkan,
               "auto order: {vulkan, gl} -> select_backend picks vulkan (vulkan precedes opengl)");
         registry.clear();
 #endif
 
-#if defined(MYLIB_RHI_HAS_DX12) && defined(MYLIB_RHI_HAS_OPENGL) && !defined(MYLIB_RHI_HAS_VULKAN)
+#if defined(DSWY_RHI_HAS_DX12) && defined(DSWY_RHI_HAS_OPENGL) && !defined(DSWY_RHI_HAS_VULKAN)
         // 不带 vk 构建：Win 顺序仍为 dx12 → gl（vulkan 位自动跳过）
         rhi::directx12::register_backend();
         rhi::opengl::register_backend();
-        check(rhi::context_factory::select_backend() == rhi::backend_type::directx12,
+        RHI_CHECK(rhi::context_factory::select_backend() == rhi::backend_type::directx12,
               "auto order (no-vk): {dx12, gl} -> select_backend picks directx12");
         registry.clear();
 #endif
 
         // 恢复完整注册（force_register_all 幂等 emplace），供后续/复跑使用
         const int restored = rhi::force_register_all();
-        check(restored == first, "registry restored after auto-order probe (force_register_all count stable)");
+        RHI_CHECK(restored == first, "registry restored after auto-order probe (force_register_all count stable)");
     }
 
     // ── ⑤ C9 修复（T10.2）：已注册 vk 创建/initialize 失败 ⇒ 不再「不回退直接抛」──
@@ -249,11 +250,11 @@ int main() {
     //   记录原因 → 继续尝试后续候选；create_with_fallback 全部失败返回 nullptr（不抛），
     //   create_with_fallback_or_throw 全部失败才抛 rhi_error（文案带逐候选原因）。
     // 本段只登记 vk（auto 候选 dx12/vk/gl 中仅 vk 已注册）验证：
-    //   ① auto create_with_fallback **不抛异常**；
+    //   ① auto create_with_fallback 不抛异常；
     //   ② 结果只可能是「vk initialize 成功」或「nullptr（vk 失败，无其他候选）」；
     //   ③ select_with_report 的 vk 条目带 available 或可读失败原因；
     //   ④ 全失败时 or_throw 抛错且文案含候选链/原因。
-#if defined(MYLIB_RHI_HAS_VULKAN)
+#if defined(DSWY_RHI_HAS_VULKAN)
     {
         auto& registry = rhi::backend_registry::instance();
         registry.clear();
@@ -268,16 +269,16 @@ int main() {
             threw = true;
             msg = e.what();
         }
-        check(!threw,
+        RHI_CHECK(!threw,
               "T10.2/C9: auto create_with_fallback does NOT throw when vk fails, msg=" + msg);
         if (c) {
             // vk initialize 成功路径：无其他候选 ⇒ 选中 vk（RHI 通用工厂语义；
             // AI compute 侧另有排除，见 tests/rhi/test_rhi_fallback_matrix）
-            check(c->get_backend_type() == rhi::backend_type::vulkan,
+            RHI_CHECK(c->get_backend_type() == rhi::backend_type::vulkan,
                   "T10.2/C9: only registered candidate is vulkan ⇒ selected context is vk");
             c->shutdown();
         } else {
-            check(true,
+            RHI_CHECK(true,
                   "T10.2/C9: vk initialize failed ⇒ nullptr (no throw, no exception穿出)");
         }
 
@@ -293,8 +294,8 @@ int main() {
                 vk_reason_ok = a.available() || !a.reason.empty();
             }
         }
-        check(vk_seen, "T10.2/C9: selection report contains the vulkan candidate");
-        check(vk_reason_ok,
+        RHI_CHECK(vk_seen, "T10.2/C9: selection report contains the vulkan candidate");
+        RHI_CHECK(vk_reason_ok,
               "T10.2/C9: vulkan attempt carries available=true or a non-empty reason, reason=" +
                   vk_reason);
         if (sel.ctx) sel.ctx->shutdown();
@@ -310,14 +311,14 @@ int main() {
             or_msg = e.what();
         }
         if (oc) {
-            check(!or_threw,
+            RHI_CHECK(!or_threw,
                   "T10.2/C9: or_throw returns vk context when vk initialize succeeds");
             oc->shutdown();
         } else {
-            check(or_threw, "T10.2/C9: all candidates failed ⇒ or_throw throws rhi_error");
-            check(or_msg.find("候选链") != std::string::npos,
+            RHI_CHECK(or_threw, "T10.2/C9: all candidates failed ⇒ or_throw throws rhi_error");
+            RHI_CHECK(or_msg.find("候选链") != std::string::npos,
                   "T10.2/C9: or_throw message contains the candidate chain, msg=" + or_msg);
-            check(or_msg.find("Vulkan") != std::string::npos,
+            RHI_CHECK(or_msg.find("Vulkan") != std::string::npos,
                   "T10.2/C9: or_throw message contains the vulkan failure reason, msg=" + or_msg);
         }
 
@@ -326,7 +327,9 @@ int main() {
     }
 #endif
 
-    std::cout << (g_failures == 0 ? "=== ALL PASSED ===\n"
-                                  : "=== FAILED: " + std::to_string(g_failures) + " ===\n");
-    return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+int main(int argc, char** argv) {
+    ::debug::test::init(&argc, argv);
+    return ::debug::test::run_all_tests();
 }

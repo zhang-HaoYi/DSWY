@@ -13,8 +13,8 @@
 //      shutdown），dx12 在真机上 available()==true。
 //   4) rhi::buffer_handle（G3）结构语义：空句柄 / element_count / size_bytes。
 //
-// 无 DX12 环境行为（方案 §10-2 裁定）：打印 `[SKIP] no dx12 (feature_level
-// unavailable)` 并 **exit 77**（CTest SKIP_RETURN_CODE=77，见 tests/rhi/CMakeLists.txt），
+// 无 DX12 环境行为（方案 §10-2 裁定）：打印 [SKIP] no dx12 (feature_level
+// unavailable) 并 exit 77（CTest SKIP_RETURN_CODE=77，见 tests/rhi/CMakeLists.txt），
 // 不静默、不算失败。
 // ==============================================================================
 

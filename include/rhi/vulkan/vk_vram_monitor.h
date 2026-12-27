@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 // ============================================================================
 // include/rhi/vulkan/vk_vram_monitor.h — Vulkan 显存容量与使用量查询（T4c）
 //
@@ -7,19 +12,19 @@
 //   - total（容量口径）：VK_EXT_memory_budget 可用时取 vkGetPhysicalDeviceMemory2
 //     链 VkMemoryBudgetPropertiesEXT::budget（驱动允许的堆预算），否则回退
 //     device-local 堆容量（vkGetPhysicalDeviceMemoryProperties）。
-//   - used（已用量口径）：**本后端自身分配跟踪**（vk_gpu_core::own_allocated_bytes，
+//   - used（已用量口径）：本后端自身分配跟踪（vk_gpu_core::own_allocated_bytes，
 //     即 vkAllocateMemory 累计 − vkFreeMemory 累计）。
-//     为什么不采用硬件 heapUsage：本机显存报告存在**固定缺陷**（核显恒报 100%、
+//     为什么不采用硬件 heapUsage：本机显存报告存在固定缺陷（核显恒报 100%、
 //     <1G 独显也报 100%，用户确认）⇒ 硬件值不自洽、不可作断言基准。自分配
 //     跟踪自洽、相对变化可信（分配 +N 字节 ⇒ used 恰好 +N），符合「断言以
 //     相对变化/自洽为主」的验收口径。硬件原始值经 hardware_report() 暴露，
-//     仅供日志/诊断对照，**不入 used 账**。
+//     仅供日志/诊断对照，不入 used 账。
 //   - available()：核心状态可用即可查询（不依赖窗口/交换链）。
 //
 // 手册：docs/开发手册/rhi/vulkan/vk_vram_monitor.md（C12 同批产出）
 // ============================================================================
 
-#if defined(MYLIB_RHI_HAS_VULKAN)
+#if defined(DSWY_RHI_HAS_VULKAN)
 
 #include "vk_utils.h"
 #include "../../message/print.hpp"
@@ -28,6 +33,14 @@
 #include <cstdint>
 #include <memory>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace vulkan {
 
@@ -83,7 +96,7 @@ namespace vulkan {
         }
 
         /// 诊断：硬件原始报告（budget / heapUsage，按 device-local 堆索引）。
-        /// ⚠️ 本机该报告存在固定缺陷（恒 100%），仅供日志对照，不入 used 口径。
+        ///  本机该报告存在固定缺陷（恒 100%），仅供日志对照，不入 used 口径。
         bool hardware_report(size_t& budget, size_t& heap_usage) const {
             if (!m_core || m_core->physical == VK_NULL_HANDLE || !m_core->has_memory_budget_ext) {
                 return false;
@@ -115,4 +128,4 @@ namespace vulkan {
 } // namespace vulkan
 } // namespace rhi
 
-#endif // MYLIB_RHI_HAS_VULKAN
+#endif // DSWY_RHI_HAS_VULKAN

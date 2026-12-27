@@ -48,7 +48,7 @@
 | `#include` | `algorithm` | 由源码声明引入 |
 | `#include` | `unordered_set` | 由源码声明引入 |
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 

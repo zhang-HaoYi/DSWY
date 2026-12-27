@@ -1,23 +1,28 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file perf_timeline.h
  * @brief 性能时间戳的「总体抽象 + 后端挂载」——rhi debug 层新增顶层设施
  *
  * ## 职责
  *
- * 给上层（v3 执行器性能调试层）提供一个**与后端无关**的时间戳抽象：
+ * 给上层（v3 执行器性能调试层）提供一个与后端无关的时间戳抽象：
  * 帧起点/帧终点、成对打点（begin_mark/end_mark）、批量取回（collect）。
  * 真实实现由后端在自己的 register_backend() 里经 install_perf_timeline()
- * 幂等挂载到进程级槽位；**抽象头本身零后端依赖**——只含标准库，绝不把
+ * 幂等挂载到进程级槽位；抽象头本身零后端依赖——只含标准库，绝不把
  * windows.h / d3d12.h / GL 头拖进普通 TU（同 include/rhi/fp16_env.h 的写法：
  * 公共头零后端依赖 + 惰性钩子 + 缓存位）。
  *
  * ## 编译期开关（C1 铁律：关闭态零开销）
  *
- * 定义 MYLIB_PERF_PROFILE ⇒ MYLIB_PERF_TIMELINE = 1；中立头
- * include/debug/debug_config.hpp 的 MYLIB_DEBUG_PROFILE 为真时同样 = 1；
- * 两者都不为真 ⇒ = 0（外部直接定义 MYLIB_PERF_TIMELINE 仍是最高优先）。
+ * 定义 DSWY_PERF_PROFILE ⇒ DSWY_PERF_TIMELINE = 1；中立头
+ * include/debug/debug_config.hpp 的 DSWY_DEBUG_PROFILE 为真时同样 = 1；
+ * 两者都不为真 ⇒ = 0（外部直接定义 DSWY_PERF_TIMELINE 仍是最高优先）。
  * 关闭时整个接口定义消失（不是空函数体）：不留符号、不留字符串、
  * 不留分支——调用方同样必须整段 #if 包起来，见各后端实现头。
  *
@@ -27,15 +32,15 @@
  * - begin_frame()：帧起点；false ⇒ 本帧不打点（不要继续 begin_mark）。
  * - begin_mark() ：返回 slot 索引；失败返回 k_invalid_slot。
  * - end_mark()   ：关闭该 slot（未配对成功的 slot 在 collect 中被跳过）。
- * - end_frame()  ：帧终点，**不取回**（不阻塞）。
+ * - end_frame()  ：帧终点，不取回（不阻塞）。
  * - collect()    ：帧末调用一次，批量取回本帧各 mark；唯一允许阻塞的点。
  * - reset()      ：清空本帧账本（不销毁后端资源）。
  *
- * label 指针由**调用方保活**（实现只存指针，不复制字符串）。
+ * label 指针由调用方保活（实现只存指针，不复制字符串）。
  *
  * ## 与既有设施的关系（刻意不相关，避免激活死代码）
  *
- * 既有 include/rhi/debug/gpu_timer.h 是 **GL 专用**（GL_TIME_ELAPSED，硬依赖
+ * 既有 include/rhi/debug/gpu_timer.h 是 GL 专用（GL_TIME_ELAPSED，硬依赖
  * GL/glew.h，节点内阻塞取值），与「批量取回、后端无关」契约不同，本头既不
  * 复用它也不改它；同样不依赖 debug/resource_tracker、debug/profiler 等本层
  * 既有设施。
@@ -45,40 +50,34 @@
  */
 
 // ===== 编译期开关 =====
-// 三个来源，任一为真即开（写死字面量，不经 CMake option——方案 §4 用户裁定，
-// 避免触碰顶层 CMake 禁区）：
-//   ① MYLIB_PERF_TIMELINE 外部先定义 —— 最强，直接覆盖（探针/CI 反证用）；
-//   ② MYLIB_PERF_PROFILE 已定义 —— 保留原语义，它仍能单独开启时间轴；
-//   ③ 中立头 include/debug/debug_config.hpp 的 MYLIB_DEBUG_PROFILE 为真 ——
-//      用户裁定（L）：AI v3 的调试层一开，rhi 时间轴跟着开，不必再单独记一个宏。
-//      否则「v3 调试层已开、时间轴却是死代码」这种半开状态会一直存在。
-//
-// 为什么 ③ 走中立头而不是 AI 头：C6 铁律 rhi 零 AI 依赖。该中立头只有预处理器
-// 逻辑（零 include、零类型、零函数），rhi_debug_config.h 已经在用同一条路径。
+// 统合登记：DSWY_PERF_TIMELINE 的唯一派生点在 include/debug/debug_config.hpp
+// （本头只消费，不再自行定义；避免两套派生在包含顺序下冲突）。
+// 派生优先级（见 debug_config.hpp）：外部 DSWY_PERF_TIMELINE / 旧键 MYLIB_PERF_TIMELINE
+// 最高 > DSWY_PERF_PROFILE 或旧键 MYLIB_PERF_PROFILE 已定义 > DSWY_DEBUG_PROFILE > 0。
 // 相对路径核对：本文件在 include/rhi/debug/ 下，上溯两级到 include/
 // ⇒ ../../debug/debug_config.hpp（debug -> rhi -> include）。
 //
-// 关闭态（三者都不为真）本头整段消失：不留符号、不留字符串、不留分支，
+// 为什么走中立头而不是 AI 头：C6 铁律 rhi 零 AI 依赖。该中立头只有预处理器
+// 逻辑（零 include、零类型、零函数），rhi_debug_config.h 已经在用同一条路径。
+//
+// 关闭态本头整段消失：不留符号、不留字符串、不留分支，
 // 这是 rhi 侧自己的 C1 契约，不因多了一个来源而放宽。
-#ifndef MYLIB_PERF_TIMELINE
-    #if defined(MYLIB_PERF_PROFILE)
-        #define MYLIB_PERF_TIMELINE 1
-    #else
-        #include "../../debug/debug_config.hpp"
-        #if MYLIB_DEBUG_PROFILE
-            #define MYLIB_PERF_TIMELINE 1
-        #else
-            #define MYLIB_PERF_TIMELINE 0
-        #endif
-    #endif
-#endif
+#include "../../debug/debug_config.hpp"
 
-#if MYLIB_PERF_TIMELINE
+#if DSWY_PERF_TIMELINE
 
 #include <atomic>
 #include <cstdint>
 #include <vector>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace debug {
 
@@ -101,7 +100,7 @@ public:
     virtual void end_mark(std::uint32_t slot) noexcept = 0;
     virtual bool end_frame() noexcept = 0;                         // 帧终点（还不取回）
 
-    // 批量取回：帧末调用一次，**不在节点内阻塞**；out 追加本帧各 mark
+    // 批量取回：帧末调用一次，不在节点内阻塞；out 追加本帧各 mark
     virtual void collect(std::vector<timeline_mark>& out) = 0;
 
     virtual void reset() = 0;
@@ -112,7 +111,7 @@ public:
 // 进程级挂载点（惰性钩子，照 fp16_env.h 形态；缺省 null = 未挂载 = 不可用）
 //
 // 存储用函数内 static atomic：inline 函数内的 static 局部量在全程序唯一
-// （ODR 保证），无需新增 .cpp、无需 mylib_rhi 源列表变更。
+// （ODR 保证），无需新增 .cpp、无需 dswy_rhi 源列表变更。
 namespace detail {
 
 inline std::atomic<perf_timeline*>& perf_timeline_slot() {
@@ -165,7 +164,7 @@ private:
 //   ① 重写本类实现（GL: GL_TIME_ELAPSED 同步取值需改批量异步 fence 形态）；
 //   ② 在 opengl::register_backend() / vulkan::register_backend() 里调用
 //      install_perf_timeline(&gl_perf_timeline_instance())。
-// 当前两后端**不安装**：进程级槽位保持 null ⇒ get_perf_timeline() 返回 null ⇒
+// 当前两后端不安装：进程级槽位保持 null ⇒ get_perf_timeline() 返回 null ⇒
 // 上层按「未挂载 = 不可用」跳过。这与「误报可用」严格不同（不会伪造数据）。
 class gl_perf_timeline final : public unavailable_perf_timeline {
 public:
@@ -192,4 +191,4 @@ inline vk_perf_timeline& vk_perf_timeline_instance() noexcept {
 } // namespace debug
 } // namespace rhi
 
-#endif // MYLIB_PERF_TIMELINE
+#endif // DSWY_PERF_TIMELINE

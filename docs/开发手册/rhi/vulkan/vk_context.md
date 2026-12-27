@@ -24,7 +24,7 @@
 ## 2. 引入方式与依赖
 
 ```cpp
-#include <rhi/vulkan/vk_context.h>   // 仅 MYLIB_RHI_HAS_VULKAN 构建有效
+#include <rhi/vulkan/vk_context.h>   // 仅 DSWY_RHI_HAS_VULKAN 构建有效
 ```
 
 | 依赖 | 用途 |
@@ -78,7 +78,7 @@
 ## 5. 常见问题
 
 **Q：Release 构建为什么默认不开 validation？**
-A：C15 规定 debug 构建默认注入；Release 通过 `MYLIB_RHI_VK_VALIDATION=1` 强制开启（测试 CMake 已对 vk 测试统一设置），避免发布路径承担 validation 开销。
+A：C15 规定 debug 构建默认注入；Release 通过 `DSWY_RHI_VK_VALIDATION=1` 强制开启（测试 CMake 已对 vk 测试统一设置），避免发布路径承担 validation 开销。
 
 **Q：initialize 失败后还能再 initialize 吗？**
 A：能——失败路径已幂等清理（core 置空、`m_initialized` 保持 false），下次 `initialize()` 从零重来；测试 `layer_missing_fails_explicitly` 的恢复路径即验证此行为。

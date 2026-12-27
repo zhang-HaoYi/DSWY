@@ -1,51 +1,56 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file dx12_command_queue.h
  * @brief DX12 三硬件队列提交封装（L2-A；T1：dx12_submitter 由桩修成真实实现）
  *
- * 提供 `dx12_submitter`：封装 DIRECT/COMPUTE/COPY 三条硬件队列 + 独立 fence，
+ * 提供 dx12_submitter：封装 DIRECT/COMPUTE/COPY 三条硬件队列 + 独立 fence，
  * 作为 rhi::submitter 的 DX 硬实现，供 command_queue 抽象门面按后端注入。
  *
  * ## T1 真实实现语义（与 gl_submitter 的差异，逐条见 README「command_type 对照表」）
  *
- * - `submit(batch)`：**真提交**——把 batch 的 recorded_command 真翻译为
- *   ID3D12GraphicsCommandList 命令并 Close，随后在**路由到的硬件队列**上
- *   `ExecuteCommandLists` + `Signal(自持衔接 fence, 单调值)`。上下文/设备/fence
+ * - submit(batch)：真提交——把 batch 的 recorded_command 真翻译为
+ *   ID3D12GraphicsCommandList 命令并 Close，随后在路由到的硬件队列上
+ *   ExecuteCommandLists + Signal(自持衔接 fence, 单调值)。上下文/设备/fence
  *   缺失或队列已满时返回 false（真失败路径，不再「只计数恒真」）。
- * - `pending` 登记语义：DX12 硬件队列没有「登记后取回再执行」的 CPU 排队语义
- *   （批次在 submit 时已执行），故 pending 队列保存的是**在飞批次**
+ * - pending 登记语义：DX12 硬件队列没有「登记后取回再执行」的 CPU 排队语义
+ *   （批次在 submit 时已执行），故 pending 队列保存的是在飞批次
  *   （已提交、尚未被 fence 确认完成/尚未取回归档）。
- * - `try_dequeue()`：非阻塞取出**第一个 fence 已确认完成**的批次并归档
+ * - try_dequeue()：非阻塞取出第一个 fence 已确认完成的批次并归档
  *   （total_executed++）；队列空或全部在飞未完成 → nullopt。
- * - `wait_dequeue(timeout)`：阻塞至有已完成批次、或超时返回 nullopt。
+ * - wait_dequeue(timeout)：阻塞至有已完成批次、或超时返回 nullopt。
  *   GPU 完成不产生 cv 通知 ⇒ 以 2ms 切片轮询 fence（提交方 notify 会立即唤醒）。
- * - `wait_all()`：等待自持 fence 上**全部已登记 Signal 完成**（GPU 侧），
- *   并回收已释放的命令分配器（zombie 回收）；**不消费 pending 登记**
+ * - wait_all()：等待自持 fence 上全部已登记 Signal 完成（GPU 侧），
+ *   并回收已释放的命令分配器（zombie 回收）；不消费 pending 登记
  *   （与 gl 的「等消费者排空」不同，差异已写入 README）。
- * - `clear()`：丢弃 pending 登记；未确认完成的批次转入 zombie 延迟释放
+ * - clear()：丢弃 pending 登记；未确认完成的批次转入 zombie 延迟释放
  *   （其命令分配器仍被 GPU 使用，禁止立即回池复用），GPU 已提交工作不受影响。
  *
  * ## 队列路由（route_batch）
  *
  * - 批内含 draw / draw_indexed → DIRECT（graphics）
  * - 否则含 dispatch → COMPUTE
- * - 否则（barrier / custom / 空批）→ `set_default_queue()` 指定的默认队列
+ * - 否则（barrier / custom / 空批）→ set_default_queue() 指定的默认队列
  *   （默认 DIRECT；可设为 COPY 承载纯 copy/barrier 批）
  *
  * ## command_type 翻译面（与 gl_submitter 已支持集合逐项对照）
  *
  * GL 侧可执行集合 = command_executor::execute_command 的 switch
  * （command_queue.h:808-836）：draw / draw_indexed / dispatch / resource_barrier /
- * custom，其余走 default 告警。本类**覆盖同一 5 项集合**（5/5），逐项 DX12 翻译
+ * custom，其余走 default 告警。本类覆盖同一 5 项集合（5/5），逐项 DX12 翻译
  * 实现位置与其余 10 项「不适用」理由见 include/rhi/directx12/README.md 的
  * 「command_type → DX12 对照表」（T5 vk 侧以该表为基准口径）。
  *
  * ## 跨队列 fence 衔接
  *
- * - 上传→计算→读回流水：`submit_transfer_compute_readback`（COPY signal →
+ * - 上传→计算→读回流水：submit_transfer_compute_readback（COPY signal →
  *   COMPUTE wait → 计算 signal → COPY wait），与 context 的三队列 fence 独立。
- * - **全部 Signal 经 m_signal_mutex 串行分配与发射**：fence 值分配序 == Signal 发射序，
+ * - 全部 Signal 经 m_signal_mutex 串行分配与发射：fence 值分配序 == Signal 发射序，
  *   因此「completed ≥ v」蕴含所有 ≤v 的 Signal 已发射 ⇒ 跨队列 Wait(v) 不会被
  *   其它队列的更高值 Signal 提前满足（否则会出现「等上传完成被无关信号放行」的数据竞争）。
  *
@@ -55,7 +60,7 @@
  * （含 GL 立即模式 custom lambda），生产路径的 batch_queue_ 一律走软实现
  * gl_submitter（提交即消费、零回归）。dx12_submitter 面向三队列真提交与
  * fence 衔接（上传=COPY、读回=COPY、计算=COMPUTE），其 pending 是在飞登记，
- * **不接入 command_executor 的 CPU 二次执行路径**（那会重复执行已上 GPU 的批次）。
+ * 不接入 command_executor 的 CPU 二次执行路径（那会重复执行已上 GPU 的批次）。
  */
 
 #include "../command_queue.h"
@@ -79,6 +84,14 @@
 #include <mutex>
 #include <string>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace directx12 {
 
@@ -86,7 +99,7 @@ namespace directx12 {
      * @brief DX12 三硬件队列提交者（rhi::submitter 的 DX 硬实现，T1 真实化）
      *
      * 线程安全：submit / dequeue / 统计读取均加锁；custom 回调与 GPU 调用
-     * （录制、ExecuteCommandLists、Signal）在**不持 m_mutex** 的情况下执行，
+     * （录制、ExecuteCommandLists、Signal）在不持 m_mutex 的情况下执行，
      * 避免回调内再次 submit 造成死锁。
      */
     class dx12_submitter : public rhi::submitter {
@@ -151,7 +164,7 @@ namespace directx12 {
          * DrawInstanced」为非法调用（调试层报错、驱动侧可能设备移除）。调用方在
          * submit 前经本接口提供状态，录制时由 submiter 先 SetPipelineState /
          * SetGraphicsRootSignature / IASetPrimitiveTopology 再翻译绘制命令。
-         * **未绑定时绘制/调度命令跳过并计入 skipped（每类型告警一次）**——
+         * 未绑定时绘制/调度命令跳过并计入 skipped（每类型告警一次）——
          * D3D12 规定无 PSO 的 Draw/Dispatch 为非法调用（调试层报错、驱动侧可能
          * 设备移除），不能把无状态的调用原样发射到硬件队列（README 对照表逐项说明）。
          */
@@ -355,7 +368,7 @@ namespace directx12 {
         /**
          * @brief 等待所有已提交批次的 GPU 工作完成（自持 fence 全值）
          * @note 与 gl 差异：DX 侧批次在 submit 时已执行，本方法只等 GPU 完成
-         *       （并回收 zombie 分配器），**不消费 pending 登记**——登记由
+         *       （并回收 zombie 分配器），不消费 pending 登记——登记由
          *       try_dequeue/wait_dequeue/clear 归档。
          */
         void wait_all() override {

@@ -370,6 +370,25 @@ void canvas_view::notify_change() {
     if (on_change_) on_change_();
 }
 
+anno::assist_apply_stats canvas_view::apply_assist_boxes(
+    const std::vector<anno::assist_box>& boxes, double iou_threshold) {
+    anno::assist_apply_stats empty;
+    if (!proj_ || current_ < 0 || current_ >= static_cast<int>(proj_->images.size()) ||
+        boxes.empty()) {
+        return empty;
+    }
+    push_undo("辅助标注");
+    auto stats = anno::apply_assist_boxes(*proj_, proj_->images[current_], boxes, iou_threshold);
+    if (stats.adjusted == 0 && stats.added == 0) {
+        if (!undo_stack_.empty()) undo_stack_.pop_back();
+        return stats;
+    }
+    selected_ = -1;
+    if (on_select_) on_select_(-1);
+    notify_change();
+    return stats;
+}
+
 void canvas_view::set_box_label(int box_idx, int label_id) {
     if (!proj_ || current_ < 0) return;
     auto& boxes = proj_->images[current_].boxes;

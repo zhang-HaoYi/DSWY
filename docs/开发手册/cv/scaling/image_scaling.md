@@ -34,7 +34,7 @@
 ```text
 image_scaling.h
 ├── <opencv2/opencv.hpp> / <cmath> / <type_traits>
-├── #include "mylib/result.hpp"
+├── #include "dswy/result.hpp"
 ├── #include "CV/error.h"
 ├── #include "CV/scaling/scaling_config.h"
 ├── #include "CV/scaling/lanczos.h"
@@ -59,7 +59,7 @@ image_scaling.h
 签名（逐字）：
 
 ```cpp
-mylib::result<cv::Mat, cv_error> scale(
+dswy::result<cv::Mat, cv_error> scale(
     const cv::Mat& src,
     int dst_width,
     int dst_height,
@@ -98,7 +98,7 @@ mylib::result<cv::Mat, cv_error> scale(
 签名（逐字）：
 
 ```cpp
-mylib::result<cv::Mat, cv_error> scale_by_ratio(
+dswy::result<cv::Mat, cv_error> scale_by_ratio(
     const cv::Mat& src, float scale_ratio, const config& cfg = config());
 ```
 
@@ -121,7 +121,7 @@ mylib::result<cv::Mat, cv_error> scale_by_ratio(
 签名（逐字）：
 
 ```cpp
-mylib::result<cv::Mat, cv_error> downscale(const cv::Mat& src, float scale);
+dswy::result<cv::Mat, cv_error> downscale(const cv::Mat& src, float scale);
 ```
 
 | 参数 | 类型 | 说明 |
@@ -165,13 +165,13 @@ template<typename Dst>      inline Dst  mat_to_image(const cv::Mat& mat);
 ```cpp
 template<typename Src, typename Dst = cv::Mat>
     requires ReadableImage<Src, typename Src::value_type>
-mylib::result<Dst, cv_error> scale(
+dswy::result<Dst, cv_error> scale(
     const Src& src, int dst_width, int dst_height,
     const config& cfg = config());
 
 template<typename Src, typename Dst = cv::Mat>
     requires ReadableImage<Src, typename Src::value_type>
-mylib::result<Dst, cv_error> scale_by_ratio(
+dswy::result<Dst, cv_error> scale_by_ratio(
     const Src& src, float scale_ratio,
     const config& cfg = config());
 ```

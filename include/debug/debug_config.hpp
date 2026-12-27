@@ -97,6 +97,117 @@
 #  endif
 #endif
 
+// ---- RHI 模块调试/性能开关与诊断环境键（统合登记，默认值与历史行为一致） ----
+// RHI 追踪层主开关：严格派生自 DSWY_DEBUG_PROFILE；外部 RHI_DEBUG_ENABLE 覆盖口
+// 与历史一致直接编译期报错（旧名只在别名区映射）。
+// 历史外部输入 MYLIB_RHI_DEBUG_ENABLE 同样先归一化到规范名。
+#if defined(RHI_DEBUG_ENABLE)
+#  error "RHI_DEBUG_ENABLE 禁止外部覆盖：请走统一 cmake 入口 -DDSWY_DEBUG_LAYER=ON（cmake/Variables.cmake）"
+#endif
+#ifndef DSWY_RHI_DEBUG_ENABLE
+#  ifdef MYLIB_RHI_DEBUG_ENABLE
+#    define DSWY_RHI_DEBUG_ENABLE MYLIB_RHI_DEBUG_ENABLE
+#  else
+#    define DSWY_RHI_DEBUG_ENABLE DSWY_DEBUG_PROFILE
+#  endif
+#endif
+
+// 图形 API present 钩子开关：与 RHI 追踪层同源派生（RHI_HOOK_ENABLE 旧名映射）
+#if defined(RHI_HOOK_ENABLE)
+#  error "RHI_HOOK_ENABLE 禁止外部覆盖：请走统一 cmake 入口 -DDSWY_DEBUG_LAYER=ON（cmake/Variables.cmake）"
+#endif
+#ifndef DSWY_RHI_HOOK_ENABLE
+#  ifdef MYLIB_RHI_HOOK_ENABLE
+#    define DSWY_RHI_HOOK_ENABLE MYLIB_RHI_HOOK_ENABLE
+#  else
+#    define DSWY_RHI_HOOK_ENABLE DSWY_DEBUG_PROFILE
+#  endif
+#endif
+
+// 性能时间轴开关：外部 MYLIB_PERF_TIMELINE 或 DSWY_PERF_TIMELINE 最高优先；
+// 其次存在性语义的 DSWY_PERF_PROFILE / MYLIB_PERF_PROFILE；再次 DSWY_DEBUG_PROFILE。
+#ifndef DSWY_PERF_TIMELINE
+#  if defined(MYLIB_PERF_TIMELINE)
+#    define DSWY_PERF_TIMELINE MYLIB_PERF_TIMELINE
+#  elif defined(DSWY_PERF_PROFILE) || defined(MYLIB_PERF_PROFILE)
+#    define DSWY_PERF_TIMELINE 1
+#  elif DSWY_DEBUG_PROFILE
+#    define DSWY_PERF_TIMELINE 1
+#  else
+#    define DSWY_PERF_TIMELINE 0
+#  endif
+#endif
+// 旧输入名归一化到规范名（DSWY_PERF_PROFILE 保持存在性语义，未显式给出不定义）
+#if defined(MYLIB_PERF_PROFILE) && !defined(DSWY_PERF_PROFILE)
+#  define DSWY_PERF_PROFILE MYLIB_PERF_PROFILE
+#endif
+
+// RHI 后端存在性宏旧输入名归一化（新名为主入口，旧名逐位同值）
+#if defined(MYLIB_RHI_HAS_OPENGL) && !defined(DSWY_RHI_HAS_OPENGL)
+#  define DSWY_RHI_HAS_OPENGL 1
+#endif
+#if defined(MYLIB_RHI_HAS_DX12) && !defined(DSWY_RHI_HAS_DX12)
+#  define DSWY_RHI_HAS_DX12 1
+#endif
+#if defined(MYLIB_RHI_HAS_VULKAN) && !defined(DSWY_RHI_HAS_VULKAN)
+#  define DSWY_RHI_HAS_VULKAN 1
+#endif
+
+// RHI 特性探测宏旧输入名归一化（Agility SDK / DXC 1.10 / DXC fp16 探测）
+#if defined(MYLIB_RHI_AGILITY_SDK) && !defined(DSWY_RHI_AGILITY_SDK)
+#  define DSWY_RHI_AGILITY_SDK 1
+#endif
+#if defined(MYLIB_RHI_DXC_1_10) && !defined(DSWY_RHI_DXC_1_10)
+#  define DSWY_RHI_DXC_1_10 1
+#endif
+#if defined(MYLIB_RHI_FP16_HAS_DXC) && !defined(DSWY_RHI_FP16_HAS_DXC)
+#  define DSWY_RHI_FP16_HAS_DXC 1
+#endif
+
+// RHI 诊断环境变量键（规范键；运行期读取优先新键并回退旧键）
+#ifndef DSWY_RHI_DEBUG_REPORT
+#  define DSWY_RHI_DEBUG_REPORT "DSWY_RHI_DEBUG_REPORT"
+#endif
+#ifndef DSWY_RHI_T15_PROF
+#  define DSWY_RHI_T15_PROF "DSWY_RHI_T15_PROF"
+#endif
+#ifndef DSWY_RHI_DESC_HEAP_POOL
+#  define DSWY_RHI_DESC_HEAP_POOL "DSWY_RHI_DESC_HEAP_POOL"
+#endif
+#ifndef DSWY_RHI_DESC_CACHE_LARGE
+#  define DSWY_RHI_DESC_CACHE_LARGE "DSWY_RHI_DESC_CACHE_LARGE"
+#endif
+#ifndef DSWY_RHI_VK_VALIDATION
+#  define DSWY_RHI_VK_VALIDATION "DSWY_RHI_VK_VALIDATION"
+#endif
+#ifndef DSWY_RHI_GL_DISPATCH_DEBUG_LOG
+#  define DSWY_RHI_GL_DISPATCH_DEBUG_LOG "DSWY_RHI_GL_DISPATCH_DEBUG_LOG"
+#endif
+#ifndef DSWY_RHI_GL_FULL_ERROR_CHECK
+#  define DSWY_RHI_GL_FULL_ERROR_CHECK "DSWY_RHI_GL_FULL_ERROR_CHECK"
+#endif
+#ifndef DSWY_RHI_GL_LEGACY_ALL_BARRIERS
+#  define DSWY_RHI_GL_LEGACY_ALL_BARRIERS "DSWY_RHI_GL_LEGACY_ALL_BARRIERS"
+#endif
+#ifndef DSWY_RHI_GL_SUBMIT_EXECUTOR
+#  define DSWY_RHI_GL_SUBMIT_EXECUTOR "DSWY_RHI_GL_SUBMIT_EXECUTOR"
+#endif
+#ifndef DSWY_RHI_DX12_LEGACY_PER_BARRIERS
+#  define DSWY_RHI_DX12_LEGACY_PER_BARRIERS "DSWY_RHI_DX12_LEGACY_PER_BARRIERS"
+#endif
+#ifndef DSWY_RHI_DESC_CACHE_FORCE_HASH_COLLISION
+#  define DSWY_RHI_DESC_CACHE_FORCE_HASH_COLLISION "DSWY_RHI_DESC_CACHE_FORCE_HASH_COLLISION"
+#endif
+#ifndef DSWY_RHI_DESC_CACHE_NO_BUCKET_COMPARE
+#  define DSWY_RHI_DESC_CACHE_NO_BUCKET_COMPARE "DSWY_RHI_DESC_CACHE_NO_BUCKET_COMPARE"
+#endif
+#ifndef DSWY_RHI_FP16_LEGACY_FP32
+#  define DSWY_RHI_FP16_LEGACY_FP32 "DSWY_RHI_FP16_LEGACY_FP32"
+#endif
+#ifndef DSWY_RHI_SM610_LINALG
+#  define DSWY_RHI_SM610_LINALG "DSWY_RHI_SM610_LINALG"
+#endif
+
 // 存在性语义的特性宏：外部旧名已定义时映射为规范名 1
 #if defined(MYLIB_NODE_ENABLED) && !defined(DSWY_NODE_ENABLED)
 #  define DSWY_NODE_ENABLED 1
@@ -264,6 +375,17 @@
 #  define DSWY_ADB_FAKE_CONNECT_MARKER "DSWY_ADB_FAKE_CONNECT_MARKER"
 #endif
 
+// ---- CV 模块诊断环境变量键（统合登记；运行期读取经 dswy::debug::env_on 优先新键并回退旧键） ----
+#ifndef DSWY_CENSUS_DIAG
+#  define DSWY_CENSUS_DIAG "DSWY_CENSUS_DIAG"
+#endif
+#ifndef DSWY_CENSUS_DIAG_EVERY
+#  define DSWY_CENSUS_DIAG_EVERY "DSWY_CENSUS_DIAG_EVERY"
+#endif
+#ifndef DSWY_SCREENSHOT_TEST_OUTPUT
+#  define DSWY_SCREENSHOT_TEST_OUTPUT "DSWY_SCREENSHOT_TEST_OUTPUT"
+#endif
+
 // ==============================================================================
 // 变量别名向后兼容区（旧名 MYLIB_* / DEBUG_BUILD_TESTING 双向兼容）
 // ==============================================================================
@@ -296,6 +418,90 @@
 #endif
 #ifndef MYLIB_V3_E2E_PROFILE
 #  define MYLIB_V3_E2E_PROFILE DSWY_V3_E2E_PROFILE
+#endif
+
+// RHI 调试/性能开关旧名别名（旧消费方继续可用，值来自 DSWY_* 规范名）
+#ifndef RHI_DEBUG_ENABLE
+#  define RHI_DEBUG_ENABLE DSWY_RHI_DEBUG_ENABLE
+#endif
+#ifndef RHI_HOOK_ENABLE
+#  define RHI_HOOK_ENABLE DSWY_RHI_HOOK_ENABLE
+#endif
+#ifndef MYLIB_RHI_DEBUG_ENABLE
+#  define MYLIB_RHI_DEBUG_ENABLE DSWY_RHI_DEBUG_ENABLE
+#endif
+#ifndef MYLIB_RHI_HOOK_ENABLE
+#  define MYLIB_RHI_HOOK_ENABLE DSWY_RHI_HOOK_ENABLE
+#endif
+#ifndef MYLIB_PERF_TIMELINE
+#  define MYLIB_PERF_TIMELINE DSWY_PERF_TIMELINE
+#endif
+#if defined(DSWY_PERF_PROFILE) && !defined(MYLIB_PERF_PROFILE)
+#  define MYLIB_PERF_PROFILE DSWY_PERF_PROFILE
+#endif
+
+// RHI 后端存在性宏与特性探测宏旧名别名（与 DSWY_* 同值）
+#if defined(DSWY_RHI_HAS_OPENGL) && !defined(MYLIB_RHI_HAS_OPENGL)
+#  define MYLIB_RHI_HAS_OPENGL 1
+#endif
+#if defined(DSWY_RHI_HAS_DX12) && !defined(MYLIB_RHI_HAS_DX12)
+#  define MYLIB_RHI_HAS_DX12 1
+#endif
+#if defined(DSWY_RHI_HAS_VULKAN) && !defined(MYLIB_RHI_HAS_VULKAN)
+#  define MYLIB_RHI_HAS_VULKAN 1
+#endif
+#if defined(DSWY_RHI_AGILITY_SDK) && !defined(MYLIB_RHI_AGILITY_SDK)
+#  define MYLIB_RHI_AGILITY_SDK 1
+#endif
+#if defined(DSWY_RHI_DXC_1_10) && !defined(MYLIB_RHI_DXC_1_10)
+#  define MYLIB_RHI_DXC_1_10 1
+#endif
+#if defined(DSWY_RHI_FP16_HAS_DXC) && !defined(MYLIB_RHI_FP16_HAS_DXC)
+#  define MYLIB_RHI_FP16_HAS_DXC 1
+#endif
+
+// RHI 诊断环境变量旧键登记（字符串常量，供未迁移模块继续引用）
+#ifndef MYLIB_RHI_DEBUG_REPORT
+#  define MYLIB_RHI_DEBUG_REPORT "MYLIB_RHI_DEBUG_REPORT"
+#endif
+#ifndef MYLIB_T15_PROF
+#  define MYLIB_T15_PROF "MYLIB_T15_PROF"
+#endif
+#ifndef MYLIB_RHI_DESC_HEAP_POOL
+#  define MYLIB_RHI_DESC_HEAP_POOL "MYLIB_RHI_DESC_HEAP_POOL"
+#endif
+#ifndef MYLIB_RHI_DESC_CACHE_LARGE
+#  define MYLIB_RHI_DESC_CACHE_LARGE "MYLIB_RHI_DESC_CACHE_LARGE"
+#endif
+#ifndef MYLIB_RHI_VK_VALIDATION
+#  define MYLIB_RHI_VK_VALIDATION "MYLIB_RHI_VK_VALIDATION"
+#endif
+#ifndef RHI_GL_DISPATCH_DEBUG_LOG
+#  define RHI_GL_DISPATCH_DEBUG_LOG "RHI_GL_DISPATCH_DEBUG_LOG"
+#endif
+#ifndef RHI_GL_FULL_ERROR_CHECK
+#  define RHI_GL_FULL_ERROR_CHECK "RHI_GL_FULL_ERROR_CHECK"
+#endif
+#ifndef RHI_GL_LEGACY_ALL_BARRIERS
+#  define RHI_GL_LEGACY_ALL_BARRIERS "RHI_GL_LEGACY_ALL_BARRIERS"
+#endif
+#ifndef RHI_GL_SUBMIT_EXECUTOR
+#  define RHI_GL_SUBMIT_EXECUTOR "RHI_GL_SUBMIT_EXECUTOR"
+#endif
+#ifndef RHI_DX12_LEGACY_PER_BARRIERS
+#  define RHI_DX12_LEGACY_PER_BARRIERS "RHI_DX12_LEGACY_PER_BARRIERS"
+#endif
+#ifndef RHI_DESC_CACHE_FORCE_HASH_COLLISION
+#  define RHI_DESC_CACHE_FORCE_HASH_COLLISION "RHI_DESC_CACHE_FORCE_HASH_COLLISION"
+#endif
+#ifndef RHI_DESC_CACHE_NO_BUCKET_COMPARE
+#  define RHI_DESC_CACHE_NO_BUCKET_COMPARE "RHI_DESC_CACHE_NO_BUCKET_COMPARE"
+#endif
+#ifndef RHI_FP16_LEGACY_FP32
+#  define RHI_FP16_LEGACY_FP32 "RHI_FP16_LEGACY_FP32"
+#endif
+#ifndef RHI_SM610_LINALG
+#  define RHI_SM610_LINALG "RHI_SM610_LINALG"
 #endif
 
 // 存在性宏只在新名启用态派生旧名，避免关闭态把 #ifdef 消费点翻为真
@@ -413,6 +619,17 @@
 #  define MYLIB_ADB_FAKE_CONNECT_MARKER "MYLIB_ADB_FAKE_CONNECT_MARKER"
 #endif
 
+// CV 诊断环境变量旧键登记：供未迁移模块继续以字符串常量引用
+#ifndef MYLIB_CENSUS_DIAG
+#  define MYLIB_CENSUS_DIAG "MYLIB_CENSUS_DIAG"
+#endif
+#ifndef MYLIB_CENSUS_DIAG_EVERY
+#  define MYLIB_CENSUS_DIAG_EVERY "MYLIB_CENSUS_DIAG_EVERY"
+#endif
+#ifndef MYLIB_SCREENSHOT_TEST_OUTPUT
+#  define MYLIB_SCREENSHOT_TEST_OUTPUT "MYLIB_SCREENSHOT_TEST_OUTPUT"
+#endif
+
 // 旧名单独覆盖保护：外部手写 MYLIB_DEBUG_PROFILE 时必须与规范名同值
 #if defined(MYLIB_DEBUG_PROFILE) && MYLIB_DEBUG_PROFILE != DSWY_DEBUG_PROFILE
 #  error "MYLIB_DEBUG_PROFILE 禁止单独覆盖，必须与 DSWY_DEBUG_PROFILE 同值"
@@ -442,4 +659,24 @@
 
 #if DSWY_ENABLE_ASAN != 0 && DSWY_ENABLE_ASAN != 1
 #  error "DSWY_ENABLE_ASAN 只允许 0（关闭）或 1（开启）"
+#endif
+
+#if DSWY_RHI_DEBUG_ENABLE != 0 && DSWY_RHI_DEBUG_ENABLE != 1
+#  error "DSWY_RHI_DEBUG_ENABLE 只允许 0（关闭）或 1（开启）"
+#endif
+
+#if DSWY_RHI_HOOK_ENABLE != 0 && DSWY_RHI_HOOK_ENABLE != 1
+#  error "DSWY_RHI_HOOK_ENABLE 只允许 0（关闭）或 1（开启）"
+#endif
+
+#if DSWY_RHI_DEBUG_ENABLE != DSWY_DEBUG_PROFILE
+#  error "DSWY_RHI_DEBUG_ENABLE 必须与 DSWY_DEBUG_PROFILE 同值：请走 -DDSWY_DEBUG_LAYER=ON"
+#endif
+
+#if DSWY_RHI_HOOK_ENABLE != DSWY_DEBUG_PROFILE
+#  error "DSWY_RHI_HOOK_ENABLE 必须与 DSWY_DEBUG_PROFILE 同值：请走 -DDSWY_DEBUG_LAYER=ON"
+#endif
+
+#if DSWY_PERF_TIMELINE != 0 && DSWY_PERF_TIMELINE != 1
+#  error "DSWY_PERF_TIMELINE 只允许 0（关闭）或 1（开启）"
 #endif

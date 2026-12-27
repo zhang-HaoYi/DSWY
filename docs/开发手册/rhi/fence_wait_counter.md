@@ -38,7 +38,7 @@
 | `#include` | `rhi/types.h` | 由源码声明引入 |
 | `#include` | `atomic` | 由源码声明引入 |
 
-链接目标：`mylib_rhi`。
+链接目标：`dswy_rhi`。
 
 ## 3. 类型定义
 

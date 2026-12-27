@@ -46,7 +46,7 @@
 | `#include` | `string` | 由源码声明引入 |
 | `#include` | `vector` | 由源码声明引入 |
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 
@@ -78,7 +78,7 @@
 | `fp16_native_available` | `bool` | `false` | **T10.2 追加**：上面两层的交集 = 真正可运行的 native fp16 |
 | `compute_queue_count` | `uint32_t` | `0` | **T10.2 追加**：独立 compute 队列数（0 = 无/未知） |
 
-> **T10.2 变更（2026-11-20）**：上表后 8 个字段全部**追加在既有字段之后**（位置与语义向后兼容，不改前三个既有字段的含义）；能力键查询走 `device::supports_capability(key)`，与图形特性表 `supports_feature` 分工。语义、实测值与单测见 [gpu_backend.md](../../ai/neural_network/v3/gpu_backend.md) §2。
+> **T10.2 变更（2026-11-20）**：上表后 8 个字段全部**追加在既有字段之后**（位置与语义向后兼容，不改前三个既有字段的含义）；能力键查询走 `device::supports_capability(key)`，与图形特性表 `supports_feature` 分工。语义、实测值与单测见 [gpu_backend.md](../ai/neural_network/v3/gpu_backend.md) §2。
 
 ### `class device`
 

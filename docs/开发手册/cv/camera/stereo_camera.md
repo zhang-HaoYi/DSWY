@@ -60,7 +60,7 @@ stereo_camera.cpp 额外引入
 └── "thread/pool.hpp"         仅用于 init 时检查线程池是否已初始化
 ```
 
-链接：`mylib_CV` 静态库已含本 `.cpp`，PUBLIC 依赖 `mylib_message`、`mylib_rhi`；`runtime::memory::BufferPool` 由 `mylib_runtime` 提供（随工程既有链接关系），OpenCV 与 RHI 后端注册由上层负责。
+链接：`dswy_CV` 静态库已含本 `.cpp`，PUBLIC 依赖 `dswy_message`、`dswy_rhi`；`runtime::memory::BufferPool` 由 `dswy_runtime` 提供（随工程既有链接关系），OpenCV 与 RHI 后端注册由上层负责。
 
 <a id="3"></a>
 ## 3. 类型定义
@@ -125,8 +125,10 @@ stereo_camera.cpp 额外引入
 
 | 环境变量 | 取值 | 作用 |
 |---|---|---|
-| `MYLIB_CENSUS_DIAG` | `1` 打开，其余/未设置关闭 | 打开后在 Census 路径每 N 帧打两条 `[census-diag]`：左目 48 位全 0 描述子占比（低纹理塌缩代理指标）与最终有效率、当前 margin |
-| `MYLIB_CENSUS_DIAG_EVERY` | 正整数 N，默认 30 | 打点间隔帧数 |
+| `DSWY_CENSUS_DIAG` | `1` 打开，其余/未设置关闭 | 打开后在 Census 路径每 N 帧打两条 `[census-diag]`：左目 48 位全 0 描述子占比（低纹理塌缩代理指标）与最终有效率、当前 margin |
+| `DSWY_CENSUS_DIAG_EVERY` | 正整数 N，默认 30 | 打点间隔帧数 |
+
+规范键未设置或为空值时，`dswy::debug::env_on` 自动回退同名 `MYLIB_CENSUS_DIAG` / `MYLIB_CENSUS_DIAG_EVERY` 旧键（旧脚本行为逐位不变）；三个诊断键统合登记在 `include/debug/debug_config.hpp` 与 `cmake/DSWYDebugConfig.cmake`。
 
 一条诊断日志形如：`[census-diag] 帧=30 左目零描述子率=9.21% (84870/921600像素) margin=0.0位` 与 `[census-diag] 帧=30 最终有效率=5.36% (49368/921600) margin=0.0位`。真正的"代价并列率"需在 match 着色器内统计，本轮不改着色器，故以零描述子率 + 有效率两条读数替代。诊断含一次同步纹理回读，仅在开关打开时执行，生产默认路径不触碰。
 

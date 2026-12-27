@@ -124,7 +124,7 @@ bool cap_ture_frame(cv::Mat& color, cv::Mat& depth) override;
 | 分辨率 | 设备默认（常见为最小或上次使用的模式）。要指定分辨率需自行持有 `cv::VideoCapture` 或改用 `StereoCamera`（有协商流程） |
 | 重复 `init` | 直接返回 false，不会重开设备。换设备需析构重建对象 |
 | 线程池依赖 | `start()` 前必须 `thread::get_pool().is_initialized()` |
-| 与 GPU 的衔接 | 取到的 `cv::Mat` 可直接喂 `CV::gpu::upscale` / `cas_sharpen` / `interpolate_frames`；实时相机 demo 见 `tests/cv/test_cv_camera_*.cpp` |
+| 与 GPU 的衔接 | 取到的 `cv::Mat` 可直接喂 `CV::gpu::upscale` / `cas_sharpen` / `interpolate_frames`；采集循环异常路径测试见 `tests/cv/camera/test_camera_base_loop.cpp` |
 | 输出格式 | OpenCV 后端默认 BGR（DSHOW/MSMF 均返回 3 通道 BGR） |
 
 <a id="6"></a>

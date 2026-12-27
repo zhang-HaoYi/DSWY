@@ -15,15 +15,37 @@
 
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 #include <atomic>
 #include <string>
 
-#include "fp16_env.h"  // 复用 mylib::debug::env_on 与 fp16 轴口径
+#include "fp16_env.h"  // 复用 dswy::debug::env_on 与 fp16 轴口径
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// 本地兼容读取（别名区）：历史无前缀旧键 RHI_SM610_LINALG
+namespace rhi {
+namespace compat {
+inline bool sm610_linalg_env() {
+    return dswy::debug::env_on_compat(DSWY_RHI_SM610_LINALG, RHI_SM610_LINALG);
+}
+} // namespace compat
+} // namespace rhi
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 
 // 进程级开关：静态初始化期读取一次（同 RHI_FP16_LEGACY_FP32 口径）。
-inline bool sm610_linalg_enabled = mylib::debug::env_on("RHI_SM610_LINALG");
+inline bool sm610_linalg_enabled = ::rhi::compat::sm610_linalg_env();
 
 // 测试/反证覆写：-1=自动（缺省），0=强制不可用，1=强制可用。
 inline std::atomic<int> g_dx12_sm610_linalg_avail_override{-1};

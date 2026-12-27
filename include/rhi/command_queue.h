@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file command_queue.h
  * @brief 命令录制→提交→执行完整流程
@@ -7,7 +12,7 @@
  * 定义 RHI 命令系统的核心组件，涵盖从命令录制、提交到执行的
  * 完整流水线：
  *
- * ```
+ * 
  * command_recorder（录制命令）
  *        ↓ extract_commands()
  * command_batch（命令批次）
@@ -16,15 +21,15 @@
  *        ↓ submitter（提交通道：按后端路由 gl_submitter / dx12_submitter）
  *              ↓ dequeue()/执行
  * command_executor / command_buffer（GPU 命令执行）
- * ```
+ * 
  *
  * ## 抽象化说明（L2-A）
  *
- * - `command_queue` 升级为【抽象门面】：其语义 = 「提交一批命令并交由后端执行」，
- *   本身不含具体 GPU/CPU 排队逻辑，内部链式持有 `submitter`（实际提交通道）转发调用。
- * - `submitter` 为抽象提交通道基类；`gl_submitter` 是软实现（现行 CPU 优先级队列 +
- *   批尾同步），DX 端 `dx12_submitter`（见 directx12/dx12_command_queue.h）为硬实现。
- * - command_queue 默认构造路由到软实现 `gl_submitter`（可值持有、后端无关），
+ * - command_queue 升级为【抽象门面】：其语义 = 「提交一批命令并交由后端执行」，
+ *   本身不含具体 GPU/CPU 排队逻辑，内部链式持有 submitter（实际提交通道）转发调用。
+ * - submitter 为抽象提交通道基类；gl_submitter 是软实现（现行 CPU 优先级队列 +
+ *   批尾同步），DX 端 dx12_submitter（见 directx12/dx12_command_queue.h）为硬实现。
+ * - command_queue 默认构造路由到软实现 gl_submitter（可值持有、后端无关），
  *   保证 dispatcher（compute_shader）与 GL 批处理行为零回归；DX 三队列重叠
  *   不依赖 dispatcher 批次（上传/读回直接走 COPY 队列）。
  *
@@ -58,6 +63,14 @@
 #include <chrono>
 #include <condition_variable>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 
     /**
@@ -391,6 +404,12 @@ namespace rhi {
          * @brief 注册"批次已提交"回调（Task 10 与 buffer_pool 退役联动）
          */
         virtual void set_batch_submit_callback(std::function<void()> cb) = 0;
+
+        // ===== 队列路由与按队列计数（就繁原则：DX12 原生三队列能力在抽象面声明，
+        // GL/VK 等单队列后端保留默认空桩，调用方无需按后端宏切接口）=====
+        virtual void set_default_queue(command_queue_type /*type*/) {}
+        virtual command_queue_type default_queue() const { return command_queue_type::graphics; }
+        virtual uint64_t submit_count_to(command_queue_type /*type*/) const { return 0; }
     };
 
     /**
@@ -589,8 +608,8 @@ namespace rhi {
      * @brief 命令队列（抽象门面）
      *
      * 升级自原"纯软件异步命令队列"。语义 = 「提交一批命令并交由后端执行」。
-     * 本身不内含队列存储，而是链式持有一个 `submitter`（提交通道）并转发调用：
-     * 默认构造路由到软实现 `gl_submitter`（可值持有、后端无关），其余后端
+     * 本身不内含队列存储，而是链式持有一个 submitter（提交通道）并转发调用：
+     * 默认构造路由到软实现 gl_submitter（可值持有、后端无关），其余后端
      * （如 DX 三队列）通过显式构造注入对应 submitter。
      *
      * 值持有友好：因 command_queue 仅持有 submitter 指针，compute_shader 等

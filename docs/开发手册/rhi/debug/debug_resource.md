@@ -4,9 +4,9 @@
 > 职责：定义 resource_tracker、resource_statistics、debug_buffer、debug_texture、debug_sampler 等接口。
 > 交叉链接：[rhi 分支总览](../README.md)
 
-> **R1b 起：关闭态整头消失。** 本头受整头 `#if RHI_DEBUG_ENABLE` 包裹 —— `RHI_DEBUG_ENABLE=0` 时
+> **R1b 起：关闭态整头消失。** 本头受整头 `#if DSWY_RHI_DEBUG_ENABLE` 包裹 —— `DSWY_RHI_DEBUG_ENABLE=0` 时
 > 本模块的类型 / 函数 / 字符串**全部不存在**（C3 关闭态零成本），包含本头的 TU 在关闭态下只拿到宏层。
-> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约，且被
+> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `DSWY_PERF_TIMELINE` 控制（T1 契约，且被
 > `dx12_perf_timeline.h` / `dx12_backend_register.cpp` / `profile_layer.cpp` 真实包含）。
 > 运行期级别 `debug_level` 与 `RHI_TRACE` 宏在**两态都存在**，定义点见 [rhi_debug_config](rhi_debug_config.md)。
 >
@@ -63,7 +63,7 @@
 | `#include` | `mutex` | 由源码声明引入 |
 | `#include` | `memory` | 由源码声明引入 |
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 
@@ -198,12 +198,12 @@
 |---|---|---|---|
 | `void register_resource(const std::string& type, void* ptr)` | type: const std::string&, ptr: void* | `void` | 注册资源 |
 | `public: static resource_tracker& get_instance() { static resource_tracker instance; return instance; }` | 无 | `public: static resource_tracker&` | 未提供说明 |
-| `void register_resource(const std::string& type, void* ptr) { std::lock_guard<std::mutex> lock(tracker_mutex); std::ostringstream oss; oss << type << "_" << ptr; std::string key = oss.str(); allocated_resources.insert(key); #if RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { std::ostringstream msg; msg << "资源注册: " << key << " (当前总数: " << allocated_resources.size() << ")"; print(MES::_log, msg.str()); } #endif }` | type: const std::string&, key: void* ptr) { std::lock_guard<std::mutex> lock(tracker_mutex); std::ostringstream oss; oss << type << "_" << ptr; std::string = oss.str(); allocated_resources.insert(key); #if RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { std::ostringstream msg; msg << "资源注册: " << key << " (当前总数: " << allocated_resources.size() << ")"; print(MES::_log, msg.str() | `void` | 注册资源 |
+| `void register_resource(const std::string& type, void* ptr) { std::lock_guard<std::mutex> lock(tracker_mutex); std::ostringstream oss; oss << type << "_" << ptr; std::string key = oss.str(); allocated_resources.insert(key); #if DSWY_RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { std::ostringstream msg; msg << "资源注册: " << key << " (当前总数: " << allocated_resources.size() << ")"; print(MES::_log, msg.str()); } #endif }` | type: const std::string&, key: void* ptr) { std::lock_guard<std::mutex> lock(tracker_mutex); std::ostringstream oss; oss << type << "_" << ptr; std::string = oss.str(); allocated_resources.insert(key); #if DSWY_RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { std::ostringstream msg; msg << "资源注册: " << key << " (当前总数: " << allocated_resources.size() << ")"; print(MES::_log, msg.str() | `void` | 注册资源 |
 | `std::lock_guard<std::mutex> lock(tracker_mutex)` | tracker_mutex: tracker_mutex | `std::lock_guard<std::mutex>` | 未提供说明 |
 | `std::string key = oss.str()` | 无 | `std::string key = oss.` | 未提供说明 |
 | `allocated_resources.insert(key)` | key: key | `allocated_resources.` | 未提供说明 |
 | `print(MES::_log, msg.str())` | _log: MES::, msg.str(): msg.str() | `构造` | 未提供说明 |
-| `void unregister_resource(const std::string& type, void* ptr) { std::lock_guard<std::mutex> lock(tracker_mutex); std::ostringstream oss; oss << type << "_" << ptr; std::string key = oss.str(); auto it = allocated_resources.find(key); if (it != allocated_resources.end()) { allocated_resources.erase(it); #if RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { std::ostringstream msg; msg << "资源注销: " << key << " (剩余总数: " << allocated_resources.size() << ")"; print(MES::_log, msg.str()); } #endif } else { RHI_DEBUG_WARN("尝试注销未注册的资源: " + key); } }` | type: const std::string&, void* ptr) { std::lock_guard<std::mutex> lock(tracker_mutex); std::ostringstream oss; oss << type << "_" << ptr; std::string key = oss.str(); auto it = allocated_resources.find(key); if (it !: void* ptr) { std::lock_guard<std::mutex> lock(tracker_mutex); std::ostringstream oss; oss << type << "_" << ptr; std::string key = oss.str(); auto it = allocated_resources.find(key); if (it ! = allocated_resources.end()) { allocated_resources.erase(it); #if RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { std::ostringstream msg; msg << "资源注销: " << key << " (剩余总数: " << allocated_resources.size() << ")"; print(MES::_log, msg.str()); } #endif } else { RHI_DEBUG_WARN("尝试注销未注册的资源: " + key | `void` | 注销资源 |
+| `void unregister_resource(const std::string& type, void* ptr) { std::lock_guard<std::mutex> lock(tracker_mutex); std::ostringstream oss; oss << type << "_" << ptr; std::string key = oss.str(); auto it = allocated_resources.find(key); if (it != allocated_resources.end()) { allocated_resources.erase(it); #if DSWY_RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { std::ostringstream msg; msg << "资源注销: " << key << " (剩余总数: " << allocated_resources.size() << ")"; print(MES::_log, msg.str()); } #endif } else { RHI_DEBUG_WARN("尝试注销未注册的资源: " + key); } }` | type: const std::string&, void* ptr) { std::lock_guard<std::mutex> lock(tracker_mutex); std::ostringstream oss; oss << type << "_" << ptr; std::string key = oss.str(); auto it = allocated_resources.find(key); if (it !: void* ptr) { std::lock_guard<std::mutex> lock(tracker_mutex); std::ostringstream oss; oss << type << "_" << ptr; std::string key = oss.str(); auto it = allocated_resources.find(key); if (it ! = allocated_resources.end()) { allocated_resources.erase(it); #if DSWY_RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { std::ostringstream msg; msg << "资源注销: " << key << " (剩余总数: " << allocated_resources.size() << ")"; print(MES::_log, msg.str()); } #endif } else { RHI_DEBUG_WARN("尝试注销未注册的资源: " + key | `void` | 注销资源 |
 | `auto it = allocated_resources.find(key)` | key: key | `auto it = allocated_resources.` | 未提供说明 |
 | `allocated_resources.erase(it)` | it: it | `allocated_resources.` | 未提供说明 |
 | `RHI_DEBUG_WARN("尝试注销未注册的资源: " + key)` | key: "尝试注销未注册的资源: " + | `构造` | 未提供说明 |

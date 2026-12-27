@@ -24,7 +24,7 @@
 | 职责边界 | 深度图 → 伪彩图。不做深度计算（SGBM / 光流 / 视差换算都不在本头）、不做单位换算（米与视差都收，本头只看数值方向）、不做点云、不做时域滤波 |
 | 输入 | `CV_32FC1` 单通道浮点图。值可以是米（双目/RealSense 米制深度），也可以是视差（像素单位），本头**不关心单位**，只关心"数值大的一端是远还是近" |
 | 输出 | `CV_8UC3` BGR 伪彩图 + `DepthRange{lo_, hi_}`（本次实际使用的归一化区间） |
-| 与 `StereoCamera` 的关系 | 完全解耦。`StereoCamera` 只产深度图，不知道本头存在；本头只吃 `cv::Mat`，不依赖任何相机类。二者在 demo 里拼起来用（`tests/cv/test_cv_stereo_camera.cpp`），但库层面没有依赖 |
+| 与 `StereoCamera` 的关系 | 完全解耦。`StereoCamera` 只产深度图，不知道本头存在；本头只吃 `cv::Mat`，不依赖任何相机类。二者可在消费方组合使用（本头与双目深度图管线配套），但库层面没有依赖 |
 | 与 `scaling/` 的关系 | 不重叠。`scaling` 做尺寸变换（放大/缩小/锐化），本头做值域到颜色的映射 |
 | 与 `algo/` 的关系 | 不重叠。`algo` 做特征与分割，不碰单通道深度的可视化 |
 | 落位理由 | 放 `camera/` 而非 `scaling/` 或 `algo/`：它只依赖 `cv::Mat`，但它服务的唯一场景是**深度相机的可视化**（双目米制深度、RealSense 深度图），与 scaling / algo 的职责都不重叠；后续深度后处理（点云、量程截断）也大概率长在 `camera/` 下，同目录便于一起演进 |
@@ -83,16 +83,16 @@ depth_colormap.h
 ├── <opencv2/imgproc.hpp>     cv::applyColorMap（构建 JET 查表）
 ├── <algorithm> <cstddef> <limits> <vector>
 ├── #include "CV/error.h"          → cv_error
-└── #include "mylib/result.hpp"    → mylib::result<T, E>
+└── #include "dswy/result.hpp"    → dswy::result<T, E>
 ```
 
-依赖只有三样：**OpenCV（core + imgproc）+ `CV/error.h` + `mylib/result.hpp`**。不依赖 `camera_base.h`、不依赖 RHI、不依赖线程池、不依赖 `message/print.hpp`。
+依赖只有三样：**OpenCV（core + imgproc）+ `CV/error.h` + `dswy/result.hpp`**。不依赖 `camera_base.h`、不依赖 RHI、不依赖线程池、不依赖 `message/print.hpp`。
 
 | 项 | 说明 |
 |---|---|
 | header-only | 全部函数 `inline`；无链接产物，不需要改 `src/CV/CMakeLists.txt` |
 | ODR | `detail::jet_lut()` 用函数内 `static const cv::Mat`，C++ 保证 inline 函数的静态局部只有一份，且首次调用线程安全初始化（Magic Statics）；调用方只拿 `const` 引用，不可修改 |
-| 链接 | 消费方只需已链接 `mylib_CV`（或自行链 OpenCV）与 OpenCV 的 `opencv_core` / `opencv_imgproc` |
+| 链接 | 消费方只需已链接 `dswy_CV`（或自行链 OpenCV）与 OpenCV 的 `opencv_core` / `opencv_imgproc` |
 | 线程安全 | 两个公开函数都不写全局状态；`output` 由调用方持有，多线程各自持有 `output` 即安全 |
 
 ```text
@@ -100,7 +100,7 @@ depth_colormap.h
 使用方 TU
 └── CV/camera/depth_colormap.h
     ├── CV/error.h            （CV 分支公共错误枚举）
-    ├── mylib/result.hpp      （返回值包装）
+    ├── dswy/result.hpp       （返回值包装）
     └── OpenCV core / imgproc
 StereoCamera / RealSenseCamera 都不引用本头，本头也不引用任何相机头。
 ```
@@ -175,13 +175,13 @@ struct DepthColormapParams {
 
 | 函数 | 说明 |
 |---|---|
-| `mylib::result<DepthRange, cv_error> depth_range_percentile(const cv::Mat& depth, const DepthColormapParams& params = {})` | **只算区间、不渲染**。供调用方复用于 OSD 显示、点云截断、告警阈值 |
-| `mylib::result<DepthRange, cv_error> depth_to_colormap(const cv::Mat& depth, cv::Mat& output, const DepthColormapParams& params = {})` | 深度图 → 伪彩图（`CV_8UC3` BGR），结果写入 `output`；返回值是本次渲染实际使用的区间 |
+| `dswy::result<DepthRange, cv_error> depth_range_percentile(const cv::Mat& depth, const DepthColormapParams& params = {})` | **只算区间、不渲染**。供调用方复用于 OSD 显示、点云截断、告警阈值 |
+| `dswy::result<DepthRange, cv_error> depth_to_colormap(const cv::Mat& depth, cv::Mat& output, const DepthColormapParams& params = {})` | 深度图 → 伪彩图（`CV_8UC3` BGR），结果写入 `output`；返回值是本次渲染实际使用的区间 |
 
 ### 4.1 `depth_range_percentile`
 
 ```cpp
-inline mylib::result<DepthRange, cv_error> depth_range_percentile(
+inline dswy::result<DepthRange, cv_error> depth_range_percentile(
     const cv::Mat& depth,
     const DepthColormapParams& params = {});
 ```
@@ -191,7 +191,7 @@ inline mylib::result<DepthRange, cv_error> depth_range_percentile(
 | `depth` | `const cv::Mat&` | 输入深度图。**必须是 `CV_32FC1`**；空 Mat 与类型不符都会失败 |
 | `params` | `const DepthColormapParams&` | 渲染参数，默认 `{}` 即 1%/99% + 无固定量程 + 近暖远冷 + 512 桶 |
 
-返回 `mylib::result<DepthRange, cv_error>`：
+返回 `dswy::result<DepthRange, cv_error>`：
 
 | 情形 | 返回 | `message()` |
 |---|---|---|
@@ -213,7 +213,7 @@ inline mylib::result<DepthRange, cv_error> depth_range_percentile(
 ### 4.2 `depth_to_colormap`
 
 ```cpp
-inline mylib::result<DepthRange, cv_error> depth_to_colormap(
+inline dswy::result<DepthRange, cv_error> depth_to_colormap(
     const cv::Mat& depth,
     cv::Mat& output,
     const DepthColormapParams& params = {});
@@ -225,11 +225,11 @@ inline mylib::result<DepthRange, cv_error> depth_to_colormap(
 | `output` | `cv::Mat&` | **输出参数**。成功时被 `create(depth.rows, depth.cols, CV_8UC3)` 并逐像素写满；失败时**保持原样不动**（不会留下半成品） |
 | `params` | `const DepthColormapParams&` | 同上 |
 
-返回 `mylib::result<DepthRange, cv_error>`：成功给出**本次渲染实际使用的** `[lo, hi]`；失败时错误码与描述沿用 `depth_range_percentile`（内部先调它，失败即原样转发 `error()` 与 `message()`）。
+返回 `dswy::result<DepthRange, cv_error>`：成功给出**本次渲染实际使用的** `[lo, hi]`；失败时错误码与描述沿用 `depth_range_percentile`（内部先调它，失败即原样转发 `error()` 与 `message()`）。
 
-### 4.3 为什么返回值是 `mylib::result<DepthRange, cv_error>` 而不是 `bool`
+### 4.3 为什么返回值是 `dswy::result<DepthRange, cv_error>` 而不是 `bool`
 
-CV 分支的硬约定（[../README.md](../README.md) §1「各模块共同遵守的硬约定」）：除 GPU 后端与相机采集类外，处理函数一律返回 `mylib::result<T, cv_error>`，不抛异常。本头是新代码，遵守该约定。
+CV 分支的硬约定（[../README.md](../README.md) §1「各模块共同遵守的硬约定」）：除 GPU 后端与相机采集类外，处理函数一律返回 `dswy::result<T, cv_error>`，不抛异常。本头是新代码，遵守该约定。
 
 `T` 选 `DepthRange` 而不是 `void`/`bool` 有两个理由：
 
@@ -351,7 +351,7 @@ if (!(hi > lo)) { lo = percentile_lo; hi = percentile_hi; }   // 压空回退
 
 `span == 0`（全帧同一深度）仍必须拒绝：此时回退前后都满足 `percentile_lo == percentile_hi`，第二条 `hi > lo` 检查会拦住，回退逻辑不会把它误放行。
 
-**`max_range_` 的典型用法**：双目 demo 用 `20.0f`（[test_cv_stereo_camera.cpp](../../../../tests/cv/test_cv_stereo_camera.cpp)）。理由：1280×720、`num_disparities = 96` 下，20 m 对应视差 `60 / 20 = 3` 像素，再远已是不可靠的歧义匹配；钳掉可避免偶尔的中等离群值（如 30 m）把整幅图的动态范围吃掉一半。视差模式则置 `0.0f`（视差有天然上界，不需要钳）。
+**`max_range_` 的典型用法**：双目深度场景常填 `20.0f`。理由：1280×720、`num_disparities = 96` 下，20 m 对应视差 `60 / 20 = 3` 像素，再远已是不可靠的歧义匹配；钳掉可避免偶尔的中等离群值（如 30 m）把整幅图的动态范围吃掉一半。视差模式则置 `0.0f`（视差有天然上界，不需要钳）。
 
 ### 5.6 归一化用 `float` 而不是 `double`
 

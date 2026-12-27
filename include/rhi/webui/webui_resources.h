@@ -1,11 +1,28 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 #include "../resources.h"
 #include "web_rhi_bridge.h"
 #include "../../message/print.hpp"
-#include <vector>
+#include <atomic>
+#include <cstring>
 #include <memory>
+#include <string>
+#include <thread>
+#include <vector>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace webui {
 
@@ -24,6 +41,8 @@ public:
         if (bridge_) {
             bridge_->unregister_resource(id_);
         }
+        delete[] mapped_data_;
+        mapped_data_ = nullptr;
         print(MES::_log, "<WebUI_Buffer> 销毁缓冲区: " + std::to_string(id_));
     }
 
@@ -52,6 +71,12 @@ public:
 
     buffer_type get_type() const override {
         return type_;
+    }
+
+    bool readback_data(void* dst, size_t size, size_t offset = 0) override {
+        if (!dst || !mapped_data_ || offset > size_ || size > size_ - offset) return false;
+        std::memcpy(dst, mapped_data_ + offset, size);
+        return true;
     }
 
     uint32_t get_id() const {
@@ -115,6 +140,13 @@ public:
 
     void* get_native_handle() const override {
         return reinterpret_cast<void*>(static_cast<uintptr_t>(id_));
+    }
+
+    bool readback_pixels(void* dst, texture_format fmt, uint32_t x, uint32_t y,
+                         uint32_t w, uint32_t h, uint32_t mip_level = 0) override {
+        (void)dst; (void)fmt; (void)x; (void)y; (void)w; (void)h; (void)mip_level;
+        // webui 纹理像素由浏览器端 GPU 持有，CPU 读回属于不支持路径（可预期软失败）
+        return false;
     }
 
     uint32_t get_id() const {
@@ -203,6 +235,18 @@ public:
     ~webui_pipeline_layout() override {
         print(MES::_log, "<WebUI_PipelineLayout> 销毁管线布局");
     }
+
+    void bind_descriptor_set(descriptor_set* set, uint32_t set_index = 0) override {
+        if (set_index < k_max_sets) bound_sets_[set_index] = set;
+    }
+
+    descriptor_set* get_descriptor_set(uint32_t set_index = 0) const override {
+        return set_index < k_max_sets ? bound_sets_[set_index] : nullptr;
+    }
+
+private:
+    static constexpr uint32_t k_max_sets = 4;
+    descriptor_set* bound_sets_[k_max_sets] = {nullptr, nullptr, nullptr, nullptr};
 };
 
 class webui_graphics_pipeline : public graphics_pipeline {
@@ -284,12 +328,32 @@ public:
         bridge_->send_command(cmd);
     }
 
-    void draw_indexed(uint32_t index_count, [[maybe_unused]] uint32_t instance_count = 1) override {
+    void draw_indexed(uint32_t index_count, uint32_t instance_count = 1,
+                      uint32_t first_index = 0, int32_t vertex_offset = 0,
+                      uint32_t first_instance = 0) override {
+        (void)instance_count; (void)first_index; (void)vertex_offset; (void)first_instance;
         if (!recording_ || !bridge_) return;
-        
         auto cmd = bridge_->draw_elements_command("TRIANGLES", index_count, "UNSIGNED_INT", 0);
         bridge_->send_command(cmd);
     }
+
+    // 以下能力 webui 后端无对应协议或暂不支持：保留规范空桩（可预期软失败，不崩溃）
+    void transition_resource(texture&, resource_state, resource_state) override {}
+    void transition_resource(buffer&, resource_state, resource_state) override {}
+    void bind_compute_pipeline(compute_pipeline*, pipeline_layout*) override {}
+    void bind_compute_descriptor_set(descriptor_set*, uint32_t) override {}
+    void set_compute_root_constants(uint32_t, uint32_t, const void*) override {}
+    bool submit_and_wait() override { return true; }
+    void bind_graphics_pipeline(graphics_pipeline*, pipeline_layout*) override {}
+    void bind_vertex_buffer(uint32_t, buffer&, size_t, size_t) override {}
+    void bind_index_buffer(buffer&, size_t, index_type) override {}
+    void set_viewport(float, float, float, float, float, float) override {}
+    void set_scissor(int32_t, int32_t, uint32_t, uint32_t) override {}
+    void set_graphics_uniform_matrix4f(uint32_t, const float*) override {}
+    void set_graphics_uniform_int(uint32_t, int) override {}
+    void bind_graphics_texture(uint32_t, texture*) override {}
+    void set_blend_state(bool, blend_factor, blend_factor, blend_factor, blend_factor) override {}
+    void set_blend_color(float, float, float, float) override {}
 
     void dispatch([[maybe_unused]] uint32_t group_count_x, [[maybe_unused]] uint32_t group_count_y, [[maybe_unused]] uint32_t group_count_z) override {
         if (!recording_ || !bridge_) return;
@@ -359,9 +423,8 @@ public:
     }
 
     void wait() override {
-        while (!signaled_) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        // webui 命令经桥接立即发送，无独立 GPU 队列可等：wait 为可预期空桩，
+        // 不阻塞调用线程（旧实现会对未信号栅栏死等）
     }
 
     void reset() override {

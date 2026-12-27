@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 #include "../resources.h"
 #include "../types.h"
 #include "gl_utils.h"
@@ -11,6 +16,14 @@
 #include <vector>
 #include <cstring>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace opengl {
 
@@ -363,7 +376,7 @@ namespace opengl {
         // 上传纹理数据
         void upload_data(const void* data, uint32_t mip_level = 0) override {
             // 同构造函数：本路径不经 gl_bind_cached，故须在两端修正镜像中
-            // (texture, target, **当前活跃单元**) 这一条目（绑端擦除 / 解绑端登记 0），
+            // (texture, target, 当前活跃单元) 这一条目（绑端擦除 / 解绑端登记 0），
             // 否则活跃单元上的旧镜像条目会让后继 gl_bind_cached 误判命中而跳过 bind。
             // 本路径是活路径：调用点见 src/UI/rhi/glyph_atlas.cpp 与
             // src/UI/rhi/rhi_ui_renderer.cpp 的纹理创建后上传。
@@ -433,12 +446,12 @@ namespace opengl {
         }
 
         // 解绑
-        // ⚠️ 预防性登记（非缺陷修复）：本方法当前全仓**零生产调用者** —— 此处的镜像
+        //  预防性登记（非缺陷修复）：本方法当前全仓零生产调用者 —— 此处的镜像
         // 登记是为满足 gl_bind_state.h 的不变式"所有经由本后端发出的绑定都登记到镜像"
         // （规则③），而不是修复一个已发生的事故；不得据此宣称曾发生错值。
-        // bind() 的活调用点（符号式：`gl_command_buffer::bind_texture` 内的
-        // `texture->bind(unit)` 与 `sampler->bind(unit)`、`gl_descriptor_set::bind_texture`
-        // 内的 `texture->bind(m_next_texture_unit)` 与 `sampler->bind(...)`）均为
+        // bind() 的活调用点（符号式：gl_command_buffer::bind_texture 内的
+        // texture->bind(unit) 与 sampler->bind(unit)、gl_descriptor_set::bind_texture
+        // 内的 texture->bind(m_next_texture_unit) 与 sampler->bind(...)）均为
         // "先 gl_bind_cached 登记、后 bind"的既有顺序，结构上已然安全，故未改动 bind()。
         void unbind(uint32_t unit) const {
             gl_post([&] {
@@ -606,7 +619,7 @@ namespace opengl {
         }
 
         // 解绑
-        // ⚠️ 预防性登记（非缺陷修复）：本方法当前全仓**零生产调用者**，理由同
+        //  预防性登记（非缺陷修复）：本方法当前全仓零生产调用者，理由同
         // gl_texture::unbind —— 只为满足"所有经由本后端发出的绑定都登记到镜像"。
         void unbind(uint32_t unit) const {
             gl_post([&] {

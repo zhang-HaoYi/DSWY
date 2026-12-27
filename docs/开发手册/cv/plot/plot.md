@@ -36,7 +36,7 @@
 plot.h
 ├── <string> / <vector> / <variant> / <opencv2/core.hpp>
 ├── #include "CV/error.h"
-└── #include "mylib/result.hpp"
+└── #include "dswy/result.hpp"
 ```
 
 实现文件额外依赖：`<opencv2/imgproc.hpp>`、`message/print.hpp`、`<iomanip>`、`<sstream>`、`<map>`、`<cmath>`、`<type_traits>`。
@@ -105,7 +105,7 @@ plot.h
 ### 4.1 `draw_line_chart`
 
 ```cpp
-mylib::result<cv::Mat, cv_error> draw_line_chart(
+dswy::result<cv::Mat, cv_error> draw_line_chart(
     const line_chart& chart, const plot_config& config = {});
 ```
 
@@ -140,7 +140,7 @@ mylib::result<cv::Mat, cv_error> draw_line_chart(
 ### 4.2 `draw_confusion_matrix`
 
 ```cpp
-mylib::result<cv::Mat, cv_error> draw_confusion_matrix(
+dswy::result<cv::Mat, cv_error> draw_confusion_matrix(
     const confusion_matrix_chart& chart, const plot_config& config = {});
 ```
 
@@ -149,7 +149,7 @@ mylib::result<cv::Mat, cv_error> draw_confusion_matrix(
 ### 4.3 `draw_dataset_distribution`
 
 ```cpp
-mylib::result<cv::Mat, cv_error> draw_dataset_distribution(
+dswy::result<cv::Mat, cv_error> draw_dataset_distribution(
     const distribution_chart& chart, const plot_config& config = {});
 ```
 
@@ -158,7 +158,7 @@ mylib::result<cv::Mat, cv_error> draw_dataset_distribution(
 ### 4.4 `draw_charts`
 
 ```cpp
-mylib::result<cv::Mat, cv_error> draw_charts(
+dswy::result<cv::Mat, cv_error> draw_charts(
     const std::vector<std::variant<line_chart, confusion_matrix_chart, distribution_chart>>& charts,
     int cols = 0,
     const plot_config& config = {});

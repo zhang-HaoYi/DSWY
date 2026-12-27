@@ -2,14 +2,14 @@
 //
 // 职责（方案 §8.2 / §10 P6 / 交接 §5 T6）：
 // - RHI_FP16_LEGACY_FP32 回退开关：进程启动读 env=1 即开（模式同
-//   统一 env 原语 mylib::debug::env_on）；开关开 ⇒ AI 着色器选择层绝不选
-//   路线 B 原生 half 变体（强制回路线 A `_fp16` 变体 = fp32 计算 + fp16 存储）。
+//   统一 env 原语 dswy::debug::env_on）；开关开 ⇒ AI 着色器选择层绝不选
+//   路线 B 原生 half 变体（强制回路线 A _fp16 变体 = fp32 计算 + fp16 存储）。
 //   与 TrainConfig::autocast 正交（autocast=0 本就不进变体）。用于路线 B 上线后
 //   真机故障的分钟级回退。
-// - `_fp16_native` 着色器名标记识别（name 含标记 ⇒ DX12 compute 走 DXC cs_6_2）。
+// - _fp16_native 着色器名标记识别（name 含标记 ⇒ DX12 compute 走 DXC cs_6_2）。
 // - name 提示传递：set_shader 在 create_shader 前经 shader_name_hint_guard 写入
 //   config.name，dx12_shader 构造时读取——不动 rhi::device 公有虚接口。
-// - DX12 native fp16 可用性**缓存位**（-1=未探测 / 0=不可用 / 1=可用）：
+// - DX12 native fp16 可用性缓存位（-1=未探测 / 0=不可用 / 1=可用）：
 //   本头零 windows 依赖（compute_shader.h 全体包含者——含 AI 算子 TU——不得被
 //   拖入 windows.h/objbase/dxcapi 头链，实测与 winsock2/GLEW 混链冲突）。
 //   真实探测 probe_dx12_native_fp16()（LoadLibrary dxcompiler + DxcCreateInstance
@@ -21,19 +21,41 @@
 // 分支隔离（C1 铁律）：本头全部缺省值不改变既有路径——fp16_legacy_fp32 缺省读 env
 // （未设 ⇒ false）、两后端可用性缺省不可用；OFF 轨（autocast=0）不触达任何新增分支。
 
-#ifndef MYLIB_RHI_FP16_ENV_H
-#define MYLIB_RHI_FP16_ENV_H
+#ifndef DSWY_RHI_FP16_ENV_H
+#define DSWY_RHI_FP16_ENV_H
+
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
 
 #include <atomic>
 #include <cstdlib>
-#include "../debug/env.hpp"  // T3：统一 env 解析 mylib::debug::env_on
+#include "../debug/env.hpp"  // T3：统一 env 解析 dswy::debug::env_on
+#include "../debug/debug_config.hpp"
 #include <string>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// 本地兼容读取（别名区）：历史无前缀旧键 RHI_FP16_LEGACY_FP32
+namespace rhi {
+namespace compat {
+inline bool fp16_legacy_fp32_env() {
+    return dswy::debug::env_on_compat(DSWY_RHI_FP16_LEGACY_FP32, RHI_FP16_LEGACY_FP32);
+}
+} // namespace compat
+} // namespace rhi
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 
 // RHI_FP16_LEGACY_FP32：进程启动读 env；也可运行时直接赋值（诊断/A-B/单测，
 // 模式同 gl_dispatch_debug_log 等 V1/V2/V3 开关）。
-inline bool fp16_legacy_fp32 = mylib::debug::env_on("RHI_FP16_LEGACY_FP32");
+inline bool fp16_legacy_fp32 = ::rhi::compat::fp16_legacy_fp32_env();
 
 // name 标记：name 含 "_fp16_native" ⇒ 该变体走路线 B
 // （DX12=DXC cs_6_2 -enable-16bit-types；GL=原生 half 扩展变体，R2 接线）
@@ -130,10 +152,10 @@ inline bool dx12_native_fp16_available_lazily() {
 // dxcapi.h 仅 Windows SDK 提供；探测实现（dx12_shader.h）按此宏守卫编译
 #if defined(_WIN32) && defined(__has_include)
 #if __has_include(<dxcapi.h>)
-#define MYLIB_RHI_FP16_HAS_DXC 1
+#define DSWY_RHI_FP16_HAS_DXC 1
 #endif
 #endif
 
 } // namespace rhi
 
-#endif // MYLIB_RHI_FP16_ENV_H
+#endif // DSWY_RHI_FP16_ENV_H

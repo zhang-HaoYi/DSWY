@@ -1,10 +1,16 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 #include "../descriptor_set.h"
 #include "dx12_resources.h"
 #include "dx12_staging_buffer.h"
 #include "dx12_texture_staging.h"
 #include "dx12_shader.h"
+#include "../../debug/env.hpp"
 #include "../../message/print.hpp"
 // R3：本头的逐 dispatch / 逐 submit 热路径日志改走 RHI_TRACE（方案 §6 R3）。
 // 包含序规则（硬性）：本头【自己直接无条件】包含宏层头 rhi_debug_config.h ——
@@ -25,27 +31,50 @@
 #include <cstdint>
 #include <mutex>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// 本地兼容读取（别名区）：历史无前缀旧键 MYLIB_T15_PROF
+namespace rhi {
+namespace compat {
+inline bool dx12_t15_prof_env_enabled() {
+    std::string v;
+    if (dswy::debug::env_on(DSWY_RHI_T15_PROF, v)) return v == "1";
+    if (dswy::debug::env_on(MYLIB_T15_PROF, v)) return v == "1";
+    return false;
+}
+} // namespace compat
+} // namespace rhi
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace directx12 {
 
     using namespace Microsoft::WRL;
 
-    // ==================== T15 描述符/录制成本打点（env MYLIB_T15_PROF=1；默认关） ====================
+    // ==================== T15 描述符/录制成本打点（env DSWY_RHI_T15_PROF=1，兼容旧键 MYLIB_T15_PROF；默认关） ====================
     // 仅用于归因：dx12_descriptor_set 的 新建描述符堆 / update_descriptor_heaps / bind 成本，
     // 以及 dx12_command 的逐 dispatch 录制调用（SetPipelineState / SetDescriptorHeaps /
     // SetComputeRootDescriptorTable / SetComputeRoot32BitConstants / Dispatch / UAV barrier）。
     // 关闭态只多一次 static bool 判断，不改任何行为；增量在 dx12_command 的 submit 前向
     // stderr 打印一行（[t15-prof][dx12_rec]），累计在进程退出时打印（[t15-prof][dx12_desc_total]）。
-    // 仅精确 "1" 开启（仿 MYLIB_V3_* 惯例：其余值与未设一律关）。
+    // 仅精确 "1" 开启（仿 DSWY_V3_* 惯例：其余值与未设一律关）。
     namespace t15_prof {
         // T15 退出累计：std::atexit 显式登记（不使用带析构的 inline reporter，避免未被
         // ODR-use 时析构不登记，以及依赖静态析构次序的 UB）；计数/互斥对象用 new 分配后
         // 不释放（故意泄漏），退出期只读 POD 原子量，不触碰任何可能已销毁的静态对象。
         inline void flush_at_exit();
+        // 无缓存的环境判定（测试/诊断可反复求值）：规范键已设置时以其为准，否则旧键回退
+        inline bool env_enabled() {
+            return ::rhi::compat::dx12_t15_prof_env_enabled();
+        }
         inline bool enabled() {
             static const bool e = []() {
-                const char* v = std::getenv("MYLIB_T15_PROF");
-                const bool on = v && v[0] == '1' && v[1] == '\0';
+                const bool on = env_enabled();
                 if (on) std::atexit(flush_at_exit);
                 return on;
             }();
@@ -235,7 +264,7 @@ namespace directx12 {
     };
 
     // ==================== T15：共享 shader-visible 描述符堆（slab）池 ====================
-    // 打点结论（MYLIB_T15_PROF）：compute_shader 用通用 layout（descriptor_set_layout_impl）
+    // 打点结论（DSWY_RHI_T15_PROF）：compute_shader 用通用 layout（descriptor_set_layout_impl）
     // ⇒ 每个 set 走 create_descriptor_heaps_from_generic，各自 CreateDescriptorHeap 一次
     //（实测约 0.28 ms/次），缓存清空时逐 set Release（约 0.13 ms/次）；而训练每 epoch 有
     //数百个 (shader, 绑定内容) 组合 miss。故改为 device 级大堆 + 连续槽位分配：
@@ -243,14 +272,14 @@ namespace directx12 {
     //  · set 构造时从 slab 申请连续槽位，析构时归还（归还时合并相邻空闲块）；
     //  · set 的 GPU 句柄 = slab 堆首 GPU 句柄 + 槽偏移 * increment；CPU 句柄同理；
     //  · slab 由 shared_ptr 保活（pool 与 set 共享）：set 可以晚于 pool 析构；
-    //  · 回退：MYLIB_RHI_DESC_HEAP_POOL=0（精确 "0"，每次读 env）⇒ 旧「每 set 独立堆」。
+    //  · 回退：DSWY_RHI_DESC_HEAP_POOL=0（精确 "0"，每次读 env；兼容旧键 DSWY_RHI_DESC_HEAP_POOL）⇒ 旧「每 set 独立堆」。
     // 生命周期（T18 修订）：槽位仅在 set 析构时归还；set 由批内 entry.set / 描述符缓存 /
     // 本线程绑定态持有。同步批与单算子路径在 GPU 完成后才释放 set；deferred 路径 pending
     // 期间由 compute_shader_dispatcher 的 s.ctx 保活批内 set 直至 wait 完成，缓存清理只丢
     // 缓存引用，不会释放/复用仍在 GPU 命令列表引用的槽位。
     inline bool dx12_desc_heap_pool_enabled() {
-        const char* v = std::getenv("MYLIB_RHI_DESC_HEAP_POOL");
-        return !(v && v[0] == '0' && v[1] == '\0');
+        std::string v;
+        return !(dswy::debug::env_on(DSWY_RHI_DESC_HEAP_POOL, v) && v == "0");
     }
 
     class dx12_descriptor_heap_slab {
@@ -525,7 +554,7 @@ namespace directx12 {
             return h;
         }
 
-        // T15：CBV/SRV/UAV 堆获取——优先共享 slab 池（MYLIB_RHI_DESC_HEAP_POOL 缺省开），
+        // T15：CBV/SRV/UAV 堆获取——优先共享 slab 池（DSWY_RHI_DESC_HEAP_POOL 缺省开），
         // 池化不可用/失败/回退时落到旧的「每 set 独立 shader-visible 堆」。
         void acquire_cbv_heap(uint32_t count) {
             if (count == 0) return;

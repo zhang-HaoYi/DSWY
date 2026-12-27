@@ -4,9 +4,9 @@
 > 职责：定义 GL 专用的 `gpu_timer`、`gpu_timer_pool`（基于 OpenGL Timer Query）。
 > 交叉链接：[rhi 分支总览](../README.md) · [metrics_timer](metrics_timer.md)（`cpu_timer` / `frame_time_recorder` 已迁入该头） · [rhi_debug_config](rhi_debug_config.md)
 
-> **R1b 起：关闭态整头消失。** 本头受整头 `#if RHI_DEBUG_ENABLE` 包裹 —— `RHI_DEBUG_ENABLE=0` 时
+> **R1b 起：关闭态整头消失。** 本头受整头 `#if DSWY_RHI_DEBUG_ENABLE` 包裹 —— `DSWY_RHI_DEBUG_ENABLE=0` 时
 > 本模块的类型 / 函数 / 字符串**全部不存在**（C3 关闭态零成本），包含本头的 TU 在关闭态下只拿到宏层。
-> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约，且被
+> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `DSWY_PERF_TIMELINE` 控制（T1 契约，且被
 > `dx12_perf_timeline.h` / `dx12_backend_register.cpp` / `profile_layer.cpp` 真实包含）。
 > 运行期级别 `debug_level` 与 `RHI_TRACE` 宏在**两态都存在**，定义点见 [rhi_debug_config](rhi_debug_config.md)。
 > **R1b 拆分：** `cpu_timer` / `frame_time_recorder` 已移入同目录 [metrics_timer](metrics_timer.md)，
@@ -59,11 +59,11 @@
 | `#include` | `../../message/print.hpp` | 由源码声明引入 |
 | `#include` | `GL/glew.h` | 由源码声明引入（无 GL 构型 C1083 的根因） |
 | `#include` | `metrics_timer.h` | 兼容旧包含者：`cpu_timer` / `frame_time_recorder` 的实际定义点，见 [metrics_timer](metrics_timer.md) |
-| `#include` | `rhi_debug_config.h` | 宏层（`RHI_DEBUG_ENABLE` 的唯一定义点，须在 `#if` 之前） |
+| `#include` | `rhi_debug_config.h` | 宏层（`DSWY_RHI_DEBUG_ENABLE` 的唯一定义点，须在 `#if` 之前） |
 | `#include` | `string` | 由源码声明引入 |
 | `#include` | `vector` | 由源码声明引入 |
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 

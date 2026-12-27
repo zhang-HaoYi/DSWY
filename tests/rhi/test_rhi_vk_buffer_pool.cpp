@@ -12,7 +12,7 @@
 //   8. OOM 跨桶紧急驱逐 + 池纪元随物理驱逐递增
 //   9. vk_vram_monitor 相对变化/自洽断言（分配 +N ⇒ used 恰 +N；used ≤ total）
 //
-// 运行环境：ctest 注册带 MYLIB_RHI_VK_VALIDATION=1。
+// 运行环境：ctest 注册带 DSWY_RHI_VK_VALIDATION=1。
 // ==============================================================================
 
 #include "debug/test.hpp"

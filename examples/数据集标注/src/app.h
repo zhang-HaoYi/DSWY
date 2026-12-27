@@ -8,6 +8,7 @@
 // ============================================================================
 
 #include "annotation.h"
+#include "ai_assist.h"
 #include "canvas_view.h"
 #include "export.h"
 
@@ -52,6 +53,8 @@ private:
     void build_label_dialog();
     void build_export_dialog();
     void build_menu_overlay();
+    void build_assist_overlay();
+    void build_model_dialog();
     void build_context_menu();
     void build_point_context_menu();
     void build_tool_dropdown();
@@ -88,6 +91,11 @@ private:
     void update_tool_buttons();
 
     void set_current_image(int index);
+    // 模型辅助：加载模型弹窗 / 立即辅助标注（合并规则见 assist_apply.h）
+    void open_model_dialog();
+    void refresh_model_dialog();
+    void load_selected_model();
+    void run_assist_annotation();
     // 当前标签唯一写入口：同时更新 UI 显示与画布绘制用标签，杜绝两处状态不同步。
     void set_current_label(int label_id);
     bool handle_shortcut(ui::ui_event& e);
@@ -114,6 +122,7 @@ private:
     ui::control::panel* menubar_bg_ = nullptr;
     ui::control::label* app_title_ = nullptr;
     ui::control::button* menu_btn_ = nullptr;
+    ui::control::button* assist_btn_ = nullptr;
     ui::control::text_input* proj_name_input_ = nullptr;
     ui::control::button* save_btn_ = nullptr;
     ui::control::button* export_btn_ = nullptr;
@@ -139,6 +148,7 @@ private:
     ui::control::button* box_tool_arrow_ = nullptr;
     ui::control::button* point_tool_btn_ = nullptr;
     ui::control::button* point_tool_arrow_ = nullptr;
+    ui::control::button* assist_run_btn_ = nullptr;   // 辅助标注（点工具下方）
     ui::control::label* tool_hint_lbl_ = nullptr;
     ui::control::label* cur_label_lbl_ = nullptr;
     ui::control::scroll_list* label_list_ = nullptr;
@@ -169,6 +179,27 @@ private:
     overlay_ui menu_ov_;
     ui::control::panel* menu_card_ = nullptr;
     std::vector<ui::control::button*> menu_items_;
+
+    // 辅助下拉（加载模型 / 切换照片后立刻标注 开/关）
+    overlay_ui assist_ov_;
+    ui::control::panel* assist_card_ = nullptr;
+    ui::control::button* assist_load_item_ = nullptr;
+    ui::control::button* assist_auto_item_ = nullptr;
+
+    // 加载模型对话框
+    overlay_ui model_ov_;
+    ui::control::panel* model_card_ = nullptr;
+    ui::control::label* model_dlg_title_ = nullptr;
+    ui::control::label* model_dlg_desc_ = nullptr;
+    ui::control::scroll_list* model_list_ = nullptr;
+    ui::control::label* model_dlg_hint_ = nullptr;
+    ui::control::button* model_load_btn_ = nullptr;
+    ui::control::button* model_cancel_btn_ = nullptr;
+    std::vector<assist_model_entry> model_entries_;
+
+    // 模型辅助状态（模型对象本身挂 v3 执行器）
+    assist_model assist_model_;
+    bool assist_auto_ = false;
 
     overlay_ui label_ov_;
     ui::control::panel* label_card_ = nullptr;

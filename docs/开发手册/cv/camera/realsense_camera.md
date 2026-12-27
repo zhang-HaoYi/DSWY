@@ -24,7 +24,7 @@
 | 职责边界 | 打开 RealSense 设备、四路流同步取帧、把 Z16 深度换算成米。不做点云、不做双目标定、不做后处理滤镜参数结构（spatial/temporal/hole-filling 等一律走 `set_option` 字符串透传） |
 | 与 `StereoCamera` 的差异 | 深度不是算出来的，是设备给的：无深度线程、无 SGBM、无 GPU 着色器、无内存池、无标定结构。深度单位恒为米，不存在"按标定退回视差"的分支 |
 | 与 `RgbCamera` 的差异 | 多三件事：四路流协商、深度/红外缓存、四面板预览。采集循环与彩色缓存机制仍由 `CameraBase` 承担 |
-| 关键设计 1 | 公有头零 SDK 泄漏。`rs2::` 类型全部藏在 `struct impl`（PIMPL）之后，消费方 include 本头不需要 librealsense 的 include 路径，也不需要 `MYLIB_HAS_REALSENSE` 宏 |
+| 关键设计 1 | 公有头零 SDK 泄漏。`rs2::` 类型全部藏在 `struct impl`（PIMPL）之后，消费方 include 本头不需要 librealsense 的 include 路径，也不需要 `DSWY_HAS_REALSENSE` 宏 |
 | 关键设计 2 | 深度单位单一事实源。`depth_unit()` 恒返 `DepthUnit::meters`，与所有写缓存路径一致；无效像素靠 SDK 原生 `Z16 == 0` 乘比例后天然得 `0.0f`，不需要额外分支 |
 | 关键设计 3 | 四路必须齐全才算一帧有效。`cap_ture_frame` 缺任何一路即返回 `false` 并点名缺哪一路，不静默降级成"只有彩色" |
 | 关键设计 4 | 索引口径不稳定、序列号稳定。`init(int)` 只是把索引翻译成序列号再转调序列号重载，内部一律按序列号定位设备 |
@@ -66,11 +66,11 @@ realsense_camera_stub.cpp（降级 TU，严禁 include 任何 librealsense 头�
 └── "message/print.hpp"
 ```
 
-链接：`mylib_CV` 静态库。`src/CV/CMakeLists.txt` 用 `find_package(realsense2 CONFIG QUIET)` 探测：
+链接：`dswy_CV` 静态库。`src/CV/CMakeLists.txt` 用 `find_package(realsense2 CONFIG QUIET)` 探测：
 
 | 探测结果 | 编入的 TU | 附加动作 |
 |---|---|---|
-| 找到 SDK | `camera/realsense_camera.cpp` | `target_link_libraries(mylib_CV PUBLIC realsense2::realsense2)` + `target_compile_definitions(... PUBLIC MYLIB_HAS_REALSENSE=1)` |
+| 找到 SDK | `camera/realsense_camera.cpp` | `target_link_libraries(dswy_CV PUBLIC realsense2::realsense2)` + `target_compile_definitions(... PUBLIC DSWY_HAS_REALSENSE=1)` |
 | 未找到 | `camera/realsense_camera_stub.cpp` | 打印 `STATUS` 降级说明，不报错不中断配置 |
 
 > ⚠️ 两个 TU 提供完全相同的符号，**互斥编入**。同时加入源列表会导致同名符号重复定义（LNK2001/LNK2005）。这条约定写在两个 TU 的文件头注释与 CMake 注释里，改动源列表时必须保持。

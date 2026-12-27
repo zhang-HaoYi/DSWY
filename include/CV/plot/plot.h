@@ -1,5 +1,22 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
+
 // plot 绘图子模块 —— 纯面向过程的轻量图表绘制
 // 基于 OpenCV 绘图原语（Hershey 字体 + LINE_AA），不依赖任何第三方绘图库
 // 注意：Hershey 字体无法渲染中文等非 ASCII 字符，遇到时会打印警告并以序号代替
@@ -9,7 +26,7 @@
 #include <variant>
 #include <opencv2/core.hpp>
 #include "CV/error.h"
-#include "mylib/result.hpp"
+#include "dswy/result.hpp"
 
 namespace CV::plot {
 
@@ -48,19 +65,19 @@ struct plot_config {
 };
 
 // 单张折线图（多条 series 叠加同一坐标系）
-mylib::result<cv::Mat, cv_error> draw_line_chart(
+DSWY_API dswy::result<cv::Mat, cv_error> draw_line_chart(
     const line_chart& chart, const plot_config& config = {});
 
 // 单张混淆矩阵
-mylib::result<cv::Mat, cv_error> draw_confusion_matrix(
+DSWY_API dswy::result<cv::Mat, cv_error> draw_confusion_matrix(
     const confusion_matrix_chart& chart, const plot_config& config = {});
 
 // 单张数据集标签分布（柱状图）
-mylib::result<cv::Mat, cv_error> draw_dataset_distribution(
+DSWY_API dswy::result<cv::Mat, cv_error> draw_dataset_distribution(
     const distribution_chart& chart, const plot_config& config = {});
 
 // 多图拼版：任意混合三种图表按网格排入一张图；cols<=0 时自动取 ceil(sqrt(n))
-mylib::result<cv::Mat, cv_error> draw_charts(
+DSWY_API dswy::result<cv::Mat, cv_error> draw_charts(
     const std::vector<std::variant<line_chart, confusion_matrix_chart, distribution_chart>>& charts,
     int cols = 0,
     const plot_config& config = {});

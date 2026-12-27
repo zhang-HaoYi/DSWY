@@ -10,14 +10,14 @@
 // 套 fence_wait_elapsed（RAII），析构时按同一次的 kind 把等待墙钟以 µs 入桶；
 // 内部存 µs（亚毫秒×数千次若逐次截断 ms 会系统性丢量），读接口提供 us/ms 两种。
 //
-// T1 编译期关闭通道：MYLIB_PERF_FENCE_STATS=0 时本 TU 的**记账侧**整体消失
+// T1 编译期关闭通道：DSWY_PERF_FENCE_STATS=0 时本 TU 的记账侧整体消失
 // （无原子、无线程局部 kind、无 steady_clock）；getter / reset 保留为恒 0 的
 // 空实现，保证既有测试与 AI telemetry 的引用照旧编译链接。缺省为 1（既有口径），
 // 理由见 include/rhi/types.h 的同名段落。
 
 #include "rhi/types.h"
 
-#if MYLIB_PERF_FENCE_STATS
+#if DSWY_PERF_FENCE_STATS
 
 #include <atomic>
 
@@ -158,7 +158,7 @@ void reset_fence_wait_count() {
 
 }  // namespace rhi
 
-#else  // !MYLIB_PERF_FENCE_STATS —— 关闭态：记账侧整体消失，接口保留为恒 0
+#else  // !DSWY_PERF_FENCE_STATS —— 关闭态：记账侧整体消失，接口保留为恒 0
 
 namespace rhi {
 
@@ -187,4 +187,4 @@ void reset_fence_wait_count() {}
 
 }  // namespace rhi
 
-#endif  // MYLIB_PERF_FENCE_STATS
+#endif  // DSWY_PERF_FENCE_STATS

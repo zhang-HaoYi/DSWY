@@ -35,7 +35,7 @@
 include/CV/io/stb_image.h
 ├── <string> / <filesystem> / <opencv2/core.hpp>
 ├── #include "CV/error.h"
-└── #include "mylib/result.hpp"
+└── #include "dswy/result.hpp"
 ```
 
 实现文件 `src/CV/io/stb_image.cpp` 额外 include（尖括号，走 include 根目录）：
@@ -48,7 +48,7 @@ include/CV/io/stb_image.h
 <stdexcept> / <system_error> / <cstring> / <cctype> / <algorithm> / <filesystem>
 ```
 
-链接目标：`mylib_CV`（stb 头文件库，无额外链接依赖）。
+链接目标：`dswy_CV`（stb 头文件库，无额外链接依赖）。
 
 <a id="3"></a>
 ## 3. 类型定义
@@ -63,7 +63,7 @@ include/CV/io/stb_image.h
 签名（逐字）：
 
 ```cpp
-mylib::result<cv::Mat, cv_error> load_image(
+dswy::result<cv::Mat, cv_error> load_image(
     const std::filesystem::path& path, int desired_channels = 4);
 ```
 
@@ -101,7 +101,7 @@ mylib::result<cv::Mat, cv_error> load_image(
 签名（逐字）：
 
 ```cpp
-mylib::result<bool, cv_error> save_image(
+dswy::result<bool, cv_error> save_image(
     const cv::Mat& image, const std::filesystem::path& path);
 ```
 
@@ -212,9 +212,9 @@ int main() {
 
 | 展开位置 | 库目标 | 宏 |
 |---|---|---|
-| `src/CV/io/stb_image.cpp` | `mylib_CV` | `STB_IMAGE_IMPLEMENTATION` + `STB_IMAGE_WRITE_IMPLEMENTATION` |
-| `src/UI/rhi/stb_impl.cpp` | `mylib_ui_rhi` | `STB_IMAGE_IMPLEMENTATION` + `STB_TRUETYPE_IMPLEMENTATION` |
+| `src/CV/io/stb_image.cpp` | `dswy_CV` | `STB_IMAGE_IMPLEMENTATION` + `STB_IMAGE_WRITE_IMPLEMENTATION` |
+| `src/UI/rhi/stb_impl.cpp` | `dswy_ui_rhi` | `STB_IMAGE_IMPLEMENTATION` + `STB_TRUETYPE_IMPLEMENTATION` |
 
 两处都展开 `STB_IMAGE_IMPLEMENTATION`，而 stb_image 的公开函数默认非 static（`STBIDEF`）。两个静态库若被同一可执行文件同时链接，可能触发符号重复（MSVC 下 `LNK2005`）。静态库的按需抽取特性使该冲突并非必然发生，取决于最终链接了哪些目标文件。
 
-> 待确认：本次编写未做全量构建验证（工作区内 build 目录属既有构建产物，不在本次授权操作范围）。若你遇到 stb 相关 `LNK2005`，先检查可执行目标是否同时依赖 `mylib_CV` 与 `mylib_ui_rhi`，再考虑保留一处展开（例如把 `src/CV/io/stb_image.cpp` 的读实现改为引用 ui_rhi 侧，或反之）。
+> 待确认：本次编写未做全量构建验证（工作区内 build 目录属既有构建产物，不在本次授权操作范围）。若你遇到 stb 相关 `LNK2005`，先检查可执行目标是否同时依赖 `dswy_CV` 与 `dswy_ui_rhi`，再考虑保留一处展开（例如把 `src/CV/io/stb_image.cpp` 的读实现改为引用 ui_rhi 侧，或反之）。

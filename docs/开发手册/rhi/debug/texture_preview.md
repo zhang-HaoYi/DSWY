@@ -4,9 +4,9 @@
 > 职责：定义 texture_format_info、texture_meta_info、texture_preview 等接口。
 > 交叉链接：[rhi 分支总览](../README.md)
 
-> **R1b 起：关闭态整头消失。** 本头受整头 `#if RHI_DEBUG_ENABLE` 包裹 —— `RHI_DEBUG_ENABLE=0` 时
+> **R1b 起：关闭态整头消失。** 本头受整头 `#if DSWY_RHI_DEBUG_ENABLE` 包裹 —— `DSWY_RHI_DEBUG_ENABLE=0` 时
 > 本模块的类型 / 函数 / 字符串**全部不存在**（C3 关闭态零成本），包含本头的 TU 在关闭态下只拿到宏层。
-> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约，且被
+> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `DSWY_PERF_TIMELINE` 控制（T1 契约，且被
 > `dx12_perf_timeline.h` / `dx12_backend_register.cpp` / `profile_layer.cpp` 真实包含）。
 > 运行期级别 `debug_level` 与 `RHI_TRACE` 宏在**两态都存在**，定义点见 [rhi_debug_config](rhi_debug_config.md)。
 
@@ -60,7 +60,7 @@
 | `#include` | `fstream` | 由源码声明引入 |
 | `#include` | `cmath` | 由源码声明引入 |
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 
@@ -137,11 +137,11 @@
 | `info.estimated_memory = estimate_texture_memory(format, extents, info.mip_levels, info.array_layers)` | format: format, extents: extents, mip_levels: info., array_layers: info. | `info.estimated_memory =` | 未提供说明 |
 | `texture_map[ptr_to_str(ptr)] = info` | ptr: ptr | `texture_map[` | 未提供说明 |
 | `resource_viewer::get_instance().register_resource( resource_kind::texture, ptr, info.name, info.estimated_memory, info.to_string() )` | texture: ).register_resource( resource_kind::, ptr: ptr, name: info., estimated_memory: info., info.to_string(): info.to_string() | `构造` | 未提供说明 |
-| `#if RHI_DEBUG_ENABLE if (should_log(debug_level::verbose))` | should_log(debug_level::verbose): should_log(debug_level::verbose) | `#if RHI_DEBUG_ENABLE` | 未提供说明 |
+| `#if DSWY_RHI_DEBUG_ENABLE if (should_log(debug_level::verbose))` | should_log(debug_level::verbose): should_log(debug_level::verbose) | `#if DSWY_RHI_DEBUG_ENABLE` | 未提供说明 |
 | `#endif } void unregister_texture(void* ptr)` | ptr: void* | `#endif } void` | 注销纹理 |
 | `std::vector<texture_meta_info> get_all_textures() const` | 无 | `std::vector<texture_meta_info>` | 获取所有纹理元数据 |
 | `public: static texture_preview& get_instance() { static texture_preview instance; return instance; }` | 无 | `public: static texture_preview&` | 未提供说明 |
-| `void register_texture( void* ptr, const std::string& name, texture_type type, texture_format format, extents3d extents, uint32_t mip_levels, uint32_t array_layers, texture_usage usage ) { std::lock_guard<std::mutex> lock(preview_mutex); texture_meta_info info; info.ptr = ptr; info.name = name.empty() ? ("texture_" + ptr_to_str(ptr)) : name; info.type = type; info.format = format; info.extents = extents; info.mip_levels = mip_levels > 0 ? mip_levels : 1; info.array_layers = array_layers > 0 ? array_layers : 1; info.usage = usage; info.estimated_memory = estimate_texture_memory(format, extents, info.mip_levels, info.array_layers); info.is_valid = true; texture_map[ptr_to_str(ptr)] = info; resource_viewer::get_instance().register_resource( resource_kind::texture, ptr, info.name, info.estimated_memory, info.to_string() ); #if RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { print(MES::_log, "纹理预览器注册: " + info.to_string()); } #endif }` | ptr: void*, name: const std::string&, type: texture_type, format: texture_format, extents: extents3d, mip_levels: uint32_t, array_layers: uint32_t, texture_map: texture_usage usage ) { std::lock_guard<std::mutex> lock(preview_mutex); texture_meta_info info; info.ptr = ptr; info.name = name.empty() ? ("texture_" + ptr_to_str(ptr)) : name; info.type = type; info.format = format; info.extents = extents; info.mip_levels = mip_levels > 0 ? mip_levels : 1; info.array_layers = array_layers > 0 ? array_layers : 1; info.usage = usage; info.estimated_memory = estimate_texture_memory(format, extents, info.mip_levels, info.array_layers); info.is_valid = true; texture_map[ptr_to_str(ptr)] = info; resource_viewer::get_instance().register_resource( resource_kind::texture, ptr, info.name, info.estimated_memory, info.to_string() ); #if RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { print(MES::_log, "纹理预览器注册: " + info.to_string() | `void` | 注册纹理元数据 |
+| `void register_texture( void* ptr, const std::string& name, texture_type type, texture_format format, extents3d extents, uint32_t mip_levels, uint32_t array_layers, texture_usage usage ) { std::lock_guard<std::mutex> lock(preview_mutex); texture_meta_info info; info.ptr = ptr; info.name = name.empty() ? ("texture_" + ptr_to_str(ptr)) : name; info.type = type; info.format = format; info.extents = extents; info.mip_levels = mip_levels > 0 ? mip_levels : 1; info.array_layers = array_layers > 0 ? array_layers : 1; info.usage = usage; info.estimated_memory = estimate_texture_memory(format, extents, info.mip_levels, info.array_layers); info.is_valid = true; texture_map[ptr_to_str(ptr)] = info; resource_viewer::get_instance().register_resource( resource_kind::texture, ptr, info.name, info.estimated_memory, info.to_string() ); #if DSWY_RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { print(MES::_log, "纹理预览器注册: " + info.to_string()); } #endif }` | ptr: void*, name: const std::string&, type: texture_type, format: texture_format, extents: extents3d, mip_levels: uint32_t, array_layers: uint32_t, texture_map: texture_usage usage ) { std::lock_guard<std::mutex> lock(preview_mutex); texture_meta_info info; info.ptr = ptr; info.name = name.empty() ? ("texture_" + ptr_to_str(ptr)) : name; info.type = type; info.format = format; info.extents = extents; info.mip_levels = mip_levels > 0 ? mip_levels : 1; info.array_layers = array_layers > 0 ? array_layers : 1; info.usage = usage; info.estimated_memory = estimate_texture_memory(format, extents, info.mip_levels, info.array_layers); info.is_valid = true; texture_map[ptr_to_str(ptr)] = info; resource_viewer::get_instance().register_resource( resource_kind::texture, ptr, info.name, info.estimated_memory, info.to_string() ); #if DSWY_RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { print(MES::_log, "纹理预览器注册: " + info.to_string() | `void` | 注册纹理元数据 |
 | `std::lock_guard<std::mutex> lock(preview_mutex)` | preview_mutex: preview_mutex | `std::lock_guard<std::mutex>` | 未提供说明 |
 | `print(MES::_log, "纹理预览器注册: " + info.to_string())` | _log: MES::, "纹理预览器注册: " + info.to_string(): "纹理预览器注册: " + info.to_string() | `构造` | 未提供说明 |
 | `void unregister_texture(void* ptr) { std::lock_guard<std::mutex> lock(preview_mutex); std::string key = ptr_to_str(ptr); auto it = texture_map.find(key); if (it != texture_map.end()) { it->second.is_valid = false; resource_viewer::get_instance().unregister_resource(ptr); } }` | is_valid: void* ptr) { std::lock_guard<std::mutex> lock(preview_mutex); std::string key = ptr_to_str(ptr); auto it = texture_map.find(key); if (it != texture_map.end()) { it->second. = false; resource_viewer::get_instance().unregister_resource(ptr | `void` | 注销纹理 |

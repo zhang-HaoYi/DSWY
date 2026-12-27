@@ -22,7 +22,7 @@
 |---|---|
 | 职责边界 | GPU 算子执行。不做 CPU 算法实现（那是 `scaling`/`interpolation`/`algo`），不做错误码封装（失败统一返回空 `cv::Mat`），不做生命周期之外的业务编排 |
 | 两层结构 | `GpuBackend` 是后端对象，持 RHI 资源与 11 个 dispatcher；`ComputeManager` 是单例包装，持一个 `GpuBackend` 并转发 |
-| 与 RHI 的关系 | `mylib_rhi` 提供上下文、设备、dispatcher、纹理、描述符集、命令池。本模块不直接调 GL/DX12 API（DX12 例外，见 §5.5） |
+| 与 RHI 的关系 | `dswy_rhi` 提供上下文、设备、dispatcher、纹理、描述符集、命令池。本模块不直接调 GL/DX12 API（DX12 例外，见 §5.5） |
 | 设计要点 1 | 双后端同构。GL 与 DX12 的 impl 函数签名一致、push constant 布局一致（同一组构造器供两侧使用），差异只在提交模型（GL 保序即时，DX12 三段式提交） |
 | 设计要点 2 | 纹理与 staging 走 LRU 缓存复用，避免逐帧创建销毁的 GL 对象开销 |
 | 设计要点 3 | tile 网格切分解决 dispatch 尺寸上限，不解决纹理创建上限 |
@@ -36,7 +36,7 @@
 
 | 形态 | 触发条件 | 内容 | 使用约束 |
 |---|---|---|---|
-| 库模式 | 包含 `gpu_backend.h` 前已定义 `CV_FRAME_GPU_COMPILATION` | `#include "gpu_backend_decl.h"`（纯声明） | 实现由 `mylib_CV` 提供 |
+| 库模式 | 包含 `gpu_backend.h` 前已定义 `CV_FRAME_GPU_COMPILATION` | `#include "gpu_backend_decl.h"`（纯声明） | 实现由 `dswy_CV` 提供 |
 | header-only | 未定义该宏 | `GpuBackend` 与 `ComputeManager` 带内联实现 | 与 `src/CV/gpu/gpu_backend.cpp` 不能同时进链接，否则 `LNK2005` |
 
 宏的定义点在 `src/CV/gpu/gpu_backend.cpp` 第 15 行。外部使用者不应自行定义；正常经 [gpu.md](./gpu.md) 引入即库模式。两形态类布局不一致，详见 [gpu_backend_decl.md](./gpu_backend_decl.md) §5.1。
@@ -58,7 +58,7 @@ gpu_backend.cpp（#ifdef _WIN32 之外为跨平台，DX12 部分在 _WIN32 内�
 └── message/print.hpp
 ```
 
-链接：`mylib_CV` 依赖 `mylib_rhi`、`mylib_message`。OpenCV 由上层提供。
+链接：`dswy_CV` 依赖 `dswy_rhi`、`dswy_message`。OpenCV 由上层提供。
 
 ### 2.3 头部对 `gpu_backend.h` 的取舍
 
@@ -370,7 +370,7 @@ tile 数为 1 时与整图单次 dispatch 等价。批模式（`begin_batch`/`en
 
 ```cpp
 #include "CV/gpu/gpu_backend.h"      // 未定义 CV_FRAME_GPU_COMPILATION 时为 header-only，
-                                      // 与 mylib_CV 链接会 LNK2005，见 §2
+                                      // 与 dswy_CV 链接会 LNK2005，见 §2
 #include "CV/gpu/gpu.h"               // 库模式入口（推荐）
 #include "message/print.hpp"
 #include <opencv2/imgcodecs.hpp>
@@ -429,7 +429,7 @@ int main() {
 ## 7. 常见问题
 
 **Q1：`initialize` 报"没有可用的GPU后端"。**
-`force_register_all()` 之后 `backend_registry` 仍为 0。检查 `mylib_rhi` 的后端源文件是否进入链接。日志首行会打印注册数。
+`force_register_all()` 之后 `backend_registry` 仍为 0。检查 `dswy_rhi` 的后端源文件是否进入链接。日志首行会打印注册数。
 
 **Q2：`LNK2005: 已经在 gpu_backend.obj 中定义了 ComputeManager::upscale`。**
 有人在未定义 `CV_FRAME_GPU_COMPILATION` 的情况下包含了 `gpu_backend.h`，header-only 分支的内联定义与 `gpu_backend.obj` 撞车。删掉该 include 或改用 `gpu.h`。
@@ -469,7 +469,7 @@ GPU 侧是浮点 Lanczos（半精度中间量），CPU 侧是双精度。差异�
 
 | 项 | 说明 |
 |---|---|
-| `generate_interpolated_frames_dx12_impl` 尺寸超限分支返回类型不匹配 | 源码事实：函数返回 `std::vector<cv::Mat>`，`.cpp` 第 2516 行写的是 `return cv::Mat();`，同函数第 2505 行用 `return {};`。按 C++ 规则 `std::vector` 的 `vector(size_type)` 构造是 `explicit`，`cv::Mat` 无整数转换，copy-initialization 不通过，这一行编译不过。`mylib_CV.lib`（Release）时间戳为 2026-10-22 15:14，源文件为 10-12 22:58，说明该编译单元被构建过；构建与源码状态的对应关系需用户确认（详见交付说明）。源码区只读，未修改 |
+| `generate_interpolated_frames_dx12_impl` 尺寸超限分支返回类型不匹配 | 源码事实：函数返回 `std::vector<cv::Mat>`，`.cpp` 第 2516 行写的是 `return cv::Mat();`，同函数第 2505 行用 `return {};`。按 C++ 规则 `std::vector` 的 `vector(size_type)` 构造是 `explicit`，`cv::Mat` 无整数转换，copy-initialization 不通过，这一行编译不过。`dswy_CV.lib`（Release）时间戳为 2026-10-22 15:14，源文件为 10-12 22:58，说明该编译单元被构建过；构建与源码状态的对应关系需用户确认（详见交付说明）。源码区只读，未修改 |
 | `initialize` 失败路径不调 `shutdown` | 已建资源保留到下次 `initialize` 或析构 |
 | `shutdown` 未初始化时直接返回 | 与 `initialize` 失败后的残留资源不匹配，残留资源不会被 `shutdown` 清理 |
 | DX12 尺寸上限用常量 16384 | 不查询设备实际 `MaxTexture2D`，16384 以下仍可能创建失败 |

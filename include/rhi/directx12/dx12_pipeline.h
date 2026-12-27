@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 #include "../resources.h"
 #include "../descriptor_set.h"
 #include "../types.h"
@@ -20,6 +25,14 @@
 #include <cctype>
 #include <cfloat>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace directx12 {
 
@@ -567,14 +580,14 @@ namespace directx12 {
         // （IDxcContainerReflection → DXIL part → ID3D12ShaderReflection）提取与
         // D3DReflect 路径同构的布局字段（UAV 上界 / cbuffer register+size）。
         // 成功填充并返回 true；任何一步失败返回 false（调用方按原错误上抛）。
-        // 仅 MYLIB_RHI_FP16_HAS_DXC 构建可用；fxc 字节码路径不触达（行为零变化）。
+        // 仅 DSWY_RHI_FP16_HAS_DXC 构建可用；fxc 字节码路径不触达（行为零变化）。
         // T16：DXC 1.10 的 cs_6_10 / dx/linalg 产物同为 DXIL 容器，沿本路径反射；
         // 是否选择 cs_6_10 由 dx12_shader 的 _sm610 标记决定，本函数不感知 profile。
         bool try_dxc_reflect_compute(const D3D12_SHADER_BYTECODE& bytecode,
                                      bool& has_cbv, uint32_t& cbv_register,
                                      uint32_t& cbv_size, uint32_t& max_uav_binding,
                                      uint32_t& total_uav_count) {
-#ifdef MYLIB_RHI_FP16_HAS_DXC
+#ifdef DSWY_RHI_FP16_HAS_DXC
             auto& dxc_rt = rhi::dxc::load();
             if (!dxc_rt.create) return false;
             IDxcContainerReflection* container = nullptr;

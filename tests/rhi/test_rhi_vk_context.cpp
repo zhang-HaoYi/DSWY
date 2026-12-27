@@ -5,12 +5,12 @@
 //   1. initialize / shutdown / get_device / get_backend_type / is_valid 生命周期
 //      （含幂等与 shutdown 后 get_device 显式抛错）
 //   2. C15：validation 请求判定与 messenger 注入一致性、初始化全程零 error
-//   3. C15 负向：layer 缺失（VK_LAYER_PATH 指向空目录）时 initialize() **显式
-//      失败**（禁止静默跳过），恢复路径后重新初始化成功
+//   3. C15 负向：layer 缺失（VK_LAYER_PATH 指向空目录）时 initialize() 显式
+//      失败（禁止静默跳过），恢复路径后重新初始化成功
 //   4. 适配器/队列族选择结果有效（graphics 必有；compute/transfer 族落位）
 //   5. vk_features 表在 initialize 后写入进程缓存（get_vk_features 一致）
 //
-// 运行环境：ctest 注册时带 MYLIB_RHI_VK_VALIDATION=1（Release 也强制开
+// 运行环境：ctest 注册时带 DSWY_RHI_VK_VALIDATION=1（Release 也强制开
 // validation；debug 构建默认开）。layer 发现由 vk_ensure_layer_search_path
 // 按 vulkan-1.dll 同目录注入 VK_LAYER_PATH。
 // ==============================================================================
@@ -96,20 +96,11 @@ DEBUG_TEST_F(vk_context_fixture, initialize_shutdown_lifecycle) {
     // 已初始化后再 initialize → 幂等 true
     DEBUG_EXPECT_TRUE(context_->initialize());
 
-    // shutdown：is_valid false、get_device 显式抛错（不静默返回空）
+    // shutdown：is_valid false、get_device 返回空指针（对齐 include/rhi/context.h 抽象契约）
     context_->shutdown();
     DEBUG_EXPECT_FALSE(context_->is_valid());
-    bool threw = false;
-    std::string msg;
-    try {
-        auto dead = context_->get_device();
-        (void)dead;
-    } catch (const std::exception& e) {
-        threw = true;
-        msg = e.what();
-    }
-    DEBUG_EXPECT_TRUE(threw);
-    DEBUG_EXPECT_TRUE(msg.find("未初始化") != std::string::npos);
+    auto dead = context_->get_device();
+    DEBUG_EXPECT_TRUE(dead == nullptr);
 
     // shutdown 幂等（二次调用不崩、不重复销毁）
     context_->shutdown();
@@ -144,7 +135,7 @@ DEBUG_TEST_F(vk_context_fixture, validation_injection_consistency) {
         std::cout << "  [INFO] validation ON, messenger_created=" << created << "\n";
     } else {
         DEBUG_EXPECT_FALSE(vk_ctx->validation_active());
-        std::cout << "  [INFO] validation OFF（未设置 MYLIB_RHI_VK_VALIDATION 且非 debug 构建）\n";
+        std::cout << "  [INFO] validation OFF（未设置 DSWY_RHI_VK_VALIDATION 且非 debug 构建）\n";
     }
 
     // 过程零 error（warning 单列打印供台账）
@@ -168,10 +159,10 @@ DEBUG_TEST(vk_context, layer_missing_fails_explicitly) {
 
     // ② 真实路径：VK_LAYER_PATH 指向空目录 ⇒ 枚举不到 layer ⇒ 显式失败
     std::string old_path;
-    const bool had_path = mylib::debug::env_on("VK_LAYER_PATH", old_path);
+    const bool had_path = dswy::debug::env_on("VK_LAYER_PATH", old_path);
     const std::string empty_dir = "C:\\Windows\\Temp\\vk_empty_layer_dir_nonexistent";
     rhi::vulkan::vk_env_set("VK_LAYER_PATH", empty_dir);
-    rhi::vulkan::vk_env_set("MYLIB_RHI_VK_VALIDATION", "1");
+    rhi::vulkan::vk_env_set("DSWY_RHI_VK_VALIDATION", "1");
 
     {
         auto ctx = rhi::context_factory::create(rhi::backend_type::vulkan);
@@ -254,7 +245,7 @@ DEBUG_TEST_F(vk_context_fixture, adapter_and_queue_family_selection) {
 int main(int argc, char** argv) {
     auto config = debug::test::init(&argc, argv);
     print(MES::_inf, "=== Vulkan 上下文生命周期测试（T4a）===");
-    std::cout << "  MYLIB_RHI_VK_VALIDATION 请求 validation: "
+    std::cout << "  DSWY_RHI_VK_VALIDATION 请求 validation: "
               << (vk_validation_requested() ? "YES" : "NO") << "\n";
     return debug::test::run_all_tests(config);
 }

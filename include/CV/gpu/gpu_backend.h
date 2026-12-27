@@ -11,6 +11,23 @@
 
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
+
 // 在编译模式下，只包含声明
 #ifdef CV_FRAME_GPU_COMPILATION
 #include "gpu_backend_decl.h"
@@ -44,7 +61,7 @@ struct GpuDeviceInfo {
     bool is_initialized = false;
 };
 
-class GpuBackend {
+class DSWY_API GpuBackend {
 public:
     GpuBackend() = default;
     ~GpuBackend();
@@ -129,7 +146,7 @@ private:
     std::unique_ptr<rhi::compute_shader_dispatcher> m_blend_dispatcher;
 };
 
-class ComputeManager {
+class DSWY_API ComputeManager {
 public:
     static ComputeManager& instance() {
         static ComputeManager mgr;

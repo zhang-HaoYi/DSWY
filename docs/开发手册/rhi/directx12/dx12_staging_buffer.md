@@ -66,7 +66,7 @@
 | `#include` | `algorithm` | 由源码声明引入 |
 | `#include` | `utility` | 由源码声明引入 |
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 
@@ -398,7 +398,7 @@ pending 延迟退役队列：release_seq 为归还时的提交序号
 
 ### 关闭态零成本
 
-`RHI_DEBUG_ENABLE == 0` 时 `RHI_TRACE` 展开为 `((void)0)`：实参整段在预处理期丢弃，
+`DSWY_RHI_DEBUG_ENABLE == 0` 时 `RHI_TRACE` 展开为 `((void)0)`：实参整段在预处理期丢弃，
 连字符串字面量与 `std::string` 拼接都不进 obj，也不产生 `should_log` / `print` 引用。
 因此关闭构型的日志量为 0，且包含图与改造前一致（宏层头在关闭态不拉 `print.hpp`）。
 

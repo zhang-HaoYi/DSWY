@@ -2,7 +2,7 @@
 
 ## 概述
 
-WebUI是mylib项目中RHI模块的Web渲染界面实现，提供基于浏览器的图形渲染能力。通过WebSocket实现实时通信，使用WebGL 2.0作为渲染后端，实现了一套完整的Web端渲染解决方案。
+WebUI是DSWY 项目中RHI模块的Web渲染界面实现，提供基于浏览器的图形渲染能力。通过WebSocket实现实时通信，使用WebGL 2.0作为渲染后端，实现了一套完整的Web端渲染解决方案。
 
 ## 特性
 
@@ -258,7 +258,7 @@ webui_test::run_webui_test_menu();
 
 ## 许可证
 
-与mylib项目主许可证一致。
+与DSWY 项目主许可证一致。
 
 ## 贡献
 

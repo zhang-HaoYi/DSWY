@@ -1,66 +1,49 @@
-#include <cassert>
-#include <iostream>
-#include <string>
+// ==============================================================================
+// test_resource_manager.cpp
+// WebUI 资源生命周期管理器单元测试（debug::test 框架）
+// ==============================================================================
+#include "debug/test.hpp"
 #include "rhi/webui/core/resource_manager.h"
 
-void test_register_resource() {
+DEBUG_TEST(webui_resource_manager, register_resource) {
     rhi::webui::resource_manager mgr;
-    
-    uint32_t id1 = mgr.register_resource(rhi::webui::resource_type::buffer, "test buffer");
-    assert(id1 == 1);
-    assert(mgr.get_resource_count() == 1);
-    
-    uint32_t id2 = mgr.register_resource(rhi::webui::resource_type::texture, "test texture");
-    assert(id2 == 2);
-    assert(mgr.get_resource_count() == 2);
-    
-    std::cout << "test_register_resource PASSED" << std::endl;
+    const uint32_t id1 = mgr.register_resource(rhi::webui::resource_type::buffer, "test buffer");
+    DEBUG_EXPECT_EQ(id1, 1u);
+    DEBUG_EXPECT_EQ(mgr.get_resource_count(), static_cast<size_t>(1));
+
+    const uint32_t id2 = mgr.register_resource(rhi::webui::resource_type::texture, "test texture");
+    DEBUG_EXPECT_EQ(id2, 2u);
+    DEBUG_EXPECT_EQ(mgr.get_resource_count(), static_cast<size_t>(2));
 }
 
-void test_unregister_resource() {
+DEBUG_TEST(webui_resource_manager, unregister_resource) {
     rhi::webui::resource_manager mgr;
-    
-    uint32_t id = mgr.register_resource(rhi::webui::resource_type::buffer);
-    assert(mgr.is_resource_valid(id));
-    
+    const uint32_t id = mgr.register_resource(rhi::webui::resource_type::buffer);
+    DEBUG_EXPECT_TRUE(mgr.is_resource_valid(id));
     mgr.unregister_resource(id);
-    assert(!mgr.is_resource_valid(id));
-    assert(mgr.get_resource_count() == 0);
-    
-    std::cout << "test_unregister_resource PASSED" << std::endl;
+    DEBUG_EXPECT_FALSE(mgr.is_resource_valid(id));
+    DEBUG_EXPECT_EQ(mgr.get_resource_count(), static_cast<size_t>(0));
 }
 
-void test_get_resource() {
+DEBUG_TEST(webui_resource_manager, get_resource) {
     rhi::webui::resource_manager mgr;
-    
-    uint32_t id = mgr.register_resource(rhi::webui::resource_type::shader, "vertex shader");
-    auto info = mgr.get_resource(id);
-    
-    assert(info.id == id);
-    assert(info.type == rhi::webui::resource_type::shader);
-    assert(info.description == "vertex shader");
-    
-    std::cout << "test_get_resource PASSED" << std::endl;
+    const uint32_t id = mgr.register_resource(rhi::webui::resource_type::shader, "vertex shader");
+    const auto info = mgr.get_resource(id);
+    DEBUG_EXPECT_EQ(info.id, id);
+    DEBUG_EXPECT_TRUE(info.type == rhi::webui::resource_type::shader);
+    DEBUG_EXPECT_TRUE(info.description == "vertex shader");
 }
 
-void test_clear() {
+DEBUG_TEST(webui_resource_manager, clear) {
     rhi::webui::resource_manager mgr;
-    
     mgr.register_resource(rhi::webui::resource_type::buffer);
     mgr.register_resource(rhi::webui::resource_type::texture);
-    assert(mgr.get_resource_count() == 2);
-    
+    DEBUG_EXPECT_EQ(mgr.get_resource_count(), static_cast<size_t>(2));
     mgr.clear();
-    assert(mgr.get_resource_count() == 0);
-    
-    std::cout << "test_clear PASSED" << std::endl;
+    DEBUG_EXPECT_EQ(mgr.get_resource_count(), static_cast<size_t>(0));
 }
 
-int main() {
-    test_register_resource();
-    test_unregister_resource();
-    test_get_resource();
-    test_clear();
-    std::cout << "All resource manager tests PASSED" << std::endl;
-    return 0;
+int main(int argc, char** argv) {
+    ::debug::test::init(&argc, argv);
+    return ::debug::test::run_all_tests();
 }

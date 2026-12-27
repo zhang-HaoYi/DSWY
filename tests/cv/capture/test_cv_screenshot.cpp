@@ -3,6 +3,8 @@
 // 用 debug::test 框架；截图运行产物落 build/tests 目录（已被 .gitignore 的 build/ 覆盖）。
 
 #include "debug/test.hpp"
+#include "debug/debug_config.hpp"
+#include "debug/env.hpp"
 #include "CV/capture/screenshot/screenshot.h"
 #include "CV/capture/screenshot/screenshot_scheme.h"
 #include "runtime/thread_pool.hpp"
@@ -94,7 +96,7 @@ DEBUG_TEST(cv_screenshot, factory_override_is_dispatched) {
     auto override_result = strategy_registry::register_strategy(
         capture_scheme::dx12,
         [sentinel](const capture_scope&) {
-            return mylib::result<cv::Mat>::success(sentinel.clone());
+            return dswy::result<cv::Mat>::success(sentinel.clone());
         },
         true);
     DEBUG_EXPECT_TRUE(override_result.ok());
@@ -120,7 +122,7 @@ DEBUG_TEST(cv_screenshot, grab_scheme_returns_supported_or_software_failure) {
     // 失败时错误码须为 unsupported（独立构建下 rhi 三值恒 unsupported）。
     if (!result.ok()) {
         DEBUG_EXPECT_EQ(static_cast<int>(result.error()),
-                        static_cast<int>(mylib::error_code::unsupported));
+                        static_cast<int>(dswy::error_code::unsupported));
     } else {
         DEBUG_EXPECT_TRUE(!result.value().empty());
     }
@@ -132,18 +134,19 @@ DEBUG_TEST(cv_screenshot, capture_full_screen_writes_artifact) {
     const auto result = CV::capture::screenshot::grab_screenshot(
         capture_scheme::gdi, capture_scope::full());
     if (result.ok() && !result.value().empty()) {
-        const char* output =
-            std::getenv("MYLIB_SCREENSHOT_TEST_OUTPUT");
-        const std::string path =
-            std::string(output != nullptr ? output : "build/tests") +
-            "/test_cv_screenshot_full.bmp";
+        // 规范键优先；未设置或为空时由 env_on 显式回退 MYLIB_SCREENSHOT_TEST_OUTPUT 旧键
+        std::string output;
+        if (!dswy::debug::env_on(DSWY_SCREENSHOT_TEST_OUTPUT, output)) {
+            output = "build/tests";
+        }
+        const std::string path = output + "/test_cv_screenshot_full.bmp";
         const bool written = cv::imwrite(path, result.value());
         DEBUG_EXPECT_TRUE(written);
     } else {
         // 软失败属合法路径（无显示环境或不支持），不把环境限制当缺陷。
-        DEBUG_EXPECT_TRUE(result.error() == mylib::error_code::unsupported ||
-                          result.error() == mylib::error_code::io_error ||
-                          result.error() == mylib::error_code::not_initialized);
+        DEBUG_EXPECT_TRUE(result.error() == dswy::error_code::unsupported ||
+                          result.error() == dswy::error_code::io_error ||
+                          result.error() == dswy::error_code::not_initialized);
     }
 }
 

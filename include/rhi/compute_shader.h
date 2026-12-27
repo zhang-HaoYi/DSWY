@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file compute_shader.h
  * @brief 计算着色器调度器及模板代码
@@ -10,13 +15,13 @@
  */
 
 #include "types.h"
-#include "../debug/env.hpp"  // T3：统一 env 解析 mylib::debug::env_on
+#include "../debug/env.hpp"  // T3：统一 env 解析 dswy::debug::env_on
 #include "device.h"
 #include "resources.h"
 #include "descriptor_set.h"
 #include "command_queue.h"
 #include "fp16_env.h"  // P6-B R1：name 提示（_fp16_native 标记传给 dx12_shader）
-#include "debug/rhi_debug_config.h"  // RHI_DEBUG_ENABLE：诊断日志的编译期门（关闭态零执行）
+#include "debug/rhi_debug_config.h"  // DSWY_RHI_DEBUG_ENABLE：诊断日志的编译期门（关闭态零执行）
 #include "../message/print.hpp"
 #include <string>
 #include <memory>
@@ -34,6 +39,34 @@
 #include <unordered_map>
 #include <unordered_set>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// 本地兼容读取（别名区）：历史无前缀旧键 RHI_DESC_CACHE_* 与 MYLIB_T15_PROF
+namespace rhi {
+namespace compat {
+inline bool desc_cache_force_hash_collision_env() {
+    return dswy::debug::env_on_compat(DSWY_RHI_DESC_CACHE_FORCE_HASH_COLLISION,
+                                      RHI_DESC_CACHE_FORCE_HASH_COLLISION);
+}
+inline bool desc_cache_skip_bucket_compare_env() {
+    return dswy::debug::env_on_compat(DSWY_RHI_DESC_CACHE_NO_BUCKET_COMPARE,
+                                      RHI_DESC_CACHE_NO_BUCKET_COMPARE);
+}
+inline bool t15_cs_prof_env_enabled() {
+    std::string v;
+    if (dswy::debug::env_on(DSWY_RHI_T15_PROF, v)) return v == "1";
+    if (dswy::debug::env_on(MYLIB_T15_PROF, v)) return v == "1";
+    return false;
+}
+} // namespace compat
+} // namespace rhi
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 
     // ==================== V5 描述符缓存反证注入（进程级，默认关闭） ====================
@@ -42,12 +75,10 @@ namespace rhi {
     // SKIP ：桶内不做完整键二次比对（反证臂）——与 FORCE 同开应能复现错命中。
     // 读环境变量（进程启动生效），也可运行时直接赋值（A/B 反证，模式同
     // gl_uav_barrier_all_bits / RHI_GL_LEGACY_ALL_BARRIERS）。
-    inline bool desc_cache_force_hash_collision =
-        mylib::debug::env_on("RHI_DESC_CACHE_FORCE_HASH_COLLISION");
-    inline bool desc_cache_skip_bucket_compare =
-        mylib::debug::env_on("RHI_DESC_CACHE_NO_BUCKET_COMPARE");
+    inline bool desc_cache_force_hash_collision = ::rhi::compat::desc_cache_force_hash_collision_env();
+    inline bool desc_cache_skip_bucket_compare = ::rhi::compat::desc_cache_skip_bucket_compare_env();
 
-    // ==================== T15 CPU 侧录制成本打点（env MYLIB_T15_PROF=1；默认关） ====================
+    // ==================== T15 CPU 侧录制成本打点（env DSWY_RHI_T15_PROF=1，兼容旧键 MYLIB_T15_PROF；默认关） ====================
     // 拆解 ensure_descriptor_set（排序/指纹/桶比对/未命中分配+写入+插键）、record_batch_dispatch
     // （逐 dispatch 录制）与描述符缓存命中率；仅精确 "1" 开启，关闭态只多一次 static bool 判断。
     // 每批开批尾（end_batch_submit_internal）向 stderr 打印一行增量 [t15-prof][cs_batch]。
@@ -56,10 +87,13 @@ namespace rhi {
         // 时析构不登记，且依赖静态析构次序有 UB 风险）。计数/打印互斥对象用 new 分配后
         // 不释放（故意泄漏），退出期不依赖任何静态对象的析构次序；只读 POD 原子量。
         inline void flush_at_exit();
+        // 无缓存的环境判定（测试/诊断可反复求值）：规范键已设置时以其为准，否则旧键回退
+        inline bool env_enabled() {
+            return ::rhi::compat::t15_cs_prof_env_enabled();
+        }
         inline bool enabled() {
             static const bool e = []() {
-                const char* v = std::getenv("MYLIB_T15_PROF");
-                const bool on = v && v[0] == '1' && v[1] == '\0';
+                const bool on = env_enabled();
                 if (on) std::atexit(flush_at_exit);
                 return on;
             }();
@@ -257,10 +291,10 @@ namespace rhi {
         //   语义——先 erase 本线程表，再跨线程 registry 清除（跳过本线程，已由前一步清过）。
         //   false=析构路径（~compute_shader_dispatcher，compute_context 单例在 atexit/静态
         //   析构期析构成员 dispatcher_，compute_context.h:522）：MSVC 退出期主线程
-        //   thread_local 析构**早于**静态析构（tls_order 实测），本线程表此刻已销毁
+        //   thread_local 析构早于静态析构（tls_order 实测），本线程表此刻已销毁
         //   （buckets 释放置空）⇒ 访问即 AV（实测 0xC0000005：:181 erase 崩于
         //   读 [buckets+16*(hash&mask)+8]=0x8/0x48/0x78；:185 的 &local_binding_table()
-        //   比较同属本线程 TLS 访问，一并跳过）。因此析构路径**完全不取本线程 TLS**。
+        //   比较同属本线程 TLS 访问，一并跳过）。因此析构路径完全不取本线程 TLS。
         //   跨线程 registry 清除两条路径都照做（退出安全，见 registered_table 注释：必须
         //   赶在描述符池/设备释放前清掉其它线程的绑定态，否则线程退出期释放 ⇒ UB/挂起）：
         //   registry 与其锁是进程级「故意不销毁」对象，持锁 erase 与 ~registered_table
@@ -382,7 +416,7 @@ namespace rhi {
                 command_buffer* cb = s.cmd_buffer.get();
                 cb->run_on_submit_executor([cb] { cb->begin(); });
             }
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
             print(MES::_log, "<ComputeDispatcher> 开始批次录制");
 #endif
         }
@@ -416,8 +450,8 @@ namespace rhi {
         //   复位、结果语义完全一致；唯独缓冲池退役与描述符缓存 clear/keep 决策推迟到
         //   wait_deferred（GPU 未确认完成前缓冲不得放行复用）。
         // wait_deferred(token)：阻塞至该提交完成，随后执行被推迟的批尾退役账本。
-        //   token 于**成功时**一次性消费：成功后二次 wait / 未注册 token → 明确失败（不静默）；
-        //   超时/失败**不消费**——待等项保留、可原 token 重试（两后端一致：GL 保留 sync
+        //   token 于成功时一次性消费：成功后二次 wait / 未注册 token → 明确失败（不静默）；
+        //   超时/失败不消费——待等项保留、可原 token 重试（两后端一致：GL 保留 sync
         //   对象、DX12 fence 值重复等待天然有效）。
         // 安全约束：延迟提交未 wait 前 begin_batch 被拒绝（见 begin_batch 内注释）；
         //   提交后未 wait 前不得读回本批输出（与旧批「end 返回即已同步」不同，调用方责任）。
@@ -490,7 +524,7 @@ namespace rhi {
         // 与显存缓冲池退役联动（由 AI 侧 dispatcher 在 initialize 时 wiring）：
         //   advance  : 每次 GPU 提交完成（单算子 submit_and_wait 或批尾同步）后推进提交序号
         //   retire_all : 单算子同步后退役全部（当前序号全量确认）
-        //   retire_batch: 批尾同步后退役本批（序号-1 及以前）；**返回本次实际退役数**
+        //   retire_batch: 批尾同步后退役本批（序号-1 及以前）；返回本次实际退役数
         //                （0 = 无退役 ⇒ 池未放行复用、句柄未因本次 retire 失效 ⇒ P2-1 可保留描述符缓存）
         //   generation_query（可选，T7 P1-1）: 查询缓冲池纪元（rhi::buffer_pool::generation()），
         //                池每次物理驱逐（delete 空闲缓冲）递增；描述符缓存完整键与指纹
@@ -506,7 +540,7 @@ namespace rhi {
             on_pool_retire_batch_ = std::move(retire_batch);
             on_pool_generation_ = std::move(generation_query);
             // 每批提交推进提交序号（command_queue → buffer_pool 联动）。
-            // T5：回调下发到**全部槽**（每槽独立 command_queue），后续新槽在
+            // T5：回调下发到全部槽（每槽独立 command_queue），后续新槽在
             // ensure_slots 创建时自动带上当前回调。
             ensure_slots();
             std::lock_guard<std::mutex> slk(slots_mutex_);
@@ -562,7 +596,7 @@ namespace rhi {
                 // 临时借用指针用于后续操作
                 B.layout_ptr_ = it->second.layout.get();
                 B.pipeline_ptr_ = it->second.pipeline.get();
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
                 print(MES::_log, "<ComputeDispatcher> 着色器缓存命中: " + cache_key);
 #endif
                 return true;
@@ -572,13 +606,13 @@ namespace rhi {
             B.shader_config_ = config;
             B.push_constant_data_ = config.push_constants;
             B.shader_cache_key_.assign(cache_key);
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
             print(MES::_log, "<ComputeDispatcher> 编译计算着色器: " + cache_key);
 #endif
 
             // 创建着色器（unique_ptr -> shared_ptr）
             // 【P6-B R1】name 经 thread_local 提示传给后端（create_shader 公有虚接口
-            // 不含 name）：dx12_shader 据 `_fp16_native` 标记选 DXC 分支；GL 后端忽略。
+            // 不含 name）：dx12_shader 据 _fp16_native 标记选 DXC 分支；GL 后端忽略。
             // guard 保证异常路径也清空提示（不留跨着色器污染）。
             rhi::shader_name_hint_guard _name_hint(config.name);
             // 着色器编译触达后端（GL 编译/链接在执行线程上做）；name 提示为线程局部，
@@ -588,7 +622,7 @@ namespace rhi {
                 shader_unique = device_->create_shader(config.shader_source, config.entry_point);
             });
             if (!shader_unique) {
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
                 print(MES::_err, "<ComputeDispatcher> 创建计算着色器失败");
 #endif
                 return false;
@@ -667,7 +701,7 @@ namespace rhi {
         // T5：绑定态按线程（bs()），多帧并发各自的绑定序列互不干扰
         bool create_and_bind_descriptor_set(const std::vector<descriptor_binding>& bindings) {
             if (!descriptor_pool_) {
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
                 print(MES::_err, "<ComputeDispatcher> 描述符池未就绪");
 #endif
                 return false;
@@ -1020,7 +1054,7 @@ namespace rhi {
                 descriptor_cache_entries_ = 0;
                 if (t15_cs_prof::enabled()) t15_cs_prof::c().cache_cur.store(0, std::memory_order_relaxed);
                 }
-                // T5：本线程绑定态的缓冲**强引用**在「已提交+已等待」后即无须保活——
+                // T5：本线程绑定态的缓冲强引用在「已提交+已等待」后即无须保活——
                 // 立即清空，保证绑定态不把缓冲/缓冲池生存期拖到 thread_local 析构点。
                 // （bound_storage_buffers_ 是裸指针集合、不延长生存期，保持不动以维持
                 //   「不重复 create_and_bind 时屏障目标仍可见」的既有语义）
@@ -1163,12 +1197,12 @@ namespace rhi {
             std::shared_ptr<descriptor_set_layout> layout;  // 布局对象需与 set 同生命周期（DX12 依赖布局计数）
             std::shared_ptr<descriptor_set> set;
         };
-        // T15：描述符缓存容量——MYLIB_RHI_DESC_CACHE_LARGE 缺省开（4096）；精确 "0" 回退旧 256。
+        // T15：描述符缓存容量——DSWY_RHI_DESC_CACHE_LARGE 缺省开（4096）；精确 "0" 回退旧 256。
         // 打点结论：训练每 epoch 有 ~900 个不重复 (shader, 绑定内容) 组合，旧容量 256 导致
         // 每 epoch 多次整表清空 + 重建（清空销毁 256 个 set/堆约 34ms，重建约 0.28ms/个）。
         size_t descriptor_cache_capacity() const {
-            const char* v = std::getenv("MYLIB_RHI_DESC_CACHE_LARGE");
-            const bool large = !(v && v[0] == '0' && v[1] == '\0');
+            std::string v;
+            const bool large = !(dswy::debug::env_on(DSWY_RHI_DESC_CACHE_LARGE, v) && v == "0");
             // 仅 DX12 启用大容量（GL 描述符集持有缓冲 shared_ptr，扩大保留会延长 GL 缓冲
             // 生命周期；GL 保持旧 256 容量不变）。
             if (large && device_ && device_->get_backend_type() == backend_type::directx12) return 4096u;
@@ -1219,7 +1253,7 @@ namespace rhi {
         //     的 barrier 从其 lambda 尾移到本读者 lambda 首，仍夹在写与读之间。
         //   · 回退：enable_batch_uav_barrier_narrowing=false → 旧「全部 bound、
         //     dispatch 后」语义（仍做同 buffer 去重，避免无意义的连续重复 barrier）。
-        // T5 多槽版：录制目标为**显式传入的帧槽**（s.m 内做，帧内多线程录制串行化），
+        // T5 多槽版：录制目标为显式传入的帧槽（s.m 内做，帧内多线程录制串行化），
         // 绑定态取本线程 bs()，执行闭包按帧绑定 s.cmd_buffer（不再读 this 单槽）。
         // @return false = 录制间隙批被跨线程结束（调用方回落非批路径，安全优先）
         bool record_batch_dispatch(frame_slot& s,
@@ -1406,11 +1440,11 @@ namespace rhi {
             if (on_pool_retire_batch_) retired_this_batch = on_pool_retire_batch_();
             // 【T-P2 / P2-1】描述符缓存按「本批是否发生池退役」条件失效：
             //   · 有池联动且 retired==0 ⇒ 池未把任何 pending 放回 free，句柄/对象地址
-            //     未因本次 retire 失效 ⇒ **保留**缓存（避免每批无条件重建 set）。
+            //     未因本次 retire 失效 ⇒ 保留缓存（避免每批无条件重建 set）。
             //   · retired>0 ⇒ 与旧安全注释对齐：退役后缓冲可被复用/销毁（GL 句柄或
-            //     对象地址变化），缓存 set 绑定旧句柄会读到已释放 buffer ⇒ **必须清**。
+            //     对象地址变化），缓存 set 绑定旧句柄会读到已释放 buffer ⇒ 必须清。
             //   · 无池联动（回调为空）⇒ 无法证明句柄稳定（非池化缓冲可随调用方析构
-            //     失效）⇒ **保守清空**（与改前无条件 clear 行为一致，不放宽安全性）。
+            //     失效）⇒ 保守清空（与改前无条件 clear 行为一致，不放宽安全性）。
             // 批内快照保活不回池，批内复用仍安全（见 record_batch_dispatch 注释）。
             //
             // 【R5 目标2 评估结论】批尾 submit_and_wait 不改为「只等本批 fence 值」：
@@ -1448,7 +1482,7 @@ namespace rhi {
             s.dirty.clear();
             // V4：本段命令已全部消费并销毁（lambda 持 ctx 引用已释放），释放共享快照
             // 上下文——下一段录制从空 entries 重建，索引从 0 重新开始。
-            // T15 deferred 修复：延迟提交（pending）期间**不释放** s.ctx——ctx 的 entries
+            // T15 deferred 修复：延迟提交（pending）期间不释放 s.ctx——ctx 的 entries
             // 持有批内 set 的 shared_ptr，钉住描述符集及其共享 slab 槽位直到 GPU 完成；
             // 否则 pending 期间缓存按旧纪元/容量清空会释放 set，新 set 复用同一 slab 槽位，
             // 覆盖仍在命令列表执行中的描述符。释放统一推迟到 wait_deferred_locked 成功处。
@@ -1469,12 +1503,12 @@ namespace rhi {
                 }
             }
             if (deferred_mode && s.deferred_pending.load(std::memory_order_acquire)) {
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
                 print(MES::_log, "<ComputeDispatcher> 批次延迟提交完成(未等待), 命令数={}, token={}",
                       batch_command_count, s.deferred_token.load(std::memory_order_relaxed));
 #endif
             } else {
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
                 print(MES::_log, "<ComputeDispatcher> 批次提交完成, 命令数={}, keep={}",
                       batch_command_count, keep_recording);
 #endif
@@ -1483,9 +1517,9 @@ namespace rhi {
         }
 
         // T5：延迟等待公共收口（public wait_deferred / 提交失败兜底 / shutdown 兜底三处共用）。
-        // 前置：**调用方已持有 s.m**，且 s.deferred_pending 且 token 与 s.deferred_token 匹配。
+        // 前置：调用方已持有 s.m，且 s.deferred_pending 且 token 与 s.deferred_token 匹配。
         // 成功：消费待等项 + 执行推迟的批尾账本（退役/描述符缓存，逻辑与同步路径逐字同源）。
-        // 失败（超时/设备异常）：**保留**待等项不退役（GPU 可能仍在执行，在用缓冲放行不安全），
+        // 失败（超时/设备异常）：保留待等项不退役（GPU 可能仍在执行，在用缓冲放行不安全），
         //   可原 token 重试；shutdown 兜底再试一次。
         //   两后端重试语义一致（本注释为权威表述）：DX12 等 fence 值——重复等待同值天然有效；
         //   GL gl_command.h::wait_deferred 成功才 glDeleteSync，超时/失败保留 sync 对象
@@ -1529,7 +1563,7 @@ namespace rhi {
             // 退役/缓存账本之后释放），释放 pending 期间保活的批快照上下文，归还批内
             // 描述符集引用（共享 slab 槽位随 set 析构回到空闲表，可被后续 set 复用）。
             s.ctx.reset();
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
             print(MES::_log, "<ComputeDispatcher> 延迟提交等待完成, token={}", token);
 #endif
             return true;
@@ -1539,7 +1573,7 @@ namespace rhi {
         // 批尾调用 submit_and_wait 统一同步（GL 后端 = 一次 glFinish）
         // error_out 非空时取走后端（GL）记录的错误细节（多个 dispatch 的记录分号拼接累积）
         // T2-A：defer_token 非空 = 批尾改走 submit_deferred（提交不等待，句柄回填 defer_token）
-        // T5：命令缓冲取**本帧槽** s.cmd_buffer（调用方持 s.m；闭包亦按帧绑定同一槽）
+        // T5：命令缓冲取本帧槽 s.cmd_buffer（调用方持 s.m；闭包亦按帧绑定同一槽）
         bool consume_batch_inline(frame_slot& s, const command_batch& batch, std::string* error_out = nullptr,
                                   uint64_t* defer_token = nullptr) {
             if (!s.cmd_buffer) return false;
@@ -1708,7 +1742,7 @@ namespace rhi {
                         break;
                     }
                     // 指纹相同但完整键不同（真碰撞 / 地址复用 / 池纪元漂移）——拒绝复用，重建
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
                     print(MES::_log,
                           "<ComputeDispatcher> 描述符指纹碰撞：桶内完整键不匹配，拒绝复用 set");
 #endif
@@ -2085,7 +2119,7 @@ namespace rhi {
             // begin_batch 被拒 ⇒ 无第二个批可产生新待等项；wait 成功消费 / 提交失败
             // 兜底时清空，shutdown 未 wait 时兜底强等一次）=====
             //
-            // 【P2-3 契约】pending 期间**允许**单算子 dispatch（非批路径 dispatch() 不检查
+            // 【P2-3 契约】pending 期间允许单算子 dispatch（非批路径 dispatch() 不检查
             // deferred_pending，仅 begin_batch 被拒）。T15 起 pending 期间 s.ctx 保活批内
             // set：单算子路径的缓存清空/旧纪元清理只丢缓存引用，不会释放/复用这些 set 的
             // slab 槽位（GPU 命令列表仍引用）。该路径成功后会调 on_pool_retire_all_

@@ -35,7 +35,7 @@
 ```text
 cas_sharpen.h
 ├── <opencv2/opencv.hpp>
-├── #include "mylib/result.hpp"
+├── #include "dswy/result.hpp"
 └── #include "CV/error.h"
 ```
 
@@ -54,7 +54,7 @@ cas_sharpen.h
 签名（逐字）：
 
 ```cpp
-mylib::result<cv::Mat, cv_error> cas_sharpen(
+dswy::result<cv::Mat, cv_error> cas_sharpen(
     const cv::Mat& img, float sharpness = 0.0f, float contrast = 0.0f);
 ```
 

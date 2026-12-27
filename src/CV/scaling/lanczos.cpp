@@ -8,11 +8,11 @@
 
 namespace CV::scaling {
 
-mylib::result<cv::Mat, cv_error> preserve_luminance(
+dswy::result<cv::Mat, cv_error> preserve_luminance(
     const cv::Mat& src, const cv::Mat& dst)
 {
     if (src.empty() || dst.empty()) {
-        return mylib::result<cv::Mat, cv_error>::failure(cv_error::empty_input);
+        return dswy::result<cv::Mat, cv_error>::failure(cv_error::empty_input);
     }
 
     cv::Scalar src_mean = cv::mean(src);
@@ -35,26 +35,26 @@ mylib::result<cv::Mat, cv_error> preserve_luminance(
             dst.convertTo(result, CV_32F);
             result *= brightness_ratio;
             result.convertTo(result, CV_8U);
-            return mylib::result<cv::Mat, cv_error>::success(result);
+            return dswy::result<cv::Mat, cv_error>::success(result);
         }
     }
 
-    return mylib::result<cv::Mat, cv_error>::success(dst.clone());
+    return dswy::result<cv::Mat, cv_error>::success(dst.clone());
 }
 
-mylib::result<cv::Mat, cv_error> lanczos(
+dswy::result<cv::Mat, cv_error> lanczos(
     const cv::Mat& src, int dst_width, int dst_height, int window)
 {
     if (src.empty()) {
         print(MES::_err, "<CV_Scaling> lanczos: 输入图像为空！");
-        return mylib::result<cv::Mat, cv_error>::failure(cv_error::empty_input);
+        return dswy::result<cv::Mat, cv_error>::failure(cv_error::empty_input);
     }
 
     int src_width = src.cols;
     int src_height = src.rows;
 
     if (src_width == dst_width && src_height == dst_height) {
-        return mylib::result<cv::Mat, cv_error>::success(src.clone());
+        return dswy::result<cv::Mat, cv_error>::success(src.clone());
     }
 
     cv::Mat result(dst_height, dst_width, src.type());
@@ -181,7 +181,7 @@ mylib::result<cv::Mat, cv_error> lanczos(
 
     auto preserved = preserve_luminance(src, result);
     if (!preserved.ok()) return preserved;
-    return mylib::result<cv::Mat, cv_error>::success(preserved.value());
+    return dswy::result<cv::Mat, cv_error>::success(preserved.value());
 }
 
 } // namespace CV::scaling

@@ -1,5 +1,5 @@
 // tests/cv/capture/test_cv_screenshot_hook.cpp
-// 联合聚合库 mylib_cv_screenshot_hook 验收测试：六 scheme 切换、范围透传、
+// 联合聚合库 dswy_cv_screenshot_hook 验收测试：六 scheme 切换、范围透传、
 // context* 注入、rhi 覆盖工厂经 TypeRegistry 分派。不依赖真实 GPU。
 // 用 debug::test 框架；产物落 build/tests 目录（已被 .gitignore 的 build/ 覆盖）。
 
@@ -47,9 +47,9 @@ DEBUG_TEST(cv_screenshot_hook, six_schemes_are_selectable_via_unified_api) {
         const auto result = hook_api::grab_screenshot(scheme, capture_scope::full());
         if (!result.ok()) {
             const int code = static_cast<int>(result.error());
-            const bool known = code == static_cast<int>(mylib::error_code::unsupported) ||
-                               code == static_cast<int>(mylib::error_code::io_error) ||
-                               code == static_cast<int>(mylib::error_code::not_initialized);
+            const bool known = code == static_cast<int>(dswy::error_code::unsupported) ||
+                               code == static_cast<int>(dswy::error_code::io_error) ||
+                               code == static_cast<int>(dswy::error_code::not_initialized);
             DEBUG_EXPECT_TRUE(known);
         }
     }
@@ -64,7 +64,7 @@ DEBUG_TEST(cv_screenshot_hook, rhi_scheme_uses_override_factory_not_builtin) {
         DEBUG_EXPECT_FALSE(result.ok());
         if (!result.ok()) {
             DEBUG_EXPECT_EQ(static_cast<int>(result.error()),
-                            static_cast<int>(mylib::error_code::unsupported));
+                            static_cast<int>(dswy::error_code::unsupported));
             const std::string msg = result.message();
             DEBUG_EXPECT_TRUE(msg.find("rhi::context") != std::string::npos ||
                               msg.find("RHI_HOOK_ENABLE") != std::string::npos);
@@ -96,7 +96,7 @@ DEBUG_TEST(cv_screenshot_hook, scope_and_context_are_passed_to_dispatched_factor
             observed_kind = scope.scope_kind;
             observed_handle = scope.handle;
             observed_ctx = hook_api::get_active_context();
-            return mylib::result<cv::Mat>::success(sentinel.clone());
+            return dswy::result<cv::Mat>::success(sentinel.clone());
         },
         true);
     DEBUG_EXPECT_TRUE(override_result.ok());
@@ -123,8 +123,8 @@ DEBUG_TEST(cv_screenshot_hook, scope_and_context_are_passed_to_dispatched_factor
     const auto restored = strategy_registry::register_strategy(
         capture_scheme::vulkan,
         [](const capture_scope&) {
-            return mylib::result<cv::Mat>::failure(
-                mylib::error_code::unsupported, "rhi::context 测试哨兵已释放");
+            return dswy::result<cv::Mat>::failure(
+                dswy::error_code::unsupported, "rhi::context 测试哨兵已释放");
         },
         true);
     DEBUG_EXPECT_TRUE(restored.ok());

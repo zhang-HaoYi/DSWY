@@ -1,8 +1,13 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 #include "../resources.h"
 #include "../types.h"
-#include "../../debug/env.hpp"  // T3：统一 env 解析 mylib::debug::env_on
+#include "../../debug/env.hpp"  // T3：统一 env 解析 dswy::debug::env_on
 #include "dx12_utils.h"
 #include "dx12_resources.h"
 #include "dx12_pipeline.h"
@@ -25,6 +30,24 @@
 #include <cstdlib>
 #include <mutex>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// 本地兼容读取（别名区）：历史无前缀旧键 RHI_DX12_LEGACY_PER_BARRIERS
+namespace rhi {
+namespace compat {
+inline bool dx12_legacy_per_barriers_env() {
+    return dswy::debug::env_on_compat(DSWY_RHI_DX12_LEGACY_PER_BARRIERS,
+                                      RHI_DX12_LEGACY_PER_BARRIERS);
+}
+} // namespace compat
+} // namespace rhi
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace directx12 {
 
@@ -34,7 +57,7 @@ namespace directx12 {
     // 语义等价性：UAV 屏障只需严格位于「写者 dispatch 之后、读者 dispatch 之前」；
     // flush 点全部选在下一次资源访问（dispatch/draw/copy/transition/clear/end…）之前，
     // 段内相对顺序不变，GL 后端不受影响。
-    inline bool dx12_batch_uav_barriers = !mylib::debug::env_on("RHI_DX12_LEGACY_PER_BARRIERS");
+    inline bool dx12_batch_uav_barriers = !::rhi::compat::dx12_legacy_per_barriers_env();
 
     class dx12_command_buffer : public command_buffer {
     public:
@@ -971,7 +994,7 @@ namespace directx12 {
         // 传 true 时（仅当调用方已开深度测试且 PSO 的 depth_attachment_format 与
         // 深度资源格式一致）：
         //   ① ensure_backbuffer_depth()：确保深度附件存在（尺寸跟随回缓冲）；
-        //   ② 按上下文跟踪状态发起 **一次** COMMON→DEPTH_WRITE 转换（重复转换 = 非法屏障）；
+        //   ② 按上下文跟踪状态发起 一次 COMMON→DEPTH_WRITE 转换（重复转换 = 非法屏障）；
         //   ③ ClearDepthStencilView(1.0f, 0) 清深度；
         //   ④ set_render_targets(1, &rtv, FALSE, &dsv) 绑上深度视图。
         // end_ui_render_pass 不动深度状态（深度跨帧保持 DEPTH_WRITE，每帧只清不重建）。
@@ -1023,7 +1046,7 @@ namespace directx12 {
 
         // 渲染目标 PRESENT 归还（供 swapchain::present），并更新跟踪状态
         //
-        // 【T9 深度扩展】开深度时（use_depth=true 的那一趟）**必须先解绑 DSV**：
+        // 【T9 深度扩展】开深度时（use_depth=true 的那一趟）必须先解绑 DSV：
         // D3D12 规定「回缓冲要转 PRESENT 状态时，深度视图不得仍绑定在 OM 上」
         // —— 交换链 Present 会对回缓冲做内部拷贝，DSV 仍绑定 ⇒ 驱动侧状态不一致
         // ⇒ 进程退出/Present 阶段偶发 0xC0000005（无深度时不需要，因为本就没绑 DSV）。

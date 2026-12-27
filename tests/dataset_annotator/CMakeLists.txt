@@ -86,3 +86,17 @@ mylib_add_executable(
 target_include_directories(test_dataset_annotator_dswy_dir PRIVATE ${ANNOTATOR_SRC_DIR})
 target_compile_definitions(test_dataset_annotator_dswy_dir PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_dataset_annotator_dswy_dir COMMAND test_dataset_annotator_dswy_dir)
+
+# 模型辅助标注合并规则（90% IoU 调整人工框并保留标签 / 否则新增）
+mylib_add_executable(
+    NAME test_dataset_annotator_assist
+    SOURCES
+        test_dataset_annotator_assist.cpp
+        ${ANNOTATOR_SRC_DIR}/annotation.cpp
+        ${ANNOTATOR_SRC_DIR}/assist_apply.cpp
+    DEPENDS parser file debug_test
+)
+
+target_include_directories(test_dataset_annotator_assist PRIVATE ${ANNOTATOR_SRC_DIR})
+target_compile_definitions(test_dataset_annotator_assist PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME test_dataset_annotator_assist COMMAND test_dataset_annotator_assist)

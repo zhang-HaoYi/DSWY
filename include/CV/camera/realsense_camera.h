@@ -12,6 +12,30 @@
 // 相同的符号，由 src/CV/CMakeLists.txt 保证互斥编入——绝不可同时加入源列表，
 // 否则同名符号重复定义导致链接失败。
 #pragma once
+
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+// RealSense SDK 存在性宏：MYLIB_HAS_REALSENSE 旧名与 DSWY_HAS_REALSENSE 规范名互通
+#if defined(MYLIB_HAS_REALSENSE) && !defined(DSWY_HAS_REALSENSE)
+#  define DSWY_HAS_REALSENSE 1
+#endif
+#if defined(DSWY_HAS_REALSENSE) && !defined(MYLIB_HAS_REALSENSE)
+#  define MYLIB_HAS_REALSENSE 1
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
 #include "camera_base.h"
 #include <memory>
 #include <mutex>
@@ -37,7 +61,7 @@ namespace CV {
  *
  * @return 设备序列号列表；不支持序列号信息的设备以空串占位，保证索引不塌缩
  */
-std::vector<std::string> enumerate_realsense_devices();
+DSWY_API std::vector<std::string> enumerate_realsense_devices();
 
 // ========== RealSenseCamera ==========
 
@@ -59,7 +83,7 @@ std::vector<std::string> enumerate_realsense_devices();
  * 彩色（SDK 只支持深度与彩色之间的对齐），故红外两路始终保持红外分辨率——
  * 三张图的尺寸可能不一致，消费方不得假设同尺寸。
  */
-class RealSenseCamera : public CameraBase {
+class DSWY_API RealSenseCamera : public CameraBase {
 public:
     RealSenseCamera();
 

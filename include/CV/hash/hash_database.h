@@ -1,5 +1,22 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
+
 #include <vector>
 #include <unordered_map>
 #include <filesystem>
@@ -12,7 +29,7 @@ namespace fs = std::filesystem;
 
 namespace CV::hash {
 
-    class HashDatabase {
+    class DSWY_API HashDatabase {
     public:
         explicit HashDatabase(const std::string& name = "default");
         ~HashDatabase() = default;

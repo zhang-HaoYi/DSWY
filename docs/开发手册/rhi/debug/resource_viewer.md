@@ -4,9 +4,9 @@
 > 职责：定义 resource_entry、resource_filter、resource_viewer、kind_statistics 等接口。
 > 交叉链接：[rhi 分支总览](../README.md)
 
-> **R1b 起：关闭态整头消失。** 本头受整头 `#if RHI_DEBUG_ENABLE` 包裹 —— `RHI_DEBUG_ENABLE=0` 时
+> **R1b 起：关闭态整头消失。** 本头受整头 `#if DSWY_RHI_DEBUG_ENABLE` 包裹 —— `DSWY_RHI_DEBUG_ENABLE=0` 时
 > 本模块的类型 / 函数 / 字符串**全部不存在**（C3 关闭态零成本），包含本头的 TU 在关闭态下只拿到宏层。
-> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约，且被
+> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `DSWY_PERF_TIMELINE` 控制（T1 契约，且被
 > `dx12_perf_timeline.h` / `dx12_backend_register.cpp` / `profile_layer.cpp` 真实包含）。
 > 运行期级别 `debug_level` 与 `RHI_TRACE` 宏在**两态都存在**，定义点见 [rhi_debug_config](rhi_debug_config.md)。
 
@@ -64,7 +64,7 @@
 | `#include` | `memory` | 由源码声明引入 |
 | `#include` | `limits` | 由源码声明引入 |
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 
@@ -176,7 +176,7 @@
 |---|---|---|---|
 | `void register_resource( resource_kind kind, void* ptr, const std::string& name = "", size_t memory_size = 0, const std::string& additional_info = "" )` | kind: resource_kind, ptr: void*, name: const std::string& = "", memory_size: size_t = 0, additional_info: const std::string& = "" | `void` | 注册资源到查看器 |
 | `public: static resource_viewer& get_instance() { static resource_viewer instance; return instance; }` | 无 | `public: static resource_viewer&` | 未提供说明 |
-| `void register_resource( resource_kind kind, void* ptr, const std::string& name = "", size_t memory_size = 0, const std::string& additional_info = "" ) { std::lock_guard<std::mutex> lock(viewer_mutex); resource_entry entry; entry.kind = kind; entry.kind_name = kind_to_string(kind); entry.ptr = ptr; entry.name = name.empty() ? (kind_to_string(kind) + "_" + ptr_to_str(ptr)) : name; entry.memory_size = memory_size; entry.additional_info = additional_info; entry.create_time = std::chrono::system_clock::now(); entry.last_access = std::chrono::system_clock::now(); entry.is_valid = true; std::string key = ptr_to_str(ptr); resource_map[key] = entry; resource_list.push_back(entry); #if RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { std::ostringstream oss; oss << "资源查看器注册: " << entry.name << " (内存: " << entry.get_memory_str() << ")"; print(MES::_log, oss.str()); } #endif }` | kind: resource_kind, ptr: void*, name: const std::string& = "", memory_size: size_t = 0, resource_map: const std::string& additional_info = "" ) { std::lock_guard<std::mutex> lock(viewer_mutex); resource_entry entry; entry.kind = kind; entry.kind_name = kind_to_string(kind); entry.ptr = ptr; entry.name = name.empty() ? (kind_to_string(kind) + "_" + ptr_to_str(ptr)) : name; entry.memory_size = memory_size; entry.additional_info = additional_info; entry.create_time = std::chrono::system_clock::now(); entry.last_access = std::chrono::system_clock::now(); entry.is_valid = true; std::string key = ptr_to_str(ptr); resource_map[key] = entry; resource_list.push_back(entry); #if RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { std::ostringstream oss; oss << "资源查看器注册: " << entry.name << " (内存: " << entry.get_memory_str() << ")"; print(MES::_log, oss.str() | `void` | 注册资源到查看器 |
+| `void register_resource( resource_kind kind, void* ptr, const std::string& name = "", size_t memory_size = 0, const std::string& additional_info = "" ) { std::lock_guard<std::mutex> lock(viewer_mutex); resource_entry entry; entry.kind = kind; entry.kind_name = kind_to_string(kind); entry.ptr = ptr; entry.name = name.empty() ? (kind_to_string(kind) + "_" + ptr_to_str(ptr)) : name; entry.memory_size = memory_size; entry.additional_info = additional_info; entry.create_time = std::chrono::system_clock::now(); entry.last_access = std::chrono::system_clock::now(); entry.is_valid = true; std::string key = ptr_to_str(ptr); resource_map[key] = entry; resource_list.push_back(entry); #if DSWY_RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { std::ostringstream oss; oss << "资源查看器注册: " << entry.name << " (内存: " << entry.get_memory_str() << ")"; print(MES::_log, oss.str()); } #endif }` | kind: resource_kind, ptr: void*, name: const std::string& = "", memory_size: size_t = 0, resource_map: const std::string& additional_info = "" ) { std::lock_guard<std::mutex> lock(viewer_mutex); resource_entry entry; entry.kind = kind; entry.kind_name = kind_to_string(kind); entry.ptr = ptr; entry.name = name.empty() ? (kind_to_string(kind) + "_" + ptr_to_str(ptr)) : name; entry.memory_size = memory_size; entry.additional_info = additional_info; entry.create_time = std::chrono::system_clock::now(); entry.last_access = std::chrono::system_clock::now(); entry.is_valid = true; std::string key = ptr_to_str(ptr); resource_map[key] = entry; resource_list.push_back(entry); #if DSWY_RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { std::ostringstream oss; oss << "资源查看器注册: " << entry.name << " (内存: " << entry.get_memory_str() << ")"; print(MES::_log, oss.str() | `void` | 注册资源到查看器 |
 | `std::lock_guard<std::mutex> lock(viewer_mutex)` | viewer_mutex: viewer_mutex | `std::lock_guard<std::mutex>` | 未提供说明 |
 | `entry.kind_name = kind_to_string(kind)` | kind: kind | `entry.kind_name =` | 未提供说明 |
 | `entry.create_time = std::chrono::system_clock::now()` | 无 | `entry.create_time =` | 未提供说明 |

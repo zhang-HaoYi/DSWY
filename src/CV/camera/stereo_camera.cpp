@@ -25,6 +25,8 @@
 #include "thread/pool.hpp"
 #include "CV/camera/stereo_depth_filter.h"  // kDisparityInvalid / normalize_disparity_sentinel
 #include "CV/gpu/shaders/stereo_depth_shader.h"
+#include "debug/debug_config.hpp"
+#include "debug/env.hpp"
 
 #include <rhi/rhi.h>
 #include <rhi/compute_shader.h>
@@ -60,22 +62,26 @@ struct pool_mat_guard {
 // 显式关检验时快照仍为 20/未显式，热键把 uniqueness_ratio 调回 5 后自然恢复 20。
 
 // T5 修复：Census 低纹理塌缩诊断开关（默认关闭，零开销零行为变化）。
-// 环境变量 MYLIB_CENSUS_DIAG=1 打开；MYLIB_CENSUS_DIAG_EVERY=N 控制每 N 帧打一条
-// （默认 30）。仅深度线程调用，静态状态无竞态。读回的摘要含：零描述子率（48 位
-// 全 0 的像素占比，低纹理区代价并列的代理指标）、最终视差有效率、当前 margin。
-// 读回本身是同步 GL 调用，只在开关打开时执行，生产默认路径完全不触碰。
+// 环境变量 DSWY_CENSUS_DIAG=1 打开；DSWY_CENSUS_DIAG_EVERY=N 控制每 N 帧打一条
+// （默认 30）。DSWY_ 规范键未设置或为空时由 dswy::debug::env_on 显式回退
+// 同名 MYLIB_ 旧键，旧脚本行为逐位不变。仅深度线程调用，静态状态无竞态。
+// 读回的摘要含：零描述子率（48 位全 0 的像素占比，低纹理区代价并列的代理指标）、
+// 最终视差有效率、当前 margin。读回本身是同步 GL 调用，只在开关打开时执行，
+// 生产默认路径完全不触碰。
 bool census_diag_enabled() {
     static const bool enabled = [] {
-        const char* v = std::getenv("MYLIB_CENSUS_DIAG");
-        return v && v[0] == '1';
+        std::string value;
+        if (!dswy::debug::env_on(DSWY_CENSUS_DIAG, value)) return false;
+        return !value.empty() && value[0] == '1';
     }();
     return enabled;
 }
 
 int census_diag_every() {
     static const int every = [] {
-        const char* v = std::getenv("MYLIB_CENSUS_DIAG_EVERY");
-        int n = v ? std::atoi(v) : 0;
+        std::string value;
+        if (!dswy::debug::env_on(DSWY_CENSUS_DIAG_EVERY, value)) return 30;
+        const int n = std::atoi(value.c_str());
         return n > 0 ? n : 30;
     }();
     return every;
@@ -1133,7 +1139,7 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
             m_depth_census_ms_last = std::chrono::duration<double, std::milli>(t_census_end - t_census_start).count();
 
             // 可选诊断（默认关闭）：回读左目 Census 描述子，统计 48 位全 0 像素占比。
-            // 低纹理区描述子全 0 ⇒ 任意视差聚合 Hamming 并列 ⇒ margin>0 时全判歧义，
+            // 低纹理区描述子全 0 => 任意视差聚合 Hamming 并列 => margin>0 时全判歧义，
             // 这是塌缩的代理指标。真正的「代价并列率」需在 match 着色器内统计，
             // 本轮不允许改着色器，故以零描述子率 + 有效率两条读数替代。
             if (census_diag_enabled() && m_depth_frame_seq % census_diag_every() == 0) {
@@ -1234,9 +1240,9 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
             // 结论对任意 num ≤ 96 成立；块内遍历为 [-half, half] 闭区间，half ≤ 8）：
             // 访问线性索引
             //   idx = (ly+8+dy)*RIGHT_W + lx+8+max_rev - d + dx，
-            //   其中 max_rev - d ∈ [1, num]（d 取遍 [min_rev, max_rev)）⇒
-            //   列向 lx+8+(max_rev-d)+dx ∈ [0+8+1-8, 15+8+num+8] = [1, 31+num] ⊆ [1, 127] < 128 ✓
-            //   行向 (ly+8+dy) ∈ [0, 31] < 32 ✓ ⇒ idx ∈ [1, 3968+127=4095] < RIGHT_SIZE=4096 ✓
+            //   其中 max_rev - d ∈ [1, num]（d 取遍 [min_rev, max_rev)）=>
+            //   列向 lx+8+(max_rev-d)+dx ∈ [0+8+1-8, 15+8+num+8] = [1, 31+num] ⊆ [1, 127] < 128 OK
+            //   行向 (ly+8+dy) ∈ [0, 31] < 32 OK => idx ∈ [1, 3968+127=4095] < RIGHT_SIZE=4096 OK
             // 默认参数数值复核：idx_min = 0*128 + (0+8+1-8) = 1，idx_max = 31*128 + (15+8+96+8) = 4095；
             // 正向段（max_disparity=96）窗口恰为其镜像，idx 同为 [1, 4095]。装载阶段
             // 源坐标经 clamp（边缘复制），全局内存读恒安全
@@ -1382,7 +1388,7 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
         }
 
         // 可选诊断（默认关闭）：统计散斑过滤后最终视差的有效率，与上面的零描述子率
-        // 并列打印，可直接对照「低纹理区宽 × margin 大 ⇒ 有效率低」的塌缩链。
+        // 并列打印，可直接对照「低纹理区宽 × margin 大 => 有效率低」的塌缩链。
         // 视差图已在 CPU 侧（readback 之后），纯遍历，不触碰 GL。
         if (census_diag_enabled() && use_census && m_depth_frame_seq % census_diag_every() == 0) {
             size_t valid = 0;

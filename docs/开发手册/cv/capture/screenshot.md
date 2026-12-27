@@ -1,6 +1,6 @@
 # screenshot 模块手册
 
-> 适用范围：`include/CV/capture/screenshot/` 与 `src/CV/capture/screenshot/`，目标 `mylib_cv_screenshot`（独立 STATIC 库）。
+> 适用范围：`include/CV/capture/screenshot/` 与 `src/CV/capture/screenshot/`，目标 `dswy_cv_screenshot`（独立 STATIC 库）。
 > 职责：CV 侧系统截图重写——统一 `capture_scheme` 六值枚举驱动截图，输出 `cv::Mat`（BGR），支持全屏与指定窗口两种抓取范围（与 scheme 正交）；GDI / GDI+ / BitBlt 三套系统方案各有独立实现路径。
 > 交叉链接：[window_manager.md](./window_manager.md)、[com_ptr.md](./com_ptr.md)、[../README.md](../README.md)、验收测试 `tests/cv/capture/test_cv_screenshot.cpp`。
 
@@ -20,9 +20,9 @@
 | 项 | 说明 |
 |---|---|
 | 职责边界 | 系统截图（GDI / GDI+ / BitBlt）与统一 scheme API；不负责 rhi 图形 API 底层抓帧（dx12/opengl/vulkan 独立构建下软失败） |
-| 目标名 | `mylib_cv_screenshot`，经 `mylib_add_library(NAME cv_screenshot TYPE STATIC)` 创建，遵循 C1 `mylib_` 前缀 |
+| 目标名 | `dswy_cv_screenshot`，经 `dswy_add_library(NAME cv_screenshot TYPE STATIC)` 创建，遵循 C1 `dswy_` 前缀 |
 | 命名 | 命名空间 `CV::capture::screenshot`；枚举值蛇形小写；类大驼峰；成员尾下划线 |
-| 返回值 | `mylib::result<cv::Mat>`，失败码为 `mylib::error_code`（unsupported / io_error / not_initialized 等） |
+| 返回值 | `dswy::result<cv::Mat>`，失败码为 `dswy::error_code`（unsupported / io_error / not_initialized 等） |
 | 颜色约定 | 输出 `cv::Mat` 为 `CV_8UC3` BGR；系统路径内部做 BGRA→BGR 转换 |
 | 平台 | Windows 下三套系统方案可用；Linux / 非 WIN32 接口存在但全部 scheme 返回 unsupported，不引 X11 |
 
@@ -42,12 +42,13 @@
 
 | 依赖 | 用途 |
 |---|---|
-| `mylib_runtime` | `get_pool()` / `is_initialized()` / `submit()` 异步抓取 |
-| `mylib_runtime_memory` | `MemoryToken` + `BufferPool` 管理帧缓冲 |
-| `mylib_runtime_registry` | `TypeRegistry` 按 scheme 注册无参工厂（键名带 `screenshot.` 前缀） |
-| OpenCV 4.x | `cv::Mat`；缺失时定义 `MYLIB_CV_HAS_OPENCV=0`，公共头用空壳声明保持可编译，实现提供软失败 |
+| `dswy_runtime` | `get_pool()` / `is_initialized()` / `submit()` 异步抓取 |
+| `dswy_runtime_memory` | `MemoryToken` + `BufferPool` 管理帧缓冲 |
+| `dswy_runtime_registry` | `TypeRegistry` 按 scheme 注册无参工厂（键名带 `screenshot.` 前缀） |
+| OpenCV 4.x | `cv::Mat`；缺失时定义 `DSWY_CV_HAS_OPENCV=0`，公共头用空壳声明保持可编译，实现提供软失败 |
 | Windows 系统库 | `gdiplus` / `user32` / `gdi32` |
 
+<a id="3"></a>
 ## 3. capture_scheme 与 capture_scope
 
 | capture_scheme 值 | 字符串 | 注册表键 | 本库独立构建行为 |
@@ -70,7 +71,7 @@
 ## 4. API 参考
 
 ### 4.1 `grab_screenshot(const capture_request&)`
-按请求的 scheme 与 scope 同步抓取，成功返回 BGR `cv::Mat`，失败返回 `mylib::result<cv::Mat>::failure(code, msg)`。
+按请求的 scheme 与 scope 同步抓取，成功返回 BGR `cv::Mat`，失败返回 `dswy::result<cv::Mat>::failure(code, msg)`。
 
 ### 4.2 `grab_screenshot(capture_scheme, const capture_scope&)`
 便捷重载，直接指定 scheme 与范围。
@@ -121,7 +122,7 @@ int main() {
 <a id="7"></a>
 ## 7. 易错点
 
-> 注意：dx12 / opengl / vulkan 三值在本库独立构建下恒返回 unsupported。要启用它们需联合构建 `mylib_cv_screenshot_hook`（T3），不要误判为缺陷。
+> 注意：dx12 / opengl / vulkan 三值在本库独立构建下恒返回 unsupported。要启用它们需联合构建 `dswy_cv_screenshot_hook`（T3），不要误判为缺陷。
 
 > 注意：Linux / 非 WIN32 下所有 scheme 均软失败返回 unsupported，且本库不链接 X11；不要指望接口在非 Windows 上真的抓到图。
 
@@ -129,4 +130,4 @@ int main() {
 
 > 注意：异步入口返回无效句柄时说明线程池未初始化。宿主须进程级单源初始化 `runtime::get_pool().init()`；本模块刻意不 `init`/`shut_down`，避免多源初始化竞态。退出阶段偶发 005xc 属线程池与日志模块的历史退出竞态，非本模块引入、对逻辑无影响，勿归因本变更。
 
-> 注意：截图运行产物由测试落 `build/tests/`（已随 `build/` 被 .gitignore 覆盖），不要写到源码树。
+> 注意：截图运行产物由测试落 `build/tests/<Release|Debug>/cv/capture/`（已随 `build/` 被 .gitignore 覆盖），目录由 CTest 通过 `DSWY_SCREENSHOT_TEST_OUTPUT` 下发（旧键 `MYLIB_SCREENSHOT_TEST_OUTPUT` 兼容回退），不要写到源码树。

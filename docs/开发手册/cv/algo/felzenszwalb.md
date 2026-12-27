@@ -36,7 +36,7 @@
 felzenszwalb.h
 ├── <opencv2/core.hpp> / <vector>
 ├── #include "CV/error.h"
-└── #include "mylib/result.hpp"
+└── #include "dswy/result.hpp"
 ```
 
 实现文件额外依赖：`<opencv2/opencv.hpp>`、`<set>`、`<unordered_set>`、`<execution>`、`<algorithm>`、`message/print.hpp`。
@@ -74,7 +74,7 @@ inline float color_distance(const cv::Vec3f& c1, const cv::Vec3f& c2);
 签名（逐字）：
 
 ```cpp
-mylib::result<cv::Mat, cv_error> felzenszwalb(
+dswy::result<cv::Mat, cv_error> felzenszwalb(
     const cv::Mat& img,
     float sigma = 0.8f,
     float k = 125.0f,
@@ -115,7 +115,7 @@ mylib::result<cv::Mat, cv_error> felzenszwalb(
 ### 4.2 `get_mats_from_labels`
 
 ```cpp
-mylib::result<std::vector<cv::Mat>, cv_error> get_mats_from_labels(
+dswy::result<std::vector<cv::Mat>, cv_error> get_mats_from_labels(
     const cv::Mat& image, const cv::Mat& labels);
 ```
 
@@ -145,7 +145,7 @@ mylib::result<std::vector<cv::Mat>, cv_error> get_mats_from_labels(
 ### 4.3 `get_mats_from_colored`
 
 ```cpp
-mylib::result<std::vector<cv::Mat>, cv_error> get_mats_from_colored(
+dswy::result<std::vector<cv::Mat>, cv_error> get_mats_from_colored(
     const cv::Mat& image, const cv::Mat& colored);
 ```
 

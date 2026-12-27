@@ -29,6 +29,23 @@
 // 量程截断）也大概率长在 camera/ 下，同目录便于一起演进。
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
+
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>  // cv::applyColorMap（构建 JET 查表）
 
@@ -38,7 +55,7 @@
 #include <vector>
 
 #include "CV/error.h"
-#include "mylib/result.hpp"
+#include "dswy/result.hpp"
 
 namespace CV {
 
@@ -159,10 +176,10 @@ inline const cv::Mat& jet_lut() {
 //   invalid_param  类型不是 CV_32FC1、分位数非法、桶数越界、固定量程上下界倒置，
 //                  或有效像素全为同一深度值（span 为 0，无可区分的深度结构）。
 //                  注意固定量程钳制本身不再导致失败：钳制压空时回退到百分位区间
-inline mylib::result<DepthRange, cv_error> depth_range_percentile(
+inline dswy::result<DepthRange, cv_error> depth_range_percentile(
     const cv::Mat& depth,
     const DepthColormapParams& params = {}) {
-    using result_t = mylib::result<DepthRange, cv_error>;
+    using result_t = dswy::result<DepthRange, cv_error>;
 
     // ---- 参数校验：每条失败都带自己的描述，排错时不用猜是哪一项 ----
     if (depth.empty()) {
@@ -336,11 +353,11 @@ inline mylib::result<DepthRange, cv_error> depth_range_percentile(
 //
 // 返回：成功给出实际使用的 [lo, hi]；失败时 output 保持原样不动（不会留下半成品），
 // 错误码与描述沿用 depth_range_percentile。
-inline mylib::result<DepthRange, cv_error> depth_to_colormap(
+inline dswy::result<DepthRange, cv_error> depth_to_colormap(
     const cv::Mat& depth,
     cv::Mat& output,
     const DepthColormapParams& params = {}) {
-    using result_t = mylib::result<DepthRange, cv_error>;
+    using result_t = dswy::result<DepthRange, cv_error>;
 
     const auto range_result = depth_range_percentile(depth, params);
     if (!range_result.ok()) {

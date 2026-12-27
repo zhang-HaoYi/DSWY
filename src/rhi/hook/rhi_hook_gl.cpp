@@ -9,7 +9,7 @@
 
 #include "rhi/hook/rhi_hook.h"
 
-#if RHI_HOOK_ENABLE && defined(MYLIB_RHI_HAS_OPENGL)
+#if DSWY_RHI_HOOK_ENABLE && defined(DSWY_RHI_HAS_OPENGL)
 
 #include "rhi/hook/rhi_hook_types.h"
 #include "rhi/hook/gl_present_hook.h"
@@ -80,4 +80,4 @@ namespace hook {
 } // namespace hook
 } // namespace rhi
 
-#endif // RHI_HOOK_ENABLE && MYLIB_RHI_HAS_OPENGL
+#endif // DSWY_RHI_HOOK_ENABLE && DSWY_RHI_HAS_OPENGL

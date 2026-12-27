@@ -64,13 +64,13 @@ DEBUG_TEST(scroll_list_scrollbar, drag_updates_scroll_offset) {
     DEBUG_EXPECT_TRUE(send(list, ui_event::mouse_down(sb_x, 5, 1)));
     DEBUG_EXPECT_EQ(list.get_scroll_offset(), 0);
 
-    // 向下拖动 60px：scroll_offset 应随之变为 60
+    // 滑块跟手：内容 400、视口 100、滑块 25，行程 75，指针位移 60 → offset=240
     DEBUG_EXPECT_TRUE(send(list, ui_event::mouse_move(sb_x, 65, 1)));
-    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 60);
+    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 240);
 
-    // 继续拖动到 250：offset=250
+    // 继续拖动到 255（位移 250，超出最大滚动 300）→ clamp 到 300
     DEBUG_EXPECT_TRUE(send(list, ui_event::mouse_move(sb_x, 255, 1)));
-    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 250);
+    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 300);
 
     // 释放结束拖动
     DEBUG_EXPECT_TRUE(send(list, ui_event::mouse_up(sb_x, 255, 1)));
@@ -83,11 +83,11 @@ DEBUG_TEST(scroll_list_scrollbar, drag_changes_visible_items) {
     int sb_x = kBoundsW - kScrollbarWidth / 2;
 
     // 记录初始 offset=0 时首个可见项由 render 使用 start_idx=offset/item_height 决定。
-    // 这里通过公开 API 验证 offset 变化足以跨越多行（每行 20px，拖动 60px 跨 3 行）。
+    // 这里通过公开 API 验证 offset 变化足以跨越多行（拖动 60px → offset=240，跨 12 行）。
     DEBUG_EXPECT_EQ(list.get_scroll_offset() / kItemH, 0);
     send(list, ui_event::mouse_down(sb_x, 5, 1));
     send(list, ui_event::mouse_move(sb_x, 65, 1));
-    DEBUG_EXPECT_EQ(list.get_scroll_offset() / kItemH, 3);
+    DEBUG_EXPECT_EQ(list.get_scroll_offset() / kItemH, 12);
     send(list, ui_event::mouse_up(sb_x, 65, 1));
 
     // set_scroll_offset 程序化路径 clamp 与拖动路径一致
@@ -110,9 +110,9 @@ DEBUG_TEST(scroll_list_scrollbar, hit_on_thumb_starts_drag) {
     // 滑块中部按下
     int mid_y = thumb_y + thumb_h / 2;
     send(list, ui_event::mouse_down(sb_x, mid_y, 1));
-    // 相对起点向下拖 40，offset 应为 40（未触发页面跳转）
+    // 相对起点向下拖 40（滑块行程 75、滚动范围 300）→ offset 应为 160（未触发页面跳转）
     send(list, ui_event::mouse_move(sb_x, mid_y + 40, 1));
-    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 40);
+    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 160);
     send(list, ui_event::mouse_up(sb_x, mid_y + 40, 1));
 }
 
@@ -172,8 +172,43 @@ DEBUG_TEST(scroll_list_scrollbar, drag_continues_outside_bounds) {
     // 拖到控件外（x 远超右边界、y 在控件内偏移范围内）
     bool handled = send(list, ui_event::mouse_move(sb_x + 100, 45, 1));
     DEBUG_EXPECT_TRUE(handled);
-    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 40);
+    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 160);
     send(list, ui_event::mouse_up(sb_x + 100, 45, 1));
+}
+
+// 8. 滑块跟手：拖动满行程（75px）恰好滚到最大偏移，再反向拖回 0
+DEBUG_TEST(scroll_list_scrollbar, thumb_tracks_pointer_full_travel) {
+    scroll_list list;
+    make_list(list);
+    int sb_x = kBoundsW - kScrollbarWidth / 2;
+
+    send(list, ui_event::mouse_down(sb_x, 5, 1));
+    send(list, ui_event::mouse_move(sb_x, 5 + 75, 1));
+    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 300);
+    send(list, ui_event::mouse_move(sb_x, 5, 1));
+    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 0);
+    send(list, ui_event::mouse_up(sb_x, 5, 1));
+}
+
+// 9. 长标签文本溢出时滚轮仍由列表消费并正确 clamp
+DEBUG_TEST(scroll_list_scrollbar, wheel_scrolls_with_long_labels) {
+    scroll_list list;
+    list.set_bounds(rect(0, 0, kBoundsW, kBoundsH));
+    list.set_item_height(kItemH);
+    for (int i = 0; i < 20; ++i) {
+        list_item item;
+        item.text = "超长标签名称用于验证显示溢出后的滚动事件处理_" + std::to_string(i) +
+                    "_abcdefghijklmnopqrstuvwxyz";
+        list.add_item(item);
+    }
+    int mid_x = kBoundsW / 2;
+    DEBUG_EXPECT_TRUE(send(list, ui_event::mouse_wheel(mid_x, 50, 0, -3)));
+    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 60);
+    // 滚到顶/底 clamp
+    for (int i = 0; i < 20; ++i) send(list, ui_event::mouse_wheel(mid_x, 50, 0, -3));
+    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 300);
+    for (int i = 0; i < 20; ++i) send(list, ui_event::mouse_wheel(mid_x, 50, 0, 3));
+    DEBUG_EXPECT_EQ(list.get_scroll_offset(), 0);
 }
 
 // 7. 内容不足一屏时不出现滚动条命中（滚条区点击视为普通点击，不改变 offset）

@@ -10,8 +10,8 @@
 //   ④ 软失败路径：无 GPU 上下文抓帧返回 unsupported
 //   ⑤ 缓冲所有权：runtime MemoryToken + BufferPool 租借，拷入自有 vector 后无裸指针逃逸
 //
-// 两态兜底：Debug 构型 RHI_HOOK_ENABLE=1（槽/抓帧入口存在），Release=0
-// （整头为空，钩子 API 不存在）。本文件全部用例用 #if RHI_HOOK_ENABLE 分支，
+// 两态兜底：Debug 构型 DSWY_RHI_HOOK_ENABLE=1（槽/抓帧入口存在），Release=0
+// （整头为空，钩子 API 不存在）。本文件全部用例用 #if DSWY_RHI_HOOK_ENABLE 分支，
 // 两种构型都能编过、都能跑。关闭态只验证基础数据形态（与后端无关）。
 // ==============================================================================
 
@@ -25,7 +25,7 @@
 #include <iostream>
 #include <memory>
 
-#if RHI_HOOK_ENABLE
+#if DSWY_RHI_HOOK_ENABLE
 #  include "rhi/hook/rhi_hook.h"
 // 内部缓冲租借头（runtime MemoryToken + BufferPool），从源码树相对引入，
 // 用于直接钉住租借/归还与所有权语义（不属于公共头，不在 include/ 下）。
@@ -68,7 +68,7 @@ DEBUG_TEST(rhi_hook, frame_capture_defaults) {
     DEBUG_EXPECT_EQ(as_int(frame.status), as_int(rhi::hook::capture_status::unsupported));
 }
 
-#if RHI_HOOK_ENABLE
+#if DSWY_RHI_HOOK_ENABLE
 
 // ==============================================================================
 // ① 默认未安装时槽查询为空（对现有 present 行为零影响）
@@ -226,13 +226,13 @@ DEBUG_TEST(rhi_hook, frame_buffer_ownership) {
     DEBUG_EXPECT_EQ(copy.pixels.size(), 4u);
 }
 
-#endif // RHI_HOOK_ENABLE
+#endif // DSWY_RHI_HOOK_ENABLE
 
 // ==============================================================================
 // main：debug::test 标准入口（init + run_all_tests，退出码 0/1）
 // ==============================================================================
 int main(int argc, char** argv) {
     auto config = debug::test::init(&argc, argv);
-    std::cout << "[RHI_HOOK] RHI_HOOK_ENABLE=" << RHI_HOOK_ENABLE << std::endl;
+    std::cout << "[RHI_HOOK] DSWY_RHI_HOOK_ENABLE=" << DSWY_RHI_HOOK_ENABLE << std::endl;
     return debug::test::run_all_tests(config);
 }

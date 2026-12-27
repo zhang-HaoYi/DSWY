@@ -57,7 +57,7 @@
 | `#include` | `functional` | 由源码声明引入 |
 | `#include` | `cstdlib` | 由源码声明引入 |
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 
@@ -355,7 +355,7 @@
 
 ### 关闭态零成本
 
-`RHI_DEBUG_ENABLE == 0` 时 `RHI_TRACE` 展开为 `((void)0)`：实参整段在预处理期丢弃，
+`DSWY_RHI_DEBUG_ENABLE == 0` 时 `RHI_TRACE` 展开为 `((void)0)`：实参整段在预处理期丢弃，
 连字符串字面量与 `std::string` 拼接都不进 obj，也不产生 `should_log` / `print` 引用。
 因此关闭构型的日志量为 0，且包含图与改造前一致（宏层头在关闭态不拉 `print.hpp`）。
 
@@ -373,7 +373,7 @@ verbose 下也无法复现消息，且 `static` 状态跨实例共享，故 R3 �
 
 ## T15 增补（2026-12-23）：逐 dispatch 录制成本打点
 
-- `MYLIB_T15_PROF=1`（精确 "1"，默认关）时对以下录制调用计次/计时并累加到 `rhi::directx12::t15_prof`（定义在 dx12_descriptor_set.h）：`bind_compute_pipeline`（cmd_bindp_calls/ns）、`bind_compute_descriptor_set`（cmd_binds_calls/ns，含 dx12_set 直调与基类 override）、`set_compute_root_constants`（cmd_const_calls/ns）、`dispatch`（cmd_disp_calls/ns）、`uav_barrier`（cmd_bar_calls/ns）。
+- `DSWY_RHI_T15_PROF=1`（精确 "1"，默认关）时对以下录制调用计次/计时并累加到 `rhi::directx12::t15_prof`（定义在 dx12_descriptor_set.h）：`bind_compute_pipeline`（cmd_bindp_calls/ns）、`bind_compute_descriptor_set`（cmd_binds_calls/ns，含 dx12_set 直调与基类 override）、`set_compute_root_constants`（cmd_const_calls/ns）、`dispatch`（cmd_disp_calls/ns）、`uav_barrier`（cmd_bar_calls/ns）。
 - 每次 `submit_and_wait_with_timeout` 开始前向 stderr 打印一行增量 `[t15-prof][dx12_rec]`（含描述符侧的 sets/heaps/slab_alloc/views/write_ns/upd_ns 与上述 cmd 调用计数/耗时），进程退出打印 `[t15-prof][dx12_desc_total]`（**累计总量**；经 `std::atexit` 显式登记，计数/打印互斥对象堆分配不析构，不依赖静态析构次序）。
 - 实测（zhizhiworkroom batch8 5 epoch，4860 dispatch、40 图）：cmd 录制合计 bindp 4.7 ms、binds 2.2 ms、const 0.6 ms、dispatch 7.7 ms、barrier 0.7 ms（合计 15.9 ms，约 0.4 ms/图），加描述符侧 ensure 67.6 ms/5 epoch（1.7 ms/图）后 RHI 录制/描述符 CPU 约 2.1 ms/图。关闭态仅一次 static bool 判断。
 - 同文件内既有 RHI_TRACE 热路径日志纪律不变；打点只增计数，不改变录制命令顺序与语义。

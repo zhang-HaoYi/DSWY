@@ -1,6 +1,6 @@
 # vk_backend
 
-> 模块文件：`include/rhi/vulkan/vk_backend.h`（声明） / 实现单元 `src/rhi_vulkan/vk_backend_register.cpp`
+> 模块文件：`include/rhi/vulkan/vk_backend.h`（声明） / 实现单元 `src/rhi/vulkan/vk_backend_register.cpp`
 > 职责：定义 `vk_features` 特性表（T4 起运行时按真实设备能力填充 + 进程缓存）与 Vulkan 后端显式注册入口 `register_vulkan_backend()`；**T4 起工厂返回真实 `vk_context`**（经 `detail::create_vk_context_instance()` 声明+转发，本头保持不含 Vulkan SDK 头）。
 > 交叉链接：[rhi 分支总览](../README.md)、[backend_registry](../backend_registry.md)、[force_register_all](../force_register_all.md)、[context](../context.md)、[vk_context](vk_context.md)
 
@@ -21,9 +21,9 @@
 |---|---|---|
 | `vk_features` + `get_vk_features()/set_vk_features_cache()` | 类型定义与**进程级运行时缓存**（T4 起由 `vk_context::initialize` 写入真实查询结果；未初始化/不带 vk 构建恒全 false） | `supports_feature` 与本表逐项一致（C14） |
 | `register_vulkan_backend()` | 向 `backend_registry` 登记 `backend_type::vulkan` 工厂（**T4 起工厂返回真实 vk_context，未 initialize**） | 由 `force_register_all()` / `backend_registry::instance()` 首用防御触发 |
-| `detail::create_vk_context_instance()` | 真实工厂入口（本头只声明，实现在 `src/rhi_vulkan/vk_backend_register.cpp`） | 保持本头「不含 Vulkan SDK 头」不变量，既有包含方零连带 |
+| `detail::create_vk_context_instance()` | 真实工厂入口（本头只声明，实现在 `src/rhi/vulkan/vk_backend_register.cpp`） | 保持本头「不含 Vulkan SDK 头」不变量，既有包含方零连带 |
 | `vk_backend_not_implemented_message` | T3 骨架期信号文案（**保留但工厂不再抛出**；跨构建可用） | 历史语义记录 |
-| `MYLIB_RHI_HAS_VULKAN` | 全局构建期存在性宏（开关 + 依赖门禁） | 顶层 CMake 定义；条件与 `mylib_rhi_vulkan` 目标存在条件严格一致 |
+| `DSWY_RHI_HAS_VULKAN` | 全局构建期存在性宏（开关 + 依赖门禁） | 顶层 CMake 定义；条件与 `dswy_rhi_vulkan` 目标存在条件严格一致 |
 
 设计要点：
 
@@ -47,15 +47,15 @@
 | `#include` | `../context.h` | `context` / `context_factory` / `rhi_error`（经 types.h） |
 | `#include` | `<memory>` | `std::unique_ptr` |
 
-该模块为头文件声明；同批实现单元为 `src/rhi_vulkan/vk_backend_register.cpp`（提供 `rhi::vulkan::register_backend()` / `force_register()` 纯函数，转发到本头的 inline 入口）。**不包含任何 Vulkan SDK 头**（T3 骨架不调用 Vk API，故带 vk 构建也只需 vulkan-loader/headers 通过 `find_package(Vulkan)` 门禁即可编译）。
+该模块为头文件声明；同批实现单元为 `src/rhi/vulkan/vk_backend_register.cpp`（提供 `rhi::vulkan::register_backend()` / `force_register()` 纯函数，转发到本头的 inline 入口）。**不包含任何 Vulkan SDK 头**（T3 骨架不调用 Vk API，故带 vk 构建也只需 vulkan-loader/headers 通过 `find_package(Vulkan)` 门禁即可编译）。
 
-链接目标：`mylib_rhi_vulkan`（静态库，依赖 `mylib_rhi`；门禁通过时另 PRIVATE 链接 `Vulkan::Vulkan` loader）。
+链接目标：`dswy_rhi_vulkan`（静态库，依赖 `dswy_rhi`；门禁通过时另 PRIVATE 链接 `Vulkan::Vulkan` loader）。
 
 ## 3. 类型定义
 
 ### `struct vk_features`
 
-带 Vulkan 后端构建（`MYLIB_RHI_HAS_VULKAN` 已定义）：
+带 Vulkan 后端构建（`DSWY_RHI_HAS_VULKAN` 已定义）：
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -81,8 +81,8 @@
 | `vk_features get_vk_features()` | 无 | `vk_features` | 读进程级缓存（未初始化 = 全 false，诚实口径） |
 | `void set_vk_features_cache(const vk_features&)` | 特性表 | `void` | 写缓存（`vk_context::initialize` 调用；头文件侧单一事实源） |
 | `void register_vulkan_backend()` | 无 | `void` | 显式注册入口（inline 版）：把 `backend_type::vulkan` 工厂登记到 `backend_registry`；幂等（emplace）；**T4 起工厂经 `detail::create_vk_context_instance()` 返回真实 vk_context（未 initialize）** |
-| `std::unique_ptr<context> detail::create_vk_context_instance()` | 无 | `vk_context` | 真实工厂（**声明在本头、实现在 `src/rhi_vulkan/vk_backend_register.cpp`**，保持本头不含 Vulkan SDK 头） |
-| `void register_backend()` | 无 | `void` | 库侧纯函数（`src/rhi_vulkan/vk_backend_register.cpp`），转发到 `register_vulkan_backend()`；由 `force_register_all()` / `ensure_backends_registered()` 调用 |
+| `std::unique_ptr<context> detail::create_vk_context_instance()` | 无 | `vk_context` | 真实工厂（**声明在本头、实现在 `src/rhi/vulkan/vk_backend_register.cpp`**，保持本头不含 Vulkan SDK 头） |
+| `void register_backend()` | 无 | `void` | 库侧纯函数（`src/rhi/vulkan/vk_backend_register.cpp`），转发到 `register_vulkan_backend()`；由 `force_register_all()` / `ensure_backends_registered()` 调用 |
 | `void force_register()` | 无 | `void` | 兼容旧名称，等价于 `register_backend()` |
 
 ### 自由函数（namespace `rhi`）
@@ -96,17 +96,17 @@
 ### 5.1 宏与目标的门禁一致性
 
 ```
-MYLIB_RHI_WITH_VULKAN（选项，默认 ON）
+DSWY_RHI_WITH_VULKAN（选项，默认 ON）
         └─ AND find_package(Vulkan) 成功（vulkan-loader + vulkan-headers）
-                └─ MYLIB_RHI_VULKAN_ENABLED = ON   ← 根 CMakeLists 唯一计算点
-                        ├─ add_compile_definitions(MYLIB_RHI_HAS_VULKAN=1)   （宏）
-                        └─ src/rhi_vulkan/CMakeLists.txt 不 return()          （目标）
+                └─ DSWY_RHI_VULKAN_ENABLED = ON   ← 根 CMakeLists 唯一计算点
+                        ├─ add_compile_definitions(DSWY_RHI_HAS_VULKAN=1)   （宏）
+                        └─ src/rhi/vulkan/CMakeLists.txt 不 return()          （目标）
 ```
 
 - 宏与目标**同源同值**：不靠两处表达式各自求值，因此「宏定义条件 ≡ 目标存在条件」严格成立。
 - 开关 OFF：不执行 `find_package(Vulkan)`、不定义宏、不建目标 —— 「不带 vk」配置完全不需要 Vulkan 存在。
 - 依赖缺失（Linux 无 Vulkan SDK 等）：自动跳过，既有测试与构建不受影响（C8）。
-- 门禁是**开关 + 依赖**，不是 WIN32/平台门禁（与 `src/rhi_dx12` 的 `if(NOT WIN32) return()` 不同）。
+- 门禁是**开关 + 依赖**，不是 WIN32/平台门禁（与 `src/rhi/dx12` 的 `if(NOT WIN32) return()` 不同）。
 
 ### 5.2 注册 ≠ 可用（C9）
 
@@ -122,18 +122,18 @@ MYLIB_RHI_WITH_VULKAN（选项，默认 ON）
 
 ```
 rhi::force_register_all()                    ← 唯一显式入口
-    └─ vulkan::register_backend()            （MYLIB_RHI_HAS_VULKAN 分支）
+    └─ vulkan::register_backend()            （DSWY_RHI_HAS_VULKAN 分支）
 backend_registry::instance() 首用
     └─ ensure_backends_registered()          ← 防御兜底（同宏分支）
             └─ vulkan::register_backend()
                     └─ register_vulkan_backend()   （头文件 inline，单一事实源）
 ```
 
-「声明在头（`backend_registry.h` 前向声明）、实现随库（`mylib_rhi_vulkan`）、最终 exe 解析」：`mylib_rhi` 不新增对后端库的 CMake 链接依赖；触达 `instance()`/`force_register_all()` 的 exe 须链接本构建全部已构建后端（tests/rhi 补链 foreach 与伞状目标 `mylib` 已覆盖）。
+「声明在头（`backend_registry.h` 前向声明）、实现随库（`dswy_rhi_vulkan`）、最终 exe 解析」：`dswy_rhi` 不新增对后端库的 CMake 链接依赖；触达 `instance()`/`force_register_all()` 的 exe 须链接本构建全部已构建后端（tests/rhi 补链 foreach 与伞状目标 `mylib` 已覆盖）。
 
 ### 5.4 不带 Vulkan 构建的空实现分支
 
-`#else` 分支（模式同 `directx12/dx12_backend.h:60-101`）：版本常量 `0.0.0`、特性表同构全 false、`register_vulkan_backend()` 为空函数、`create_vulkan_context()` 返回 `nullptr`；且 `backend_registry.h` / `force_register_all.h` 的 vk 分支被宏裁掉 ⇒ **不产生任何 `rhi::vulkan` 外部符号引用**，不带 vk 构建无需链接 `mylib_rhi_vulkan`。
+`#else` 分支（模式同 `directx12/dx12_backend.h:60-101`）：版本常量 `0.0.0`、特性表同构全 false、`register_vulkan_backend()` 为空函数、`create_vulkan_context()` 返回 `nullptr`；且 `backend_registry.h` / `force_register_all.h` 的 vk 分支被宏裁掉 ⇒ **不产生任何 `rhi::vulkan` 外部符号引用**，不带 vk 构建无需链接 `dswy_rhi_vulkan`。
 
 ### 5.5 边界与并发约定
 
@@ -146,7 +146,7 @@ backend_registry::instance() 首用
 ## 6. 常见问题
 
 **Q：T4 起工厂为什么返回未 initialize 的上下文而不是直接初始化好的？**
-A：与 `context.h` 工厂语义一致（创建与初始化分离，`create_with_fallback` 统一触发 `initialize()` 并执行「vk 失败不回退直接抛错」口径）；调用方也可先拿到对象再按需配置。`detail::create_vk_context_instance()` 以「声明在本头、实现在 `src/rhi_vulkan`」的转发方式落地，保持本头不含 Vulkan SDK 头的不变量。
+A：与 `context.h` 工厂语义一致（创建与初始化分离，`create_with_fallback` 统一触发 `initialize()` 并执行「vk 失败不回退直接抛错」口径）；调用方也可先拿到对象再按需配置。`detail::create_vk_context_instance()` 以「声明在本头、实现在 `src/rhi/vulkan`」的转发方式落地，保持本头不含 Vulkan SDK 头的不变量。
 
 **Q：为什么特性表骨架期全 false 而不是预填 vk 能力？**
 A：注册≠可用，未实现的能力不得虚报（C14 要求 `supports_feature` 与 `vkPhysicalDeviceFeatures` 一致）；T4 起按设备查询结果诚实填充。

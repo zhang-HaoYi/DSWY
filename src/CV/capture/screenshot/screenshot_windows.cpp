@@ -13,7 +13,7 @@
 
 #include "CV/capture/screenshot/screenshot.h"
 
-#if defined(_WIN32) && MYLIB_CV_HAS_OPENCV
+#if defined(_WIN32) && DSWY_CV_HAS_OPENCV
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -242,7 +242,7 @@ HBITMAP grab_window_hbitmap(HWND hwnd, int& out_width, int& out_height) {
 }
 
 // 方案一：GDI 屏幕 DC + BitBlt，GetDIBits 取 32 位 BGRA 后转 BGR。
-mylib::result<cv::Mat> capture_gdi(const capture_scope& scope) {
+dswy::result<cv::Mat> capture_gdi(const capture_scope& scope) {
     int width = 0;
     int height = 0;
     HBITMAP bitmap = nullptr;
@@ -252,7 +252,7 @@ mylib::result<cv::Mat> capture_gdi(const capture_scope& scope) {
         bitmap = grab_screen_hbitmap(width, height);
     }
     if (bitmap == nullptr) {
-        return mylib::result<cv::Mat>::failure(mylib::error_code::io_error,
+        return dswy::result<cv::Mat>::failure(dswy::error_code::io_error,
                                                "GDI 抓图失败：无法取得位图");
     }
 
@@ -270,24 +270,24 @@ mylib::result<cv::Mat> capture_gdi(const capture_scope& scope) {
     ReleaseDC(nullptr, dc);
     DeleteObject(bitmap);
     if (copied == 0) {
-        return mylib::result<cv::Mat>::failure(mylib::error_code::io_error,
+        return dswy::result<cv::Mat>::failure(dswy::error_code::io_error,
                                                "GDI 抓图失败：GetDIBits 读取像素失败");
     }
 
     cv::Mat image(height, width, CV_8UC3);
     bgra_to_bgr(bgra.data(), image.ptr<std::uint8_t>(0), width, height, width * 4);
     if (is_all_zero(image) && scope.scope_kind == capture_scope::kind::window) {
-        return mylib::result<cv::Mat>::failure(
-            mylib::error_code::io_error,
+        return dswy::result<cv::Mat>::failure(
+            dswy::error_code::io_error,
             "GDI 窗口抓图疑似硬件加速窗口黑屏（PrintWindow/窗口 DC 均取到全黑）");
     }
-    return mylib::result<cv::Mat>::success(std::move(image));
+    return dswy::result<cv::Mat>::success(std::move(image));
 }
 
 // 方案二：GDI+ Bitmap::FromHBITMAP，LockBits 逐像素抓，BGRA→BGR。
-mylib::result<cv::Mat> capture_gdi_plus(const capture_scope& scope) {
+dswy::result<cv::Mat> capture_gdi_plus(const capture_scope& scope) {
     if (!gdi_plus_scope::instance().ready()) {
-        return mylib::result<cv::Mat>::failure(mylib::error_code::not_initialized,
+        return dswy::result<cv::Mat>::failure(dswy::error_code::not_initialized,
                                                "GDI+ 启动失败");
     }
     int width = 0;
@@ -299,7 +299,7 @@ mylib::result<cv::Mat> capture_gdi_plus(const capture_scope& scope) {
         bitmap = grab_screen_hbitmap(width, height);
     }
     if (bitmap == nullptr) {
-        return mylib::result<cv::Mat>::failure(mylib::error_code::io_error,
+        return dswy::result<cv::Mat>::failure(dswy::error_code::io_error,
                                                "GDI+ 抓图失败：无法取得位图");
     }
 
@@ -310,7 +310,7 @@ mylib::result<cv::Mat> capture_gdi_plus(const capture_scope& scope) {
         &rect, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &data);
     if (status != Gdiplus::Ok) {
         DeleteObject(bitmap);
-        return mylib::result<cv::Mat>::failure(mylib::error_code::io_error,
+        return dswy::result<cv::Mat>::failure(dswy::error_code::io_error,
                                                "GDI+ 抓图失败：LockBits 读取像素失败");
     }
 
@@ -320,21 +320,21 @@ mylib::result<cv::Mat> capture_gdi_plus(const capture_scope& scope) {
     gdi_bitmap.UnlockBits(&data);
     DeleteObject(bitmap);
     if (is_all_zero(image) && scope.scope_kind == capture_scope::kind::window) {
-        return mylib::result<cv::Mat>::failure(
-            mylib::error_code::io_error,
+        return dswy::result<cv::Mat>::failure(
+            dswy::error_code::io_error,
             "GDI+ 窗口抓图疑似硬件加速窗口黑屏（PrintWindow/窗口 DC 均取到全黑）");
     }
-    return mylib::result<cv::Mat>::success(std::move(image));
+    return dswy::result<cv::Mat>::success(std::move(image));
 }
 
 // 方案三：BitBlt 内存 DC 路径（不经 GDI+，直接从屏幕 DC 或窗口 DC 拷 BGRA）。
-mylib::result<cv::Mat> capture_bitblt(const capture_scope& scope) {
+dswy::result<cv::Mat> capture_bitblt(const capture_scope& scope) {
     HDC source_dc = nullptr;
     HWND hwnd = nullptr;
     if (scope.scope_kind == capture_scope::kind::window) {
         hwnd = static_cast<HWND>(scope.handle);
         if (hwnd == nullptr || !IsWindow(hwnd)) {
-            return mylib::result<cv::Mat>::failure(mylib::error_code::invalid_argument,
+            return dswy::result<cv::Mat>::failure(dswy::error_code::invalid_argument,
                                                    "BitBlt 窗口抓取：无效窗口句柄");
         }
         source_dc = GetWindowDC(hwnd);
@@ -342,7 +342,7 @@ mylib::result<cv::Mat> capture_bitblt(const capture_scope& scope) {
         source_dc = GetDC(nullptr);
     }
     if (source_dc == nullptr) {
-        return mylib::result<cv::Mat>::failure(mylib::error_code::io_error,
+        return dswy::result<cv::Mat>::failure(dswy::error_code::io_error,
                                                "BitBlt 抓图失败：无法取得源 DC");
     }
 
@@ -352,7 +352,7 @@ mylib::result<cv::Mat> capture_bitblt(const capture_scope& scope) {
         RECT rect{};
         if (!GetWindowRect(hwnd, &rect)) {
             ReleaseDC(hwnd, source_dc);
-            return mylib::result<cv::Mat>::failure(mylib::error_code::io_error,
+            return dswy::result<cv::Mat>::failure(dswy::error_code::io_error,
                                                    "BitBlt 抓图失败：GetWindowRect 失败");
         }
         width = rect.right - rect.left;
@@ -364,7 +364,7 @@ mylib::result<cv::Mat> capture_bitblt(const capture_scope& scope) {
     if (width <= 0 || height <= 0) {
         if (hwnd != nullptr) ReleaseDC(hwnd, source_dc);
         else ReleaseDC(nullptr, source_dc);
-        return mylib::result<cv::Mat>::failure(mylib::error_code::io_error,
+        return dswy::result<cv::Mat>::failure(dswy::error_code::io_error,
                                                "BitBlt 抓图失败：无效尺寸");
     }
 
@@ -392,7 +392,7 @@ mylib::result<cv::Mat> capture_bitblt(const capture_scope& scope) {
         if (memory_dc != nullptr) DeleteDC(memory_dc);
         if (hwnd != nullptr) ReleaseDC(hwnd, source_dc);
         else ReleaseDC(nullptr, source_dc);
-        return mylib::result<cv::Mat>::failure(mylib::error_code::io_error,
+        return dswy::result<cv::Mat>::failure(dswy::error_code::io_error,
                                                "BitBlt 抓图失败：CreateCompatibleBitmap 失败");
     }
 
@@ -410,7 +410,7 @@ mylib::result<cv::Mat> capture_bitblt(const capture_scope& scope) {
             DeleteDC(memory_dc);
             if (hwnd != nullptr) ReleaseDC(hwnd, source_dc);
             else ReleaseDC(nullptr, source_dc);
-            return mylib::result<cv::Mat>::failure(mylib::error_code::io_error,
+            return dswy::result<cv::Mat>::failure(dswy::error_code::io_error,
                                                    "BitBlt 抓图失败：GetDIBits 读取像素失败");
         }
     }
@@ -420,7 +420,7 @@ mylib::result<cv::Mat> capture_bitblt(const capture_scope& scope) {
 
     if (!ok) {
         DeleteObject(bitmap);
-        return mylib::result<cv::Mat>::failure(mylib::error_code::io_error,
+        return dswy::result<cv::Mat>::failure(dswy::error_code::io_error,
                                                "BitBlt 抓图失败：BitBlt 传输失败");
     }
 
@@ -428,20 +428,20 @@ mylib::result<cv::Mat> capture_bitblt(const capture_scope& scope) {
     bgra_to_bgr(buffer, image.ptr<std::uint8_t>(0), width, height, width * 4);
     DeleteObject(bitmap);
     if (is_all_zero(image) && scope.scope_kind == capture_scope::kind::window) {
-        return mylib::result<cv::Mat>::failure(
-            mylib::error_code::io_error,
+        return dswy::result<cv::Mat>::failure(
+            dswy::error_code::io_error,
             "BitBlt 窗口抓图疑似硬件加速窗口黑屏（窗口 DC 取到全黑）");
     }
-    return mylib::result<cv::Mat>::success(std::move(image));
+    return dswy::result<cv::Mat>::success(std::move(image));
 }
 
 // 无参工厂的擦除类型：与 strategy_registry::register_strategy 写入的工厂一致。
 // TypeRegistry 以 shared_ptr<void> 存工厂，create_typed 取回后静态转型调用。
 using capture_factory =
-    std::function<mylib::result<cv::Mat>(const capture_scope&)>;
+    std::function<dswy::result<cv::Mat>(const capture_scope&)>;
 
 // 内置系统方案工厂：把具体抓取函数包成无参工厂供注册表分派。
-template <mylib::result<cv::Mat> (*Fn)(const capture_scope&)>
+template <dswy::result<cv::Mat> (*Fn)(const capture_scope&)>
 capture_factory make_builtin_factory() {
     return [](const capture_scope& scope) { return Fn(scope); };
 }
@@ -449,8 +449,8 @@ capture_factory make_builtin_factory() {
 // 独立构建下 rhi 三值工厂：恒 unsupported 软失败，键已注册可被覆盖。
 capture_factory make_unsupported_factory() {
     return [](const capture_scope&) {
-        return mylib::result<cv::Mat>::failure(
-            mylib::error_code::unsupported,
+        return dswy::result<cv::Mat>::failure(
+            dswy::error_code::unsupported,
             "dx12/opengl/vulkan 需联合构建 rhi_hook 后可用（独立 CV 截图库为软失败）");
     };
 }
@@ -485,16 +485,16 @@ bool ensure_registered() {
 
 // 经 TypeRegistry 按 scheme 键取出无参工厂并调用；内置方案与外部覆盖
 // （含联合构建下 rhi 三值）走同一条分派路径。
-mylib::result<cv::Mat> dispatch(capture_scheme scheme,
+dswy::result<cv::Mat> dispatch(capture_scheme scheme,
                                  const capture_scope& scope) {
     ensure_registered();
     auto& registry = runtime::registry::type_registry_index();
     auto factory = registry.create_typed<capture_factory>(registry_key(scheme));
     if (!factory.ok()) {
-        return mylib::result<cv::Mat>::failure(factory.error(), factory.message());
+        return dswy::result<cv::Mat>::failure(factory.error(), factory.message());
     }
     if (!(*factory.value())) {
-        return mylib::result<cv::Mat>::failure(mylib::error_code::internal_error,
+        return dswy::result<cv::Mat>::failure(dswy::error_code::internal_error,
                                                 "scheme 工厂为空");
     }
     return (*factory.value())(scope);
@@ -502,11 +502,11 @@ mylib::result<cv::Mat> dispatch(capture_scheme scheme,
 
 }  // namespace
 
-mylib::result<cv::Mat> grab_screenshot(const capture_request& request) {
+dswy::result<cv::Mat> grab_screenshot(const capture_request& request) {
     return dispatch(request.scheme, request.scope);
 }
 
-mylib::result<cv::Mat> grab_screenshot(capture_scheme scheme,
+dswy::result<cv::Mat> grab_screenshot(capture_scheme scheme,
                                         const capture_scope& scope) {
     return dispatch(scheme, scope);
 }
@@ -520,12 +520,12 @@ async_frame grab_screenshot_async(const capture_request& request) {
     return async_frame(std::make_shared<async_frame::token_type>(std::move(token)));
 }
 
-mylib::result<void> strategy_registry::register_strategy(
+dswy::result<void> strategy_registry::register_strategy(
     capture_scheme scheme,
-    std::function<mylib::result<cv::Mat>(const capture_scope&)> factory,
+    std::function<dswy::result<cv::Mat>(const capture_scope&)> factory,
     bool overwrite) {
     if (!factory) {
-        return mylib::result<void>::failure(mylib::error_code::invalid_argument,
+        return dswy::result<void>::failure(dswy::error_code::invalid_argument,
                                             "截图策略工厂为空");
     }
     ensure_registered();
@@ -534,7 +534,7 @@ mylib::result<void> strategy_registry::register_strategy(
         registry_key(scheme),
         [factory]() -> std::shared_ptr<void> {
             return std::make_shared<
-                std::function<mylib::result<cv::Mat>(const capture_scope&)>>(factory);
+                std::function<dswy::result<cv::Mat>(const capture_scope&)>>(factory);
         },
         overwrite);
 }
@@ -558,4 +558,4 @@ std::size_t strategy_registry::strategy_count() {
 
 }  // namespace CV::capture::screenshot
 
-#endif  // defined(_WIN32) && MYLIB_CV_HAS_OPENCV
+#endif  // defined(_WIN32) && DSWY_CV_HAS_OPENCV

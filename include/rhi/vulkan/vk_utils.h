@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 // ============================================================================
 // include/rhi/vulkan/vk_utils.h — Vulkan 后端通用工具层（T4）
 //
@@ -23,11 +28,11 @@
 // 手册：docs/开发手册/rhi/vulkan/vk_utils.md（C12 同批产出）
 // ============================================================================
 
-#if defined(MYLIB_RHI_HAS_VULKAN)
+#if defined(DSWY_RHI_HAS_VULKAN)
 
 #include "vk_backend.h"          // vk_features 表 + set_vk_features_cache（T4 填充）
 #include "../types.h"
-#include "../../debug/env.hpp"  // T3：统一 env 解析 mylib::debug::env_on
+#include "../../debug/env.hpp"  // T3：统一 env 解析 dswy::debug::env_on
 #include "../../message/print.hpp"
 
 #include <vulkan/vulkan.h>
@@ -53,6 +58,14 @@
 #include <windows.h>
 #endif
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace vulkan {
 
@@ -135,7 +148,7 @@ namespace vulkan {
         s.infos.store(0, std::memory_order_relaxed);
     }
 
-    // 环境变量读取统一走 include/debug/env.hpp 的 mylib::debug::env_on（T3）：
+    // 环境变量读取统一走 include/debug/env.hpp 的 dswy::debug::env_on（T3）：
     // 原始值读取用 env_on(name, out)，真值判定用 env_on(name)，不再各自实现。
 
     /// 环境变量写入（VK_LAYER_PATH 自动注入用）
@@ -148,12 +161,12 @@ namespace vulkan {
     }
 
     /// C15 validation 请求判定（优先级从高到低）：
-    ///   MYLIB_RHI_VK_VALIDATION=1|on|enable|true  → 强制开（Release 门禁通道）
-    ///   MYLIB_RHI_VK_VALIDATION=0|off|disable|false → 强制关（覆盖 debug 默认）
+    ///   DSWY_RHI_VK_VALIDATION=1|on|enable|true  → 强制开（Release 门禁通道）
+    ///   DSWY_RHI_VK_VALIDATION=0|off|disable|false → 强制关（覆盖 debug 默认）
     ///   未设置 → debug 构建（_DEBUG）默认开、Release 默认关
     inline bool vk_validation_requested() {
         std::string v;
-        if (mylib::debug::env_on("MYLIB_RHI_VK_VALIDATION", v)) {
+        if (dswy::debug::env_on(DSWY_RHI_VK_VALIDATION, v)) {
             for (auto& c : v) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
             if (v == "1" || v == "on" || v == "enable" || v == "true") return true;
             if (v == "0" || v == "off" || v == "disable" || v == "false") return false;
@@ -167,7 +180,7 @@ namespace vulkan {
 
     /// VK_LAYER_PATH 未设置时的自动注入（best-effort）：仅当「vulkan-1.dll 所在
     /// 目录」确实含 VkLayer_khronos_validation.json 时才注入——VK_LAYER_PATH 会
-    /// **替换** loader 默认搜索路径，指向无 manifest 的目录（如 System32 的
+    /// 替换 loader 默认搜索路径，指向无 manifest 的目录（如 System32 的
     /// 系统 loader）会反而破坏 registry/默认搜索，故必须先验证 manifest 存在。
     /// vcpkg 布局（layer JSON 与 loader 同放 bin/）在 loader 即 vcpkg loader 时
     /// 命中；系统 loader 场景（exe 按名加载到 System32\vulkan-1.dll）不注入，
@@ -183,8 +196,8 @@ namespace vulkan {
 
     inline void vk_ensure_layer_search_path() {
         std::string existing;
-        if (mylib::debug::env_on("VK_LAYER_PATH", existing) ||
-            mylib::debug::env_on("VK_ADD_LAYER_PATH", existing)) {
+        if (dswy::debug::env_on("VK_LAYER_PATH", existing) ||
+            dswy::debug::env_on("VK_ADD_LAYER_PATH", existing)) {
             return;  // 调用方已指定，不覆盖
         }
 #ifdef _WIN32
@@ -1122,4 +1135,4 @@ namespace vulkan {
 } // namespace vulkan
 } // namespace rhi
 
-#endif // MYLIB_RHI_HAS_VULKAN
+#endif // DSWY_RHI_HAS_VULKAN

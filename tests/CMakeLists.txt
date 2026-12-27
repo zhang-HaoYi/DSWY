@@ -215,6 +215,7 @@ add_subdirectory(ling_shu)
 add_subdirectory(core)
 add_subdirectory(id)
 add_subdirectory(file)
+add_subdirectory(audio)
 add_subdirectory(config)
 add_subdirectory(mylib)   # mylib 基础结果类型测试（tests/mylib/，聚合目标 test_mylib）
 add_subdirectory(misc)

@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file shader_loader.h
  * @brief RHI着色器加载器模块
@@ -18,6 +23,7 @@
 
 #include "device.h"
 #include "types.h"
+#include "../config.hpp"
 #include "shader_validator.h"
 #include "../file/file.hpp"
 #include "../file/path.hpp"
@@ -30,6 +36,14 @@
 #include <memory>
 #include <functional>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 
     namespace sf = std::filesystem;
@@ -157,7 +171,7 @@ namespace rhi {
      * 
      * 负责着色器文件的扫描、加载、编译、缓存和热重载
      */
-    class shader_loader {
+    class DSWY_API shader_loader {
     public:
         shader_loader(const shader_loader&) = delete;
         shader_loader& operator=(const shader_loader&) = delete;

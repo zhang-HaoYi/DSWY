@@ -27,7 +27,7 @@
 - 这是**迁移**，不是转发：本头必须删净原实体。若只加一句 `#include` 而保留原实体，
   同一 TU 会炸 10 条 C2011/C2084（`debug_level` 类型重定义、`should_log`/`set_debug_level`/
   `get_debug_level` 已有主体）—— R0 修复审查轮实测。
-- 本头**不做**整头 `#if RHI_DEBUG_ENABLE` 包裹：包裹的意义是「关闭态让类型/函数/字符串消失」，
+- 本头**不做**整头 `#if DSWY_RHI_DEBUG_ENABLE` 包裹：包裹的意义是「关闭态让类型/函数/字符串消失」，
   而本头已经没有可消失的东西；而且一旦包裹，宏层就会失去无条件的引入路径。
 
 ## 2. 引入方式与依赖
@@ -69,7 +69,7 @@
 
 | 名字 | 说明 |
 |---|---|
-| `RHI_DEBUG_ENABLE` | 主开关（缺省派生自 `MYLIB_DEBUG_PROFILE`） |
+| `DSWY_RHI_DEBUG_ENABLE` | 主开关（缺省派生自 `DSWY_DEBUG_PROFILE`） |
 | `rhi::debug::debug_level` / `current_debug_level` | 运行期级别 |
 | `rhi::debug::should_log` / `get_debug_level` / `set_debug_level` / `is_debug_enabled` | 级别查询与设置 |
 | `RHI_TRACE` / `RHI_DEBUG_LOG` / `RHI_DEBUG_WARN` / `RHI_DEBUG_INFO` / `RHI_DEBUG_VERBOSE` / `RHI_DEBUG_ERROR` | 懒求值追踪宏 |
@@ -79,12 +79,12 @@
 
 ## 5. 行为详解
 
-- 关闭态（`RHI_DEBUG_ENABLE=0`）：所有 `RHI_DEBUG_*` / `RHI_TRACE` 宏展开为 `((void)0)`，
+- 关闭态（`DSWY_RHI_DEBUG_ENABLE=0`）：所有 `RHI_DEBUG_*` / `RHI_TRACE` 宏展开为 `((void)0)`，
   实参（含字符串字面量与拼接）整段不进 obj；`set_debug_level` 只做赋值，**不产生**
   `[RHI_DEBUG] 调试级别设置为` 字符串。
 - 包含序规则（硬性）：任何写 `RHI_TRACE(...)` 的头**必须自己直接、无条件**包含
   `rhi_debug_config.h`，不能指望经过本头或任何重头间接带入。
-- 调用点纪律：`RHI_TRACE` 调用点**不写 `#if`**；重头类型/函数调用点**必须写 `#if RHI_DEBUG_ENABLE`**。
+- 调用点纪律：`RHI_TRACE` 调用点**不写 `#if`**；重头类型/函数调用点**必须写 `#if DSWY_RHI_DEBUG_ENABLE`**。
 
 | 项目 | 约定 |
 |---|---|

@@ -5,11 +5,11 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.35（权威值取 `cmake/Variables.cmake` 的 `DSWY_VERSION`，与 `include/version.hpp` 已统一）
-**更新日期**: 2026-12-26（最新 Unreleased 条目；版本未升号）
+**更新日期**: 2026-12-27（最新 Unreleased 条目；版本未升号）
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
-最新变更见 [CHANGELOG.md](CHANGELOG.md)（唯一详载源）；当前活跃方向、里程碑与挂账见 [CONTEXT.md](CONTEXT.md)。近期已完成：v3 训练器专项三（性能线 + 模型侧输出/验证线、混合精度与 DX12 工具链）、数据集标注工具与 DSWY 视频逐帧解码、runtime/device 显存与静态清单增强、灵枢 task 接口与 TUI、Robot Control 专项 bug 调优与 UI 反哺 RHI 化；2026-12-26 完成 AI/neural_network 专项：yolov8-pose 变体预设与 v3 pose 完整训练（含 pose 产物 ONNX 导出）、model 侧多色/关键点绘制与训练预览、输出目录统一登记（T1–T5 全部质量轮通过），详载 CHANGELOG 2026-12-26 条目；各专项详见 CHANGELOG 对应条目。
+最新变更见 [CHANGELOG.md](CHANGELOG.md)（唯一详载源）；当前活跃方向、里程碑与挂账见 [CONTEXT.md](CONTEXT.md)。近期已完成：v3 训练器专项三（性能线 + 模型侧输出/验证线、混合精度与 DX12 工具链）、数据集标注工具与 DSWY 视频逐帧解码、runtime/device 显存与静态清单增强、灵枢 task 接口与 TUI、Robot Control 专项 bug 调优与 UI 反哺 RHI 化；2026-12-26 完成 AI/neural_network 专项：yolov8-pose 变体预设与 v3 pose 完整训练（含 pose 产物 ONNX 导出）、model 侧多色/关键点绘制与训练预览、输出目录统一登记（T1–T5 全部质量轮通过），详载 CHANGELOG 2026-12-26 条目；2026-12-27 完成 DSWY 专项中间组件（rhi/CV/audio）迁移、调试变量统合、DSWY_API 补齐、测试与手册同步及独立审查，详载 CHANGELOG 2026-12-27 条目；各专项详见 CHANGELOG 对应条目。
 
 **开发规范（命名 / 文件编排 / 注释 / 测试 / examples 交付 / 开发手册）见 [STANDARDS.md](STANDARDS.md)——新增与变更代码必须遵守，历史存量按其 §0 渐进整改。**
 
@@ -192,6 +192,7 @@ cmake --preset x64-debug-manifest
 | `dswy_rhi_dx12` / `dswy_rhi_opengl` / `dswy_rhi_vulkan` | DX12 / OpenGL / Vulkan 后端（Vulkan 受 `DSWY_RHI_WITH_VULKAN` 门禁） | STATIC |
 | `dswy_rhi_hook` | RHI present 帧抓取钩子（不依赖 CV） | STATIC |
 | `dswy_engine` | 游戏引擎基建（坐标 / 上下文宿主 / 画布承接 / 主循环 / ECS / 模型层） | STATIC |
+| `dswy_audio` | 音频系统（类型 / 接口 / 注册中心与工厂、SDL2 后端；SDL2/SDL2_mixer 缺失时仅基础接口） | STATIC |
 | `dswy_UI` | 窗口 UI 伞状入口 | INTERFACE |
 | `dswy_ui_terminal` | 终端 UI | STATIC |
 | `dswy_ui_core` / `dswy_ui_rhi` / `dswy_ui_sdl2` | UI 控件体系与 RHI / SDL2 适配 | STATIC |
@@ -249,7 +250,7 @@ cmake --preset x64-debug-manifest
 | [AI/agent](include/AI/agent/) | 配置驱动、后端无关的 agent 基础：定义解析、能力策略、上下文装配、意图解析与日志节流 | STATIC | [docs](docs/开发手册/ai/agent/) |
 | [AI/inference](include/AI/inference/README.md) | AI 黑盒推理框架（`AI::inference`，`from()` 链式 API；实现并入 `dswy_ai_network`） | （含于 dswy_ai_network） | — |
 | [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
-| [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端、多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
+| [audio](include/audio/README.md) | 工厂模式音频系统：类型/接口/注册中心 + SDL2 后端（条件编入）、多轨道混音，支持 OGG/MP3/FLAC | STATIC（`dswy_audio`） | [docs](docs/开发手册/audio/) |
 
 ### 计算机视觉模块
 
@@ -349,10 +350,10 @@ if (result.ok()) {
 
 | 依赖 | 用途 | 模块 |
 |------|------|------|
-| SDL2 | 窗口管理、渲染 | UI/Window, rhi/sdl2 |
+| SDL2 | 窗口管理、渲染、音频子系统 | UI/Window, rhi/sdl2, audio |
 | SDL2_image | 图像加载 | UI/Window |
 | SDL2_ttf | 字体渲染 | UI/Window |
-| SDL2_mixer | 音频播放（OGG/MP3/FLAC） | audio |
+| SDL2_mixer | 音频播放（OGG/MP3/FLAC） | audio（缺失时 audio 告警降级为无 SDL2 后端） |
 
 ### AI 与视觉依赖
 
@@ -380,7 +381,7 @@ DSWY/
 ├── docs/                           # 项目文档
 │   ├── 开发手册/                   # 按模块组织的开发手册（engine 样式母本）
 │   │   ├── ai/                     # agent / client / network / neural_network / tool
-│   │   ├── build/ communication/ cv/ debug/ engine/ examples/ file/
+│   │   ├── audio/ build/ communication/ cv/ debug/ engine/ examples/ file/
 │   │   ├── message/ network/ parser/ rhi/ runtime/
 │   │   └── ui/                     # Terminal / Window
 │   └── compose/                    # 方案与报告（plans / specs / reports）
@@ -411,7 +412,7 @@ DSWY/
 │   │   ├── tool/                   # 工具定义与执行
 │   │   ├── tts/                    # 语音合成接口
 │   │   └── README.md
-│   ├── audio/                      # 音频系统（SDL2 后端、多轨道混音）
+│   ├── audio/                      # 音频系统（类型/接口/工厂 + SDL2 后端；手册 docs/开发手册/audio/）
 │   ├── communication/              # 进程间通信与外部工具集成（adb/docker/ffmpeg/git/llama/python/whisper）
 │   ├── config/                     # JSON 配置管理
 │   ├── CV/                         # 计算机视觉（camera/capture/concepts/algo/gpu/hash/interpolation/io/scaling）
@@ -438,13 +439,14 @@ DSWY/
 │   ├── stb_truetype.h
 │   └── version.hpp
 ├── res/                            # 资源文件与第三方二进制（bin/dataset/models 等）
-├── src/                            # 源文件实现（与 include 模块对应；另含 ai_network/ai_network_gpu/argparse/rhi_dx12/rhi_opengl/rhi_vulkan 与 UI/core、UI/rhi、UI/sdl2）
+├── src/                            # 源文件实现（与 include 模块对应；另含 ai_network/ai_network_gpu/argparse 与 UI/core、UI/rhi、UI/sdl2；RHI 后端收敛于 src/rhi/dx12、src/rhi/opengl、src/rhi/vulkan）
+│   ├── audio/                      # 音频实现（audio_types.cpp、audio_factory.cpp、sdl2/sdl2_audio.cpp）
 ├── tests/                          # 单元/集成测试（debug::test 框架，按模块分目录）
 │   ├── ai/                         # AI 测试（agent/demo/neural_network/tool 子目录，v3 新栈在其内）
 │   ├── communication/              # 通信模块测试（git/llama 子目录）
 │   ├── core/                       # 基础模块测试（config/argparse/id/file）
-│   ├── cv/                         # 计算机视觉测试（capture 子目录）
-│   ├── dataset_annotator/ debug/ engine/ ling_shu/ manual/ message/ misc/ mylib/
+│   ├── cv/                         # 计算机视觉测试（capture/、camera/ 子目录）
+│   ├── audio/ dataset_annotator/ debug/ engine/ ling_shu/ manual/ message/ misc/ mylib/
 │   ├── mycloud/ network/ parser/ rhi/（hook 子目录） runtime/ ui/
 │   ├── CMakeLists.txt              # 统一挂载与 CTest 注册（dswy_add_simple_test / 聚合目标）
 │   └── README.md
@@ -570,6 +572,7 @@ ctest -C Debug --test-dir build --output-on-failure
 | `test_network` | `tests/network/` 下全部产物（单测 `test_network_entry` 等） |
 | `test_parser` | `tests/parser/` 下全部产物（单测 `test_parser_entry` 等） |
 | `test_config` | `tests/config/` 下全部产物（唯一单测兼聚合目标） |
+| `test_audio` | `tests/audio/` 下全部产物（`test_audio_types`、`test_audio_factory`、`test_audio_sdl2`） |
 | `test_communication` | `tests/communication/` 下全部产物（含 git/llama 子目录） |
 
 测试可执行程序输出：Windows `build/tests/<Release|Debug>/<主分支>[/<子分支>]/<目标名>.exe`（STANDARDS §4.5）。
@@ -582,10 +585,11 @@ ctest -C Debug --test-dir build --output-on-failure
 | `tests/ai/neural_network/`（含 `v3/`、`probe/`） | 现行神经网络：算子/GPU/训练/推理/fp16/v3 新栈 | `test_trainer`、`test_yolov8_e2e`、`test_v3_*`、`bench_train_perf` |
 | `tests/ai/tool/` | 工具 | `test_ai_tool` |
 | `tests/ai/agent/` | 配置驱动 agent 基础（配置/能力/注册表/上下文/意图/日志） | `test_ai_agent`（6 个子目标） |
-| `tests/cv/`（含 `capture/`） | CV 各子模块与截图 | `test_cv_scaling`、`test_cv_orb`、`test_cv_screenshot` |
-| `tests/rhi/`（含 `hook/`） | RHI 核心、三后端、WebUI、钩子 | `test_rhi_dx12`、`test_rhi_vk_*`、`test_rhi_register_fallback`、`test_rhi_hook` |
+| `tests/cv/`（含 `capture/`、`camera/`） | CV 各子模块、截图、相机（聚合 `test_cv`） | `test_cv_scaling`、`test_cv_orb`、`test_cv_screenshot`、`test_cv_config` |
+| `tests/rhi/`（含 `hook/`） | RHI 核心、三后端、WebUI、钩子（输出 rhi/，hook 子分支输出 rhi/hook/） | `test_rhi_dx12`、`test_rhi_vk_*`、`test_rhi_register_fallback`、`test_rhi_hook`、`test_rhi_compat`、`test_rhi_backend_consistency` |
 | `tests/ui/` | 终端 UI、窗口 UI、声明式布局、Dock | `test_terminal_ui`、`test_window_ui`、`test_declarative_*`、`test_dock_system` |
 | `tests/engine/` | 坐标层、上下文宿主、画布承接、ECS、模型分发 | `test_coordinate`、`test_context_host`、`test_ecs`、`test_model_dispatcher` |
+| `tests/audio/` | 音频类型/规格、注册中心与工厂、SDL2 后端非设备行为 | `test_audio_types`、`test_audio_factory`、`test_audio_sdl2`、聚合 `test_audio` |
 | `tests/runtime/` | 线程池、内存池、设备能力、注册表 | `test_runtime`（聚合）、`test_thread_pool_lightweight`、`test_thread_pool_affinity`、`test_device`、`test_registry`、`bench_thread_pool` |
 | `tests/message/`、`tests/network/`、`tests/communication/`、`tests/parser/`、`tests/config/`、`tests/core/`、`tests/id/`、`tests/file/`、`tests/mylib/` | 各基础/通信模块 | `test_message`（聚合）、`test_message_basic`（单测）、`test_network`（聚合）、`test_communication`（聚合）、`test_parser`（聚合）、`test_config`、`test_id`、`test_file`、`test_mylib` |
 | `tests/ling_shu/` | 灵枢专项（含 fake llama server 夹具） | `test_lingshu_*` + 聚合 `test_ling_shu` |

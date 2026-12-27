@@ -2,7 +2,7 @@
 
 ## 模块概述
 
-DirectX 12 RHI（Render Hardware Interface）模块是 My_lib 渲染抽象层的 Windows 平台实现，封装了 Direct3D 12 API，提供跨平台的图形渲染接口。该模块实现了完整的 GPU 资源管理、管线状态管理、命令提交等功能。
+DirectX 12 RHI（Render Hardware Interface）模块是 DSWY 渲染抽象层的 Windows 平台实现，封装了 Direct3D 12 API，提供跨平台的图形渲染接口。该模块实现了完整的 GPU 资源管理、管线状态管理、命令提交等功能。
 
 ### 版本信息
 
@@ -31,7 +31,7 @@ DirectX 12 RHI（Render Hardware Interface）模块是 My_lib 渲染抽象层的
 
 ```
 directx12/
-├── dx12_backend.h          # 特性查询 + 内联注册入口 register_dx12_backend()（权威注册为 rhi::directx12::register_backend() 纯函数，实现随 src/rhi_dx12/dx12_backend_register.cpp；无静态自动注册实例）
+├── dx12_backend.h          # 特性查询 + 内联注册入口 register_dx12_backend()（权威注册为 rhi::directx12::register_backend() 纯函数，实现随 src/rhi/dx12/dx12_backend_register.cpp；无静态自动注册实例）
 ├── dx12_context.h          # 设备上下文与初始化
 ├── dx12_device.h           # 设备抽象与资源创建
 ├── dx12_command.h          # 命令缓冲区与命令池
@@ -485,7 +485,7 @@ int main() {
     // 即使不调用注册，backend_registry::instance() 首次使用时也会经
     // ensure_backends_registered() 防御性补齐本构建包含的全部后端。
     // 权威注册实现：rhi::directx12::register_backend()
-    // （src/rhi_dx12/dx12_backend_register.cpp），force_register() 为兼容转发。
+    // （src/rhi/dx12/dx12_backend_register.cpp），force_register() 为兼容转发。
 
     return 0;
 }

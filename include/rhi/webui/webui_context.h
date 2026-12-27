@@ -1,5 +1,11 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
+#include "../../config.hpp"
 #include "../context.h"
 #include "../device.h"
 #include "websocket_server.h"
@@ -7,18 +13,27 @@
 #include "web_rhi_bridge.h"
 #include "webui_resources.h"
 #include "../../message/print.hpp"
+#include <cstring>
 #include <thread>
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
 #include <queue>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace webui {
 
 class webui_device;
 
-class webui_context : public context {
+class DSWY_API webui_context : public context {
 public:
     webui_context();
     ~webui_context() override;
@@ -33,7 +48,7 @@ public:
     }
 
     bool is_valid() const override {
-        return initialized_ && http_server_ && http_server_->is_running();
+        return initialized_ && device_ != nullptr;
     }
 
     bool start_servers(uint16_t http_port = 8080, uint16_t websocket_port = 8081);
@@ -81,7 +96,7 @@ private:
     mutable std::mutex mutex_;
 };
 
-class webui_device : public device {
+class DSWY_API webui_device : public device {
 public:
     explicit webui_device(webui_context* context);
     ~webui_device() override;
@@ -119,15 +134,23 @@ public:
     std::unique_ptr<pipeline_layout> create_pipeline_layout() override;
 
     std::unique_ptr<graphics_pipeline> create_graphics_pipeline(
-        const std::unique_ptr<pipeline_layout>& layout,
-        const std::unique_ptr<render_pass>& render_pass
+        const graphics_pipeline_create_info& create_info,
+        shader* vertex_shader,
+        shader* fragment_shader,
+        pipeline_layout* layout,
+        render_pass* render_pass
     ) override;
 
     std::unique_ptr<compute_pipeline> create_compute_pipeline(
-        const std::unique_ptr<pipeline_layout>& layout
+        shader* compute_shader,
+        pipeline_layout* layout
     ) override;
 
     std::unique_ptr<command_pool> create_command_pool() override;
+
+    std::unique_ptr<descriptor_pool> create_descriptor_pool(
+        const descriptor_pool_create_info& create_info
+    ) override;
 
     std::unique_ptr<fence> create_fence(bool signaled = false) override;
     std::unique_ptr<semaphore> create_semaphore() override;
@@ -137,10 +160,12 @@ public:
         extents2d extents
     ) override;
 
-    std::unique_ptr<render_pass> create_render_pass() override;
+    std::unique_ptr<render_pass> create_render_pass(
+        const render_pass_create_info& create_info
+    ) override;
 
     std::unique_ptr<framebuffer> create_framebuffer(
-        const std::unique_ptr<render_pass>& render_pass,
+        render_pass* render_pass,
         extents2d extents
     ) override;
 
@@ -149,6 +174,16 @@ public:
     }
 
     bool supports_feature(const std::string& feature) const override;
+    device_info get_device_info() const override;
+    bool supports_texture_format(texture_format format) const override;
+
+    std::unique_ptr<buffer> create_staging_buffer(
+        size_t size,
+        buffer_type type = buffer_type::storage,
+        staging_direction direction = staging_direction::bidirectional
+    ) override;
+    bool upload_buffer_to_gpu(buffer* staging, const void* data, size_t size) override;
+    bool download_buffer_from_gpu(buffer* staging, void* out_data, size_t size) override;
 
     WebRHIBridge* get_bridge() {
         return bridge_;
@@ -442,8 +477,11 @@ inline std::unique_ptr<pipeline_layout> webui_device::create_pipeline_layout() {
 }
 
 inline std::unique_ptr<graphics_pipeline> webui_device::create_graphics_pipeline(
-    [[maybe_unused]] const std::unique_ptr<pipeline_layout>& layout,
-    [[maybe_unused]] const std::unique_ptr<render_pass>& render_pass
+    [[maybe_unused]] const graphics_pipeline_create_info& create_info,
+    [[maybe_unused]] shader* vertex_shader,
+    [[maybe_unused]] shader* fragment_shader,
+    [[maybe_unused]] pipeline_layout* layout,
+    [[maybe_unused]] render_pass* render_pass
 ) {
     if (!bridge_) {
         throw rhi_error("WebUI设备未初始化");
@@ -457,7 +495,8 @@ inline std::unique_ptr<graphics_pipeline> webui_device::create_graphics_pipeline
 }
 
 inline std::unique_ptr<compute_pipeline> webui_device::create_compute_pipeline(
-    [[maybe_unused]] const std::unique_ptr<pipeline_layout>& layout
+    [[maybe_unused]] shader* compute_shader,
+    [[maybe_unused]] pipeline_layout* layout
 ) {
     if (!bridge_) {
         throw rhi_error("WebUI设备未初始化");
@@ -489,15 +528,71 @@ inline std::unique_ptr<swapchain> webui_device::create_swapchain(
     return std::make_unique<webui_swapchain>(extents, bridge_);
 }
 
-inline std::unique_ptr<render_pass> webui_device::create_render_pass() {
+inline std::unique_ptr<render_pass> webui_device::create_render_pass(
+    [[maybe_unused]] const render_pass_create_info& create_info
+) {
     return std::make_unique<webui_render_pass>();
 }
 
 inline std::unique_ptr<framebuffer> webui_device::create_framebuffer(
-    [[maybe_unused]] const std::unique_ptr<render_pass>& render_pass,
+    [[maybe_unused]] render_pass* render_pass,
     extents2d extents
 ) {
     return std::make_unique<webui_framebuffer>(extents);
+}
+
+inline std::unique_ptr<descriptor_pool> webui_device::create_descriptor_pool(
+    [[maybe_unused]] const descriptor_pool_create_info& create_info
+) {
+    // webui 后端无描述符池概念：规范空桩，返回空句柄
+    return nullptr;
+}
+
+inline device_info webui_device::get_device_info() const {
+    device_info info;
+    info.backend = backend_type::webui;
+    info.device_name = "WebUI (WebGL2 bridge)";
+    return info;
+}
+
+inline bool webui_device::supports_texture_format(texture_format format) const {
+    switch (format) {
+        case texture_format::r8g8b8a8_unorm:
+        case texture_format::r8g8b8a8_srgb:
+        case texture_format::b8g8r8a8_unorm:
+        case texture_format::b8g8r8a8_srgb:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline std::unique_ptr<buffer> webui_device::create_staging_buffer(
+    size_t size,
+    buffer_type type,
+    [[maybe_unused]] staging_direction direction
+) {
+    if (!bridge_) return nullptr;
+    const uint32_t buffer_id = bridge_->generate_resource_id();
+    return std::make_unique<webui_buffer>(buffer_id, size, type, bridge_);
+}
+
+inline bool webui_device::upload_buffer_to_gpu(buffer* staging, const void* data, size_t size) {
+    if (!staging || !data) return false;
+    auto* buf = dynamic_cast<webui_buffer*>(staging);
+    if (!buf || size > buf->get_size()) return false;
+    void* mapped = buf->map();
+    if (!mapped) return false;
+    std::memcpy(mapped, data, size);
+    buf->unmap();
+    return true;
+}
+
+inline bool webui_device::download_buffer_from_gpu(buffer* staging, void* out_data, size_t size) {
+    if (!staging || !out_data) return false;
+    auto* buf = dynamic_cast<webui_buffer*>(staging);
+    if (!buf || size > buf->get_size()) return false;
+    return buf->readback_data(out_data, size, 0);
 }
 
 inline bool webui_device::supports_feature(const std::string& feature) const {

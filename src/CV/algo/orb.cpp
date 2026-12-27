@@ -113,18 +113,18 @@ std::vector<int> OrbDetector::grid_select(const std::vector<cv::KeyPoint>& kps) 
     return kept;
 }
 
-mylib::result<OrbResult, cv_error> OrbDetector::detect_and_compute(
+dswy::result<OrbResult, cv_error> OrbDetector::detect_and_compute(
     const cv::Mat& image,
     const cv::Mat& mask)
 {
     if (image.empty()) {
-        return mylib::result<OrbResult, cv_error>::failure(
+        return dswy::result<OrbResult, cv_error>::failure(
             cv_error::empty_input, "输入图像为空");
     }
 
     const cv_error err = prepare_gray(image);
     if (err != cv_error::success) {
-        return mylib::result<OrbResult, cv_error>::failure(err, "灰度预处理失败");
+        return dswy::result<OrbResult, cv_error>::failure(err, "灰度预处理失败");
     }
 
     OrbResult result;
@@ -167,21 +167,21 @@ mylib::result<OrbResult, cv_error> OrbDetector::detect_and_compute(
         print(MES::_log, "<CV_Orb> 检测到 " + std::to_string(result.detected_count) + " 个特征点");
     }
 
-    return mylib::result<OrbResult, cv_error>::success(std::move(result));
+    return dswy::result<OrbResult, cv_error>::success(std::move(result));
 }
 
-mylib::result<std::vector<cv::KeyPoint>, cv_error> OrbDetector::detect(
+dswy::result<std::vector<cv::KeyPoint>, cv_error> OrbDetector::detect(
     const cv::Mat& image,
     const cv::Mat& mask)
 {
     if (image.empty()) {
-        return mylib::result<std::vector<cv::KeyPoint>, cv_error>::failure(
+        return dswy::result<std::vector<cv::KeyPoint>, cv_error>::failure(
             cv_error::empty_input, "输入图像为空");
     }
 
     const cv_error err = prepare_gray(image);
     if (err != cv_error::success) {
-        return mylib::result<std::vector<cv::KeyPoint>, cv_error>::failure(err, "灰度预处理失败");
+        return dswy::result<std::vector<cv::KeyPoint>, cv_error>::failure(err, "灰度预处理失败");
     }
 
     std::vector<cv::KeyPoint> key_points;
@@ -205,12 +205,12 @@ mylib::result<std::vector<cv::KeyPoint>, cv_error> OrbDetector::detect(
         print(MES::_log, "<CV_Orb> 检测到 " + std::to_string(count) + " 个关键点");
     }
 
-    return mylib::result<std::vector<cv::KeyPoint>, cv_error>::success(std::move(key_points));
+    return dswy::result<std::vector<cv::KeyPoint>, cv_error>::success(std::move(key_points));
 }
 
 // ── 便捷自由函数 ──
 
-mylib::result<OrbResult, cv_error> orb_detect_and_compute(
+dswy::result<OrbResult, cv_error> orb_detect_and_compute(
     const cv::Mat& image,
     const OrbConfig& cfg,
     const cv::Mat& mask)
@@ -219,7 +219,7 @@ mylib::result<OrbResult, cv_error> orb_detect_and_compute(
     return detector.detect_and_compute(image, mask);
 }
 
-mylib::result<std::vector<cv::KeyPoint>, cv_error> orb_detect(
+dswy::result<std::vector<cv::KeyPoint>, cv_error> orb_detect(
     const cv::Mat& image,
     const OrbConfig& cfg,
     const cv::Mat& mask)
@@ -228,12 +228,12 @@ mylib::result<std::vector<cv::KeyPoint>, cv_error> orb_detect(
     return detector.detect(image, mask);
 }
 
-mylib::result<std::vector<cv::DMatch>, cv_error> orb_match(
+dswy::result<std::vector<cv::DMatch>, cv_error> orb_match(
     const cv::Mat& desc1,
     const cv::Mat& desc2)
 {
     if (desc1.empty() || desc2.empty()) {
-        return mylib::result<std::vector<cv::DMatch>, cv_error>::failure(
+        return dswy::result<std::vector<cv::DMatch>, cv_error>::failure(
             cv_error::empty_input, "描述子为空");
     }
 
@@ -246,16 +246,16 @@ mylib::result<std::vector<cv::DMatch>, cv_error> orb_match(
 
     print(MES::_log, "<CV_Orb> 匹配到 " + std::to_string(matches.size()) + " 个特征对");
 
-    return mylib::result<std::vector<cv::DMatch>, cv_error>::success(std::move(matches));
+    return dswy::result<std::vector<cv::DMatch>, cv_error>::success(std::move(matches));
 }
 
-mylib::result<std::vector<cv::DMatch>, cv_error> orb_match_good(
+dswy::result<std::vector<cv::DMatch>, cv_error> orb_match_good(
     const cv::Mat& desc1,
     const cv::Mat& desc2,
     float ratio_thresh)
 {
     if (desc1.empty() || desc2.empty()) {
-        return mylib::result<std::vector<cv::DMatch>, cv_error>::failure(
+        return dswy::result<std::vector<cv::DMatch>, cv_error>::failure(
             cv_error::empty_input, "描述子为空");
     }
 
@@ -276,21 +276,21 @@ mylib::result<std::vector<cv::DMatch>, cv_error> orb_match_good(
     print(MES::_log, "<CV_Orb> 良好匹配 " + std::to_string(good_matches.size()) +
           "/" + std::to_string(knn_matches.size()));
 
-    return mylib::result<std::vector<cv::DMatch>, cv_error>::success(std::move(good_matches));
+    return dswy::result<std::vector<cv::DMatch>, cv_error>::success(std::move(good_matches));
 }
 
-mylib::result<std::vector<cv::DMatch>, cv_error> orb_match_flann(
+dswy::result<std::vector<cv::DMatch>, cv_error> orb_match_flann(
     const cv::Mat& desc1,
     const cv::Mat& desc2,
     float ratio_thresh)
 {
     if (desc1.empty() || desc2.empty()) {
-        return mylib::result<std::vector<cv::DMatch>, cv_error>::failure(
+        return dswy::result<std::vector<cv::DMatch>, cv_error>::failure(
             cv_error::empty_input, "描述子为空");
     }
     // LSH 索引只支持 8 位二进制描述子（ORB 天然满足）
     if (desc1.type() != CV_8U || desc2.type() != CV_8U) {
-        return mylib::result<std::vector<cv::DMatch>, cv_error>::failure(
+        return dswy::result<std::vector<cv::DMatch>, cv_error>::failure(
             cv_error::invalid_param, "FLANN/LSH 匹配要求 CV_8U 描述子");
     }
 
@@ -316,7 +316,7 @@ mylib::result<std::vector<cv::DMatch>, cv_error> orb_match_flann(
     print(MES::_log, "<CV_Orb> FLANN 匹配 " + std::to_string(good_matches.size()) +
           "/" + std::to_string(knn_matches.size()));
 
-    return mylib::result<std::vector<cv::DMatch>, cv_error>::success(std::move(good_matches));
+    return dswy::result<std::vector<cv::DMatch>, cv_error>::success(std::move(good_matches));
 }
 
 } // namespace CV::algo

@@ -2,7 +2,7 @@
 // test_ui_rhi_batch_gl.cpp —— rhi_ui_renderer 离屏出图像素回归（Pillow 口径的
 // C++ 内版本：直接对 FBO 读回像素做定量断言）
 //
-// 覆盖缺陷 A 的**出图面**（不只是语义面）：同一个渲染器，先画一块大背景、
+// 覆盖缺陷 A 的出图面（不只是语义面）：同一个渲染器，先画一块大背景、
 // 再 push 一个小裁剪画内容、最后 pop 再画内容。断言：
 //   ① 背景整块都在（含落在小裁剪之外的那部分）—— 旧实现会被裁掉；
 //   ② 小裁剪确实生效（裁剪外的绘制不上墨）；
@@ -178,7 +178,7 @@ DEBUG_TEST_F(gl_fbo_fixture, cross_scissor_draw_not_clipped) {
     r.set_render_target(render_pass_.get(), fbo_.get());
     r.begin_frame();
 
-    // ① 大背景（240x160 @ 20,20），色 = 纯绿。它在 push_scissor **之前**记录。
+    // ① 大背景（240x160 @ 20,20），色 = 纯绿。它在 push_scissor 之前记录。
     const rect big(20, 20, 240, 160);
     r.draw_rect(big, color::from_hex(0x00FF00u));
 
@@ -186,12 +186,12 @@ DEBUG_TEST_F(gl_fbo_fixture, cross_scissor_draw_not_clipped) {
     const rect clip(60, 40, 100, 60);
     r.push_scissor(clip);
 
-    // ③ 关键触发点：在裁剪区内**切换纹理**。
+    // ③ 关键触发点：在裁剪区内切换纹理。
     //    渲染器按「纹理变化 ⇒ flush_batch」施冲刷；旧实现下这一冲刷会把 ① 里
     //    攒着的背景 quad 一并提交，而此刻 GL scissor 已是 clip ⇒ 背景被裁到 clip
     //    内、clip 之外保持未绘制（清屏色）—— 这正是属性树底部工具栏深色带的形态
     //    （工具栏条位于 content 裁剪区之外）。新实现在 push_scissor 时就已把背景
-    //    按**外层**裁剪冲刷掉，因此这里切换纹理时已无在途顶点可被误裁。
+    //    按外层裁剪冲刷掉，因此这里切换纹理时已无在途顶点可被误裁。
     auto tex = r.create_texture(2, 2, nullptr);
     DEBUG_EXPECT_TRUE(tex != nullptr);
     if (tex) {
@@ -212,7 +212,7 @@ DEBUG_TEST_F(gl_fbo_fixture, cross_scissor_draw_not_clipped) {
     rhi::opengl::gl_framebuffer::unbind();
 
     uint8_t c[3];
-    // 背景未被误裁：取背景范围内、但**在小裁剪区之外**的点（如 (30,30)）
+    // 背景未被误裁：取背景范围内、但在小裁剪区之外的点（如 (30,30)）
     pb.rgba(30, 30, c);
     std::cout << "[出图] 背景裁剪外点(30,30) = (" << int(c[0]) << "," << int(c[1])
               << "," << int(c[2]) << ")\n";
@@ -256,7 +256,7 @@ DEBUG_TEST_F(gl_fbo_fixture, cross_scissor_draw_not_clipped) {
 
 // ==============================================================================
 // 用例 2：圆角填充的像素覆盖率（缺陷 B 的出图面）
-// 断言按钮量级（93x26, r=6）的圆角矩形填充**中心与四边内侧都必须实心**，
+// 断言按钮量级（93x26, r=6）的圆角矩形填充中心与四边内侧都必须实心，
 // 且四角确实被切掉。旧实现下填充区 alpha=0（只剩贴边约 1px 的一圈）。
 // ==============================================================================
 DEBUG_TEST_F(gl_fbo_fixture, rounded_fill_pixels_solid) {

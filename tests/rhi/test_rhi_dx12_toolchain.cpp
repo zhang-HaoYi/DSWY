@@ -67,7 +67,7 @@ bool contains_ascii(const std::vector<uint8_t>& bytes, const char* text) {
 } // namespace
 
 DEBUG_TEST(rhi_toolchain, toolchain_agility_export_and_runtime) {
-#if defined(MYLIB_RHI_AGILITY_SDK)
+#if defined(DSWY_RHI_AGILITY_SDK)
     HMODULE self = GetModuleHandleW(nullptr);
     DEBUG_ASSERT_TRUE(self != nullptr);
 
@@ -112,7 +112,7 @@ DEBUG_TEST(rhi_toolchain, toolchain_agility_export_and_runtime) {
 }
 
 DEBUG_TEST(rhi_toolchain, toolchain_dxc_runtime_version) {
-#if defined(MYLIB_RHI_FP16_HAS_DXC) && defined(MYLIB_RHI_DXC_1_10)
+#if defined(DSWY_RHI_FP16_HAS_DXC) && defined(DSWY_RHI_DXC_1_10)
     auto& rt = rhi::dxc::load();
     DEBUG_ASSERT_TRUE(rt.create != nullptr);
     DEBUG_ASSERT_TRUE(rt.module != nullptr);
@@ -138,7 +138,7 @@ DEBUG_TEST(rhi_toolchain, toolchain_dxc_runtime_version) {
 }
 
 DEBUG_TEST(rhi_toolchain, toolchain_dxc_profiles_cs62_and_cs610_linalg) {
-#if defined(MYLIB_RHI_FP16_HAS_DXC) && defined(MYLIB_RHI_DXC_1_10)
+#if defined(DSWY_RHI_FP16_HAS_DXC) && defined(DSWY_RHI_DXC_1_10)
     // 既有路径：cs_6_2 + -enable-16bit-types（legacy 4 参入口）
     static const char* k_cs62 =
         "[numthreads(8, 1, 1)]\n"
@@ -189,7 +189,7 @@ DEBUG_TEST(rhi_toolchain, toolchain_dxc_profiles_cs62_and_cs610_linalg) {
 }
 
 DEBUG_TEST(rhi_toolchain, toolchain_probe_sm610_static) {
-#if defined(MYLIB_RHI_FP16_HAS_DXC) && defined(MYLIB_RHI_DXC_1_10)
+#if defined(DSWY_RHI_FP16_HAS_DXC) && defined(DSWY_RHI_DXC_1_10)
     rhi::g_dx12_sm610_linalg_avail_override.store(-1, std::memory_order_relaxed);
     const bool ok = rhi::probe_dx12_sm610_linalg();
     DEBUG_EXPECT_TRUE(ok);

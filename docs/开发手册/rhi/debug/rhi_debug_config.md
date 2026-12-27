@@ -1,7 +1,7 @@
 # rhi_debug_config
 
 > 模块文件：`include/rhi/debug/rhi_debug_config.h`（**宏层**，R1a 新增） / 无独立 `.cpp`
-> 职责：定义 `RHI_DEBUG_ENABLE`、`debug_level`、`should_log` 等实体与 `RHI_TRACE` / `RHI_DEBUG_*` 全部宏体。
+> 职责：定义 `DSWY_RHI_DEBUG_ENABLE`、`debug_level`、`should_log` 等实体与 `RHI_TRACE` / `RHI_DEBUG_*` 全部宏体。
 > 交叉链接：[rhi 分支总览](../README.md) · [本分支开关与旁路映射表](README.md) · [debug_macros](debug_macros.md) · 方案 `docs/compose/plans/2026-11-29-rhi-debug-layer-rework.md` §4 / §6 R1、`docs/compose/plans/2026-12-17-debug联合调试层与diag融合.md` §6 T2
 
 ## 目录
@@ -19,15 +19,15 @@
 
 rhi 调试层的头分两层（R0 修复审查轮实验裁定，方案 §4）：
 
-| 层 | 头 | 是否被整头 `#if RHI_DEBUG_ENABLE` 包裹 |
+| 层 | 头 | 是否被整头 `#if DSWY_RHI_DEBUG_ENABLE` 包裹 |
 |---|---|---|
 | **宏层（永远编译）** | `rhi_debug_config.h` | **不包裹** —— 它自己就是开关 |
 | 兼容壳 | `debug_macros.h`（只有一句 include） | 不包裹（无实体可消） |
 | **重头** | `profiler.h`、`statistics.h`、`frame_history.h`、`debug_device.h`、`debug_resource.h`、`debug_layer.h`、`resource_viewer.h`、`buffer_inspector.h`、`texture_preview.h`、`gpu_timer.h`、`metrics_timer.h` | **整头包裹**（R1b 落地） |
-| 例外 | `perf_timeline.h` | **不包裹**，由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约；被 `dx12_perf_timeline.h`、`dx12_backend_register.cpp`、`profile_layer.cpp` 真实包含，叠加包裹会在 `MYLIB_PERF_TIMELINE=1 && RHI_DEBUG_ENABLE=0` 时把其 `#if` 段打残成 C2039） |
+| 例外 | `perf_timeline.h` | **不包裹**，由自有开关 `DSWY_PERF_TIMELINE` 控制（T1 契约；被 `dx12_perf_timeline.h`、`dx12_backend_register.cpp`、`profile_layer.cpp` 真实包含，叠加包裹会在 `DSWY_PERF_TIMELINE=1 && DSWY_RHI_DEBUG_ENABLE=0` 时把其 `#if` 段打残成 C2039） |
 
 宏层允许四类依赖：标准库 + `../../message/print.hpp` + 中立头 `../../debug/debug_config.hpp` + 零依赖纯头 `../../debug/env.hpp`（T3 统一 env 解析，仅开启态包含）。
-**不含任何 `AI/` 头**（C1），`RHI_DEBUG_ENABLE` 也不由 AI 头派生。
+**不含任何 `AI/` 头**（C1），`DSWY_RHI_DEBUG_ENABLE` 也不由 AI 头派生。
 
 ## 2. 引入方式与依赖
 
@@ -37,34 +37,44 @@ rhi 调试层的头分两层（R0 修复审查轮实验裁定，方案 §4）：
 
 | 构型 | 拉入的 include |
 |---|---|
-| `RHI_DEBUG_ENABLE=0` | `../../debug/debug_config.hpp`（中立头，零依赖）+ 标准头 —— **不拉 `print.hpp`** |
-| `RHI_DEBUG_ENABLE=1` | 上者 + `<atomic>` `<chrono>` `<cstdint>` `<sstream>` `<string>` `<string_view>` + `../../debug/env.hpp` + `../../message/print.hpp`（T3 起多拉统一 env 纯头；R4 起多拉三个标准头：`<atomic>`/`<chrono>`/`<cstdint>`） |
+| `DSWY_RHI_DEBUG_ENABLE=0` | `../../debug/debug_config.hpp`（中立头，零依赖）+ 标准头 —— **不拉 `print.hpp`** |
+| `DSWY_RHI_DEBUG_ENABLE=1` | 上者 + `<atomic>` `<chrono>` `<cstdint>` `<sstream>` `<string>` `<string_view>` + `../../debug/env.hpp` + `../../message/print.hpp`（T3 起多拉统一 env 纯头；R4 起多拉三个标准头：`<atomic>`/`<chrono>`/`<cstdint>`） |
 
 ## 3. 缺省派生链
 
 ```
 cmake/Variables.cmake（T2 唯一入口）
-    MYLIB_DEBUG_LAYER=ON ⇒ 全局 -DMYLIB_V3_PROFILE=1
+    DSWY_DEBUG_LAYER=ON ⇒ 全局 -DDSWY_V3_PROFILE=1
 include/debug/debug_config.hpp      中立主开关（唯一定义点）
-    #ifndef MYLIB_V3_PROFILE
-    #  define MYLIB_V3_PROFILE   _DEBUG ? 1 : 0     ← 沿用 AI 旧名（缺省）
-    #define MYLIB_DEBUG_PROFILE  MYLIB_V3_PROFILE    ← 严格派生，无覆盖口
-include/rhi/debug/rhi_debug_config.h
-    #ifdef RHI_DEBUG_ENABLE
-    #  error "…禁止外部覆盖，请走 -DMYLIB_DEBUG_LAYER=ON…"   ← T2 封死
+    #ifndef DSWY_V3_PROFILE
+    #  define DSWY_V3_PROFILE   _DEBUG ? 1 : 0     ← 沿用 AI 旧名（缺省）
+    #define DSWY_DEBUG_PROFILE  DSWY_V3_PROFILE    ← 严格派生，无覆盖口
+include/debug/debug_config.hpp（统合登记 + 别名区）
+    #if defined(RHI_DEBUG_ENABLE)
+    #  error "RHI_DEBUG_ENABLE 禁止外部覆盖，请走 -DDSWY_DEBUG_LAYER=ON"   ← 旧名封口
     #endif
-    #define RHI_DEBUG_ENABLE  MYLIB_DEBUG_PROFILE    ← 无条件派生
+    #ifndef DSWY_RHI_DEBUG_ENABLE
+    #  ifdef MYLIB_RHI_DEBUG_ENABLE
+    #    define DSWY_RHI_DEBUG_ENABLE MYLIB_RHI_DEBUG_ENABLE
+    #  else
+    #    define DSWY_RHI_DEBUG_ENABLE DSWY_DEBUG_PROFILE      ← 派生
+    #  endif
+    #endif
+    ... #if DSWY_RHI_DEBUG_ENABLE != DSWY_DEBUG_PROFILE → #error ← 等值不变量
+include/rhi/debug/rhi_debug_config.h
+    只消费 DSWY_RHI_DEBUG_ENABLE；旧别名 RHI_DEBUG_ENABLE 由 debug_config.hpp 别名区映射
 ```
 
 - 改 `include/debug/debug_config.hpp` **一处**，AI 侧调试层与 rhi 调试层同时开/关；
-- **覆盖口已封死（T2，C2 联动不变量）**：原 `#ifndef RHI_DEBUG_ENABLE` 允许命令行
-  `-DRHI_DEBUG_ENABLE=0|1` 覆盖，会造成本宏与 `MYLIB_DEBUG_PROFILE` 取值分叉（ODR 混态）；
-  现在外部一旦定义本宏（命令行 -D 或上层头私带）即编译期 `#error`，报错文本提示改走
-  统一入口 `-DMYLIB_DEBUG_LAYER=ON`；`RHI_DEBUG_ENABLE == MYLIB_DEBUG_PROFILE ==
-  MYLIB_V3_PROFILE` 因此结构性成立；
+- **覆盖口（T2，C2 联动不变量）**：旧名 `RHI_DEBUG_ENABLE` 被外部定义（命令行 -D 或上层头私带）
+  仍直接编译期 `#error`，提示改走统一入口 `-DDSWY_DEBUG_LAYER=ON`；规范名
+  `DSWY_RHI_DEBUG_ENABLE` 可在命令行给出，但必须与 `DSWY_DEBUG_PROFILE` 同值且只接受 0/1，
+  否则在 `debug_config.hpp` 末尾触发 `#error`（例如 Release 且 debug_layer=OFF 时
+  `-DDSWY_RHI_DEBUG_ENABLE=0` 合法，`=1` 会因不等值报错）。因此
+  `DSWY_RHI_DEBUG_ENABLE == DSWY_DEBUG_PROFILE == DSWY_V3_PROFILE` 结构性成立；
 - 只接受 0/1，写错值是编译期 `#error`，不会静默当成「未定义」；
 - 两态取值：**Release 缺省 0 / Debug 缺省 1**（`_DEBUG` 由 /MDd、/MTd、/LDd 定义）；
-  Release 下要开态必须配置入口 `MYLIB_DEBUG_LAYER=ON`。
+  Release 下要开态必须配置入口 `DSWY_DEBUG_LAYER=ON`。
 
 ## 4. API 参考
 
@@ -75,7 +85,7 @@ include/rhi/debug/rhi_debug_config.h
 | `debug_level get_debug_level()` | 无 | `debug_level` | |
 | `bool is_debug_enabled()` | 无 | `bool` | 开启态恒 `true`、关闭态恒 `false` |
 | `void trace_write(MES::print_type, std::string_view, std::string_view)` | — | `void` | 仅开启态存在；一次分配落地 |
-| `debug_level debug_level_from_env()` | 无 | `debug_level` | 仅开启态；读 `MYLIB_DEBUG_LOG_LEVEL`，非法值回退 info |
+| `debug_level debug_level_from_env()` | 无 | `debug_level` | 仅开启态；读 `DSWY_DEBUG_LOG_LEVEL`，非法值回退 info |
 | `debug_level refresh_debug_level_from_env()` | 无 | `debug_level` | 仅开启态；重读 env 并刷新当前级别 |
 | `MES::print_type to_print_type(debug_level)` | level | `MES::print_type` | 仅开启态；RHI_TRACE 出口按级别选类型 |
 
@@ -92,7 +102,7 @@ include/rhi/debug/rhi_debug_config.h
 | `verbose` | `_inf` | 详细跟踪 |
 | `all` | `_log` | 中性映射，verbose 门已先放行 |
 
-`MYLIB_DEBUG_LOG_LEVEL` 在静态初始化期由 `debug_level_from_env()` 求值一次；运行期切换显式调用 `refresh_debug_level_from_env()`。解析走 [debug/env.md](../../debug/env.md) 的 `env_canonical`，真值表不另立一套。
+`DSWY_DEBUG_LOG_LEVEL` 在静态初始化期由 `debug_level_from_env()` 求值一次；运行期切换显式调用 `refresh_debug_level_from_env()`。解析走 [debug/env.md](../../debug/env.md) 的 `env_canonical`，真值表不另立一套。
 
 宏：`RHI_TRACE(level, expr)`、`RHI_DEBUG_LOG/WARN/INFO/VERBOSE/ERROR`、
 `RHI_DEBUG_API_CALL(api_name)`、`RHI_DEBUG_RESOURCE_CREATE/DESTROY`。
@@ -104,7 +114,7 @@ include/rhi/debug/rhi_debug_config.h
 
 ## 5. R4 计数/计时设施（仅启用态）
 
-R4（2026-12-02，方案 §6 R4）在**开启态专属块**（`#if RHI_DEBUG_ENABLE` 内）追加了
+R4（2026-12-02，方案 §6 R4）在**开启态专属块**（`#if DSWY_RHI_DEBUG_ENABLE` 内）追加了
 追踪输出的计数/计时设施；关闭态整段不存在，不产生任何类型/符号/字符串。
 
 | API | 返回 | 说明 |
@@ -116,7 +126,7 @@ R4（2026-12-02，方案 §6 R4）在**开启态专属块**（`#if RHI_DEBUG_ENA
   唯一 print 通道是 `trace_write`，其内部带 3 个 relaxed 原子增量
   （`trace_stats_aggregate`：`call_count` / `estimated_bytes` / `accumulated_ns`）——
   计它即等于计全部追踪输出；
-- **调用点纪律同样适用**：这组函数是开启态专属实体，调用点必须 `#if RHI_DEBUG_ENABLE`
+- **调用点纪律同样适用**：这组函数是开启态专属实体，调用点必须 `#if DSWY_RHI_DEBUG_ENABLE`
   门控（同重头形态），产品代码不得非门控直调；
 - **C9 口径**：计数器自身有开销（2 次时钟读取 + 3 次 relaxed 原子读改写/次调用），
   A/B 报告把「none/verbose 差值」与「计数器自身开销」单列，见
@@ -132,18 +142,18 @@ E0/E1 **两态都编不过**（C2065 `verbose`、C3861 `RHI_TRACE`）。
 
 **两类调用点纪律（实测，二者不可混）**：
 
-| 调用点种类 | 是否写 `#if RHI_DEBUG_ENABLE` |
+| 调用点种类 | 是否写 `#if DSWY_RHI_DEBUG_ENABLE` |
 |---|---|
 | `RHI_TRACE` / `RHI_DEBUG_*`（宏层） | **不写** —— 关闭态展开为 `((void)0)` |
 | 重头类型 / 函数（`render_statistics`、`statistics_collector`、`profiler`、`frame_history` …） | **必须写** —— 关闭态整头消失，不门控直接 C2039/C3861 |
 
 **重头包裹的形状**（照 `profile_layer.cpp:13` 与 R0 overlay）：`#pragma once` → 无条件
-`#include "rhi_debug_config.h"` → `#if RHI_DEBUG_ENABLE` → 把 `#include` 块与
+`#include "rhi_debug_config.h"` → `#if DSWY_RHI_DEBUG_ENABLE` → 把 `#include` 块与
 `namespace` 开闭**一起**包进去 → `#endif`。只包 namespace 内部会括号失衡（C1075）。
 
 ## 7. 关闭态零成本口径（C3）
 
-关闭态（`RHI_DEBUG_ENABLE=0`）必须做到：
+关闭态（`DSWY_RHI_DEBUG_ENABLE=0`）必须做到：
 
 1. **字符串层 = 0（无论门控与否）**：`[RHI_DEBUG]`、`调试级别设置为`、`[RHI_API]`、
    `[RHI_RESOURCE]`、各采样串在 obj 内 **0 命中**；
@@ -176,12 +186,14 @@ E0/E1 **两态都编不过**（C2065 `verbose`、C3861 `RHI_TRACE`）。
 两个原因：① C3 反证的前提（见 §6）；② 跨轮优雅降级 —— 重头引用它们，
 删掉会让两态报错集从 R0 基线 5 条涨到 22 条。
 
-**外部 `-DRHI_DEBUG_ENABLE=1`（或 `=0`）会怎样？**  
-编译期 `#error`，这是 T2 刻意封死的覆盖口（原 `#ifndef` 允许覆盖，会造成
-与 `MYLIB_DEBUG_PROFILE` 的取值分叉）。开态请走统一入口 `-DMYLIB_DEBUG_LAYER=ON`
-（`cmake/Variables.cmake`），全部旁路开关见[统一映射表](README.md)。
+**外部 `-DDSWY_RHI_DEBUG_ENABLE=1`（或 `=0`）会怎样？**
+- 旧名 `-DRHI_DEBUG_ENABLE=...`：始终编译期 `#error`（T2 封死的旧覆盖口）。
+- 规范名 `-DDSWY_RHI_DEBUG_ENABLE=0|1`：与 `DSWY_DEBUG_PROFILE` 同值且为 0/1 时允许
+  （例如 Release 且 debug_layer=OFF 时 `=0` 与派生值一致，不报错）；不等值或非 0/1 时
+  编译期 `#error`。推荐仍走统一入口 `-DDSWY_DEBUG_LAYER=ON`
+  （`cmake/Variables.cmake`），全部旁路开关见[统一映射表](README.md)。
 
-**`MYLIB_DEBUG_LOG_LEVEL` 怎么生效？**  
+**`DSWY_DEBUG_LOG_LEVEL` 怎么生效？**  
 仅开启态消费：进程启动读一次 none/error/warning/info/verbose/all，非法值回退 info；运行期用 `refresh_debug_level_from_env()` 重读。关闭态无输出路径，不解析该 env。
 
 **为什么关闭态不拉 `print.hpp`？**  
@@ -189,9 +201,9 @@ E0/E1 **两态都编不过**（C2065 `verbose`、C3861 `RHI_TRACE`）。
 而 R3 要把本头加进 6+ 个 `dx12_*.h`。关闭态没有任何 print 调用路径 ⇒ 整段关掉，
 关闭构型的包含图零变化。
 
-**与 `MYLIB_PERF_TIMELINE` 什么关系？**  
-无关且并存：本头管 `RHI_DEBUG_ENABLE`（rhi 调试层），`perf_timeline.h` 管自己的
-`MYLIB_PERF_TIMELINE`（GPU 时间轴），互不派生、互不包裹。
+**与 `DSWY_PERF_TIMELINE` 什么关系？**  
+无关且并存：本头管 `DSWY_RHI_DEBUG_ENABLE`（rhi 调试层），`DSWY_PERF_TIMELINE`（GPU 时间轴）
+统合登记在 `include/debug/debug_config.hpp`，`perf_timeline.h` 只消费不自行派生；两者互不包裹。
 
 ## 待确认清单
 

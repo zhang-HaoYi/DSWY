@@ -8,7 +8,7 @@
 
 #include "rhi/hook/rhi_hook.h"
 
-#if RHI_HOOK_ENABLE
+#if DSWY_RHI_HOOK_ENABLE
 
 #include "rhi/hook/rhi_hook_types.h"
 #include "rhi/hook/dx12_present_hook.h"
@@ -45,7 +45,7 @@ namespace hook {
                 hook_fn = make_dx12_hook();
                 break;
 #endif
-#if defined(MYLIB_RHI_HAS_OPENGL)
+#if defined(DSWY_RHI_HAS_OPENGL)
             case backend_type::opengl:
                 hook_fn = make_gl_hook();
                 break;
@@ -65,4 +65,4 @@ namespace hook {
 } // namespace hook
 } // namespace rhi
 
-#endif // RHI_HOOK_ENABLE
+#endif // DSWY_RHI_HOOK_ENABLE

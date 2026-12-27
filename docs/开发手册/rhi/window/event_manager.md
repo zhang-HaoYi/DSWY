@@ -54,7 +54,7 @@
 
 - `src/rhi/event_manager.cpp`
 
-链接目标：`mylib_rhi`。
+链接目标：`dswy_rhi`。
 
 ## 3. 类型定义
 

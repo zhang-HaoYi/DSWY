@@ -11,6 +11,7 @@
 #include <UI/Window/scene.h>
 
 #include "annotation.h"
+#include "assist_apply.h"
 
 #include <functional>
 #include <map>
@@ -121,6 +122,12 @@ public:
     void toggle_point_role(int box_idx, int pt_idx);  // 归属：附属 ⇄ 普通
     bool box_has_point(int box_idx) const;
     anno::box_kind box_kind_at(int box_idx) const;
+
+    // 模型辅助标注结果合并（自带撤销快照 + 变更通知）：
+    // 与人工框 IoU >= threshold 调整人工框坐标并保留其标签，否则新增模型框
+    anno::assist_apply_stats apply_assist_boxes(
+        const std::vector<anno::assist_box>& boxes,
+        double iou_threshold = anno::kAssistMergeIou);
 
 private:
     // 事件入口（canvas 回调）

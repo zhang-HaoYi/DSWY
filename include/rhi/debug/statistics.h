@@ -1,20 +1,25 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 // ============================================================================
-// Whole-head #if RHI_DEBUG_ENABLE wrap (R1b, plan section 6 R1 "C3 landing".)
-// Closed state (RHI_DEBUG_ENABLE == 0): this header contributes NO type, NO
+// Whole-head #if DSWY_RHI_DEBUG_ENABLE wrap (R1b, plan section 6 R1 "C3 landing".)
+// Closed state (DSWY_RHI_DEBUG_ENABLE == 0): this header contributes NO type, NO
 // function and NO string -- the only shape that satisfies C3 zero-cost-when-off
 // (R0 measured: sprinkling #if over individual print sites still left 669
 // rhi::debug symbols in the closed-state obj).
 // rhi_debug_config.h (macro layer) is included unconditionally BEFORE the #if:
-// it is the single definition point of RHI_DEBUG_ENABLE, and every header that
+// it is the single definition point of DSWY_RHI_DEBUG_ENABLE, and every header that
 // writes RHI_TRACE must include it directly anyway (inclusion-order rule).
 // Shape per plan section 6 R1 "C3 landing" (whole-head wrap overlay): #pragma once -> switch
 // -> #if wrapping both the #include block and the namespace open/close. Wrapping
 // only the inside of the namespaces unbalances the braces (C1075).
 #include "rhi_debug_config.h"
 
-#if RHI_DEBUG_ENABLE // whole-head wrap: closed state => this header is empty
+#if DSWY_RHI_DEBUG_ENABLE // whole-head wrap: closed state => this header is empty
 
 /**
  * @file statistics.h
@@ -32,6 +37,14 @@
 #include <sstream>
 #include <fstream>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace debug {
 
@@ -418,4 +431,4 @@ inline void reset_render_stats() {
 } // namespace debug
 } // namespace rhi
 
-#endif // RHI_DEBUG_ENABLE -- whole-head wrap end
+#endif // DSWY_RHI_DEBUG_ENABLE -- whole-head wrap end

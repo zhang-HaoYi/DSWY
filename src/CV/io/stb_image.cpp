@@ -22,13 +22,13 @@
 
 namespace CV::io {
 
-mylib::result<cv::Mat, cv_error> load_image(
+dswy::result<cv::Mat, cv_error> load_image(
     const std::filesystem::path& path, int desired_channels)
 {
     // stb_image 使用 UTF-8 路径；Windows 下用 stbi_convert_wchar_to_utf8 或直接 narrow
     std::string path_str = path.string();
     if (path_str.empty()) {
-        return mylib::result<cv::Mat, cv_error>::failure(
+        return dswy::result<cv::Mat, cv_error>::failure(
             cv_error::invalid_param, "路径为空");
     }
 
@@ -40,7 +40,7 @@ mylib::result<cv::Mat, cv_error> load_image(
     unsigned char* data = stbi_load(path_str.c_str(), &w, &h, &channels, desired_channels);
     if (!data) {
         std::string err = stbi_failure_reason() ? stbi_failure_reason() : "未知错误";
-        return mylib::result<cv::Mat, cv_error>::failure(
+        return dswy::result<cv::Mat, cv_error>::failure(
             cv_error::io_failure, "加载图片失败: " + path_str + " (" + err + ")");
     }
 
@@ -64,20 +64,20 @@ mylib::result<cv::Mat, cv_error> load_image(
         cv::cvtColor(result, result, cv::COLOR_RGBA2BGRA);
     }
 
-    return mylib::result<cv::Mat, cv_error>::success(std::move(result));
+    return dswy::result<cv::Mat, cv_error>::success(std::move(result));
 }
 
-mylib::result<bool, cv_error> save_image(
+dswy::result<bool, cv_error> save_image(
     const cv::Mat& image, const std::filesystem::path& path)
 {
     // 输入校验：空 Mat 直接拒绝
     if (image.empty()) {
-        return mylib::result<bool, cv_error>::failure(
+        return dswy::result<bool, cv_error>::failure(
             cv_error::empty_input, "保存图片失败: 输入 Mat 为空");
     }
     // 仅支持 3/4 通道（BGR/BGRA）
     if (image.channels() != 3 && image.channels() != 4) {
-        return mylib::result<bool, cv_error>::failure(
+        return dswy::result<bool, cv_error>::failure(
             cv_error::invalid_param,
             "保存图片失败: 仅支持 3/4 通道, 实际通道数 " + std::to_string(image.channels()));
     }
@@ -88,14 +88,14 @@ mylib::result<bool, cv_error> save_image(
         return static_cast<char>(std::tolower(c));
     });
     if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".bmp") {
-        return mylib::result<bool, cv_error>::failure(
+        return dswy::result<bool, cv_error>::failure(
             cv_error::invalid_param,
             "保存图片失败: 不支持的格式 \"" + ext + "\"（仅支持 png/jpg/jpeg/bmp）");
     }
 
     std::string path_str = path.string();
     if (path_str.empty()) {
-        return mylib::result<bool, cv_error>::failure(
+        return dswy::result<bool, cv_error>::failure(
             cv_error::invalid_param, "保存图片失败: 路径为空");
     }
 
@@ -105,7 +105,7 @@ mylib::result<bool, cv_error> save_image(
         std::error_code ec;
         std::filesystem::create_directories(parent, ec);
         if (ec) {
-            return mylib::result<bool, cv_error>::failure(
+            return dswy::result<bool, cv_error>::failure(
                 cv_error::io_failure,
                 "保存图片失败: 创建目录 " + parent.string() + " 失败 (" + ec.message() + ")");
         }
@@ -145,10 +145,10 @@ mylib::result<bool, cv_error> save_image(
     }
 
     if (!ok) {
-        return mylib::result<bool, cv_error>::failure(
+        return dswy::result<bool, cv_error>::failure(
             cv_error::io_failure, "保存图片失败: " + path_str);
     }
-    return mylib::result<bool, cv_error>::success(true);
+    return dswy::result<bool, cv_error>::success(true);
 }
 
 } // namespace CV::io

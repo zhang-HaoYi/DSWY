@@ -1,12 +1,27 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 #include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
 #include <optional>
 #include <stdexcept>
+#include "../config.hpp"
+#include "../debug/debug_config.hpp"
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 
     class texture;
@@ -578,30 +593,27 @@ namespace rhi {
 
     // ===== T1：fence wait 埋点的编译期关闭通道（零开销）=====
     //
-    // 现状（N3 + R5 + T5-R0）是**无条件**埋点：每个 wait 一次 relaxed 原子加、
+    // 现状（N3 + R5 + T5-R0）是无条件埋点：每个 wait 一次 relaxed 原子加、
     // 每个 wait 区间一次 steady_clock 取时、每次提交一次线程局部 kind 写。
-    // 本块给出一条编译期通道：MYLIB_PERF_FENCE_STATS = 0 ⇒ 全部埋点**调用点**
+    // 本块给出一条编译期通道：DSWY_PERF_FENCE_STATS = 0 时全部埋点调用点
     // 整段被 #if 剔除（不留分支、不留计数、不留符号），getter / reset 仍然保留
     // 并恒返回 0，从而不破坏既有引用与链接。
     //
-    // 为什么缺省是 1（而不是跟着 MYLIB_PERF_PROFILE 走）：
-    // 本设施的读数已被**生产侧**与**既有测试**消费，默认关掉会直接改行为/红测试：
+    // 为什么缺省是 1（而不是跟着 DSWY_PERF_PROFILE 走）：
+    // 本设施的读数已被生产侧与既有测试消费，默认关掉会直接改行为/红测试：
     //   · src/AI/neural_network/compute/gpu_path_telemetry.cpp（fence_wait_* 快照）
     //   · src/AI/neural_network/training/dag_trainer.cpp（逐轮打印）
     //   · tests: test_fp16_perf_ab（DEBUG_EXPECT_GT(fence_total,0)）、
     //     test_v2_dx12_parallel（断言 batch_tail 次数上下界）、
     //     test_epoch_event_cost / test_vram_pool_baseline /
     //     test_gpu_cpu_benchmark(_dx12)（读数并打印）
-    // 故缺省保持既有口径；缺省值已在 cmake/Variables.cmake 统一登记（口径唯一，
-    // 旁路开关映射表见 docs/开发手册/rhi/debug/README.md），要拿「零开销关闭态」
-    // 构建时配置期传 -DMYLIB_PERF_FENCE_STATS=0（非缺省值才全局下发）。
-    // 定义 MYLIB_PERF_PROFILE 时同样为 1（profile 本身就要这些读数）。
-#ifndef MYLIB_PERF_FENCE_STATS
-    #define MYLIB_PERF_FENCE_STATS 1
-#endif
+    // 故缺省保持既有口径；缺省值已在 include/debug/debug_config.hpp 统合登记（口径唯一，
+    // 旁路开关映射表见 docs/开发手册/rhi/debug/README.md），要拿零开销关闭态构建时
+    // 配置期传 -DDSWY_PERF_FENCE_STATS=0（非缺省值才全局下发）。
+    // 定义 DSWY_PERF_PROFILE 时同样为 1（profile 本身就要这些读数）。
 
     // 编译期常量形态（供调用方写 static_assert / if constexpr，避免 #if 满天飞）
-    inline constexpr bool rhi_perf_fence_stats_enabled = (MYLIB_PERF_FENCE_STATS != 0);
+    inline constexpr bool rhi_perf_fence_stats_enabled = (DSWY_PERF_FENCE_STATS != 0);
 
     // N3：fence wait 观测（进程级；DX12 wait_for_queue / GL submit_and_wait 埋点）
     // 纯计数、不改控制流；reset 供 benchmark 在两段测量间清零。
@@ -618,13 +630,13 @@ namespace rhi {
     };
 
     // 记一次 fence wait（用当前线程的 kind）
-    void note_fence_wait();
+    DSWY_API void note_fence_wait();
     // 记一次 fence wait（显式 kind，不改线程当前 kind）
-    void note_fence_wait(fence_wait_kind kind);
+    DSWY_API void note_fence_wait(fence_wait_kind kind);
 
     // 线程局部当前 kind（默认 other）
-    void set_current_fence_wait_kind(fence_wait_kind kind);
-    fence_wait_kind current_fence_wait_kind();
+    DSWY_API void set_current_fence_wait_kind(fence_wait_kind kind);
+    DSWY_API fence_wait_kind current_fence_wait_kind();
 
     // RAII：在作用域内把当前线程的 fence wait kind 设为 kind，析构还原
     class fence_wait_kind_guard {
@@ -641,23 +653,23 @@ namespace rhi {
     };
 
     // 总计（≡ 各分项之和）
-    uint64_t fence_wait_count();
+    DSWY_API uint64_t fence_wait_count();
     // 分项
-    uint64_t fence_wait_count(fence_wait_kind kind);
-    void reset_fence_wait_count();
+    DSWY_API uint64_t fence_wait_count(fence_wait_kind kind);
+    DSWY_API void reset_fence_wait_count();
 
     // ── T5-R0：在既有次数记账旁增加耗时累计（纯观测）──
     // µs 精度原子累加（分桶与次数共用既有 fence_wait_kind；逐次截断到 ms 会丢
     // 亚毫秒×数千次的量级，故内部存 µs、读接口同时提供 us/ms）。
     // 次数口径零改动：只在 note_fence_wait（次数）之后由 fence_wait_elapsed 追加。
     // reset_fence_wait_count() 与计数一并复位（同一测量段语义，见实现处注释）。
-    void add_fence_wait_us(fence_wait_kind kind, uint64_t us);
+    DSWY_API void add_fence_wait_us(fence_wait_kind kind, uint64_t us);
     // 耗时·总计 / 分项（µs）
-    uint64_t fence_wait_us();
-    uint64_t fence_wait_us(fence_wait_kind kind);
+    DSWY_API uint64_t fence_wait_us();
+    DSWY_API uint64_t fence_wait_us(fence_wait_kind kind);
     // 耗时·总计 / 分项（ms = µs/1000 截断；分项之和 ≈ 总计，仅差截断余量）
-    uint64_t fence_wait_ms();
-    uint64_t fence_wait_ms(fence_wait_kind kind);
+    DSWY_API uint64_t fence_wait_ms();
+    DSWY_API uint64_t fence_wait_ms(fence_wait_kind kind);
 
     // ── T2-A B4：执行线程轮询 / 投递方等待观测（纯观测，不改控制流）──
     // 与既有 fence_wait 次数/墙钟分桶并列，新增三组读数：
@@ -665,28 +677,28 @@ namespace rhi {
     //                                        轮询时线程当前 kind，通常 other）
     //   fence_poster_wait_us             —— 投递方在 wait_fence 上的墙钟（kind 取等待
     //                                        时调用方 guard，通常 batch_tail）
-    // 既有 fence_wait_count / fence_wait_us 的次数与语义零改动；MYLIB_PERF_FENCE_STATS=0
+    // 既有 fence_wait_count / fence_wait_us 的次数与语义零改动；DSWY_PERF_FENCE_STATS=0
     // 时这些 getter 恒返回 0（关闭态恒 0），reset_fence_wait_count 一并清零。
-    void add_fence_poll_sample(uint64_t us);
-    uint64_t fence_poll_count();
-    uint64_t fence_poll_us();
-    uint64_t fence_poll_ms();
-    void add_fence_poster_wait_us(fence_wait_kind kind, uint64_t us);
-    uint64_t fence_poster_wait_us();
-    uint64_t fence_poster_wait_us(fence_wait_kind kind);
-    uint64_t fence_poster_wait_ms();
-    uint64_t fence_poster_wait_ms(fence_wait_kind kind);
+    DSWY_API void add_fence_poll_sample(uint64_t us);
+    DSWY_API uint64_t fence_poll_count();
+    DSWY_API uint64_t fence_poll_us();
+    DSWY_API uint64_t fence_poll_ms();
+    DSWY_API void add_fence_poster_wait_us(fence_wait_kind kind, uint64_t us);
+    DSWY_API uint64_t fence_poster_wait_us();
+    DSWY_API uint64_t fence_poster_wait_us(fence_wait_kind kind);
+    DSWY_API uint64_t fence_poster_wait_ms();
+    DSWY_API uint64_t fence_poster_wait_ms(fence_wait_kind kind);
 
     // T5-R0：fence 等待耗时累计 RAII —— 紧随 note_fence_wait()（次数）构造，
     // 析构时把本作用域墙钟按「构造时线程当前 kind」入 µs 桶（guard 内构造保证
     // kind 与同一次 note 一致；纯观测，不改控制流/次数）。
     //
-    // T1：MYLIB_PERF_FENCE_STATS=0 时本类退化为**空类**（不取时、不入桶）——
+    // T1：DSWY_PERF_FENCE_STATS=0 时本类退化为空类（不取时、不入桶）——
     // 调用点源码不变（仍可构造 fence_wait_elapsed waited;），但编译器优化后
     // 不留 steady_clock 调用、不留原子加、不留成员。（不做成宏是因为调用点
     // 很多，宏化会逼着改 6 处调用点源码，收益为零。）
     class fence_wait_elapsed {
-#if MYLIB_PERF_FENCE_STATS
+#if DSWY_PERF_FENCE_STATS
     public:
         fence_wait_elapsed()
             : kind_(current_fence_wait_kind()),
@@ -712,7 +724,7 @@ namespace rhi {
 
     // ── T1：埋点调用点的编译期门（源级 #if，供后端实现头统一使用）──
     // 用法（DX12/GL 的 wait 路径）：
-    //     #if MYLIB_PERF_FENCE_STATS
+    //     #if DSWY_PERF_FENCE_STATS
     //         note_fence_wait();
     //         fence_wait_elapsed waited;
     //     #endif

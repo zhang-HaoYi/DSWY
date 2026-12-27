@@ -1,7 +1,13 @@
 # ==============================================================================
 # RHI 渲染后端 / WebUI 测试
-# 可执行程序统一输出至 build/tests/<构建类型>/rhi
+# 可执行程序统一输出至 build/tests/<构建类型>/rhi（子分支 hook 输出至 rhi/hook）
+# 三段结构：CMake 变量声明区 -> 变量别名向后兼容区 -> 正文要求合规区
 # ==============================================================================
+
+# ------------------------------------------------------------------------------
+# CMake 变量声明区（DSWY_* 规范名统一入口）
+# ------------------------------------------------------------------------------
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/DSWYDebugConfig.cmake")
 
 # ------------------------------------------------------------------------------
 # 统一输出至 build/tests/<构建类型>/rhi
@@ -9,7 +15,7 @@
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/rhi")
 
 # 子目录测试源（tests/rhi/hook/）相对 CMAKE_CURRENT_SOURCE_DIR 解析：
-# mylib_add_executable 的 SOURCES 是相对路径，显式给出 hook/ 前缀即可。
+# dswy_add_executable 的 SOURCES 是相对路径，显式给出 hook/ 前缀即可。
 
 # ------------------------------------------------------------------------------
 # 聚合构建目标 test_rhi 的目标收集列表（STANDARDS §4.6）
@@ -26,15 +32,15 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/rhi")
 # 新增目标必须同步追加到本列表，否则聚合目标漏构建（见文件末尾 R2 接入点）。
 set(_RHI_ALL_TEST_TARGETS)
 
-mylib_add_simple_test(test_resource_manager rhi)
-mylib_add_simple_test(test_webui_types      rhi)
-mylib_add_simple_test(test_webui_buffer     rhi)
-mylib_add_simple_test(test_webui_texture    rhi)
-mylib_add_simple_test(test_webui_device     rhi)
-mylib_add_simple_test(test_http_server      rhi)
-mylib_add_simple_test(test_websocket_server rhi)
-mylib_add_simple_test(test_command_queue    rhi)
-mylib_add_simple_test(test_command_bridge   rhi)
+dswy_add_simple_test(test_resource_manager rhi debug_test)
+dswy_add_simple_test(test_webui_types      rhi debug_test)
+dswy_add_simple_test(test_webui_buffer     rhi debug_test)
+dswy_add_simple_test(test_webui_texture    rhi debug_test)
+dswy_add_simple_test(test_webui_device     rhi debug_test)
+dswy_add_simple_test(test_http_server      rhi debug_test)
+dswy_add_simple_test(test_websocket_server rhi debug_test)
+dswy_add_simple_test(test_command_queue    rhi debug_test)
+dswy_add_simple_test(test_command_bridge   rhi debug_test)
 list(APPEND _RHI_ALL_TEST_TARGETS
     test_resource_manager test_webui_types test_webui_buffer test_webui_texture
     test_webui_device test_http_server test_websocket_server
@@ -42,12 +48,12 @@ list(APPEND _RHI_ALL_TEST_TARGETS
 
 # RHI DirectX12 后端（Windows 专用）
 if(WIN32)
-    mylib_add_simple_test(test_rhi_dx12 rhi_dx12 debug_test)
+    dswy_add_simple_test(test_rhi_dx12 rhi_dx12 debug_test)
     list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_dx12)
 
     # T16：Agility SDK 1.621 / DXC 1.10 / SM 6.10 静态准备（导出 + 运行时版本 +
     # profile 参数化 + cs_6_10 dx/linalg 静态编译 + 选择层独立能力轴；无驱动门）
-    mylib_add_simple_test(test_rhi_dx12_toolchain rhi_dx12 debug_test)
+    dswy_add_simple_test(test_rhi_dx12_toolchain rhi_dx12 debug_test)
     list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_dx12_toolchain)
 endif()
 
@@ -62,20 +68,20 @@ endif()
 if(WIN32 AND TARGET dswy_rhi_dx12)
     list(APPEND _RHI_FALLBACK_DEPS rhi_dx12)
 endif()
-# T3 Vulkan 目标门禁（依赖/开关发现）：目标仅在 MYLIB_RHI_WITH_VULKAN=ON 且
-# find_package(Vulkan) 成功时存在（与 MYLIB_RHI_HAS_VULKAN 宏同源同值），
+# T3 Vulkan 目标门禁（依赖/开关发现）：目标仅在 DSWY_RHI_WITH_VULKAN=ON 且
+# find_package(Vulkan) 成功时存在（与 DSWY_RHI_HAS_VULKAN 宏同源同值），
 # 门禁用 TARGET 存在性即等价于"依赖 + 开关"发现，无需重复 find_package。
 if(TARGET dswy_rhi_vulkan)
     list(APPEND _RHI_FALLBACK_DEPS rhi_vulkan)
 endif()
 list(LENGTH _RHI_FALLBACK_DEPS _RHI_FALLBACK_LEN)
 if(_RHI_FALLBACK_LEN GREATER 2)  # 至少链接到一个后端才有测试意义
-    mylib_add_simple_test(test_rhi_register_fallback ${_RHI_FALLBACK_DEPS})
+    dswy_add_simple_test(test_rhi_register_fallback ${_RHI_FALLBACK_DEPS})
 
     # T10.2（C9 修复）：设备选择回退矩阵（假后端模拟 dx12 不可用 / vk 已注册但
     # initialize 失败 / gl 可用 / 显式排除 vk）；用例名 fallback_no_vk_throw。
     # 与上面同一链接要求（触达 backend_registry::instance() ⇒ 链全部已构建后端）。
-    mylib_add_simple_test(test_rhi_fallback_matrix ${_RHI_FALLBACK_DEPS})
+    dswy_add_simple_test(test_rhi_fallback_matrix ${_RHI_FALLBACK_DEPS})
     list(APPEND _RHI_ALL_TEST_TARGETS
         test_rhi_register_fallback test_rhi_fallback_matrix)
 endif()
@@ -83,7 +89,7 @@ endif()
 # T10.2（G8）：设备能力查询 API 单元测试（DX12 真机；无 DX12 环境运行期
 # SKIP exit 77 + 打印原因，经 CTest SKIP_RETURN_CODE=77 记为 skip 而非失败）。
 if(WIN32 AND TARGET dswy_rhi_dx12)
-    mylib_add_simple_test(test_device_caps rhi rhi_dx12 debug_test)
+    dswy_add_simple_test(test_device_caps rhi rhi_dx12 debug_test)
     set_tests_properties(test_device_caps PROPERTIES SKIP_RETURN_CODE 77)
     list(APPEND _RHI_ALL_TEST_TARGETS test_device_caps)
 endif()
@@ -93,7 +99,7 @@ endif()
 # ------------------------------------------------------------------------------
 # - 链接 Vulkan::Vulkan：测试直接消费 <vulkan/vulkan.h> 头与 loader 符号
 #   （dswy_rhi_vulkan 对 Vulkan 是 PRIVATE/LINK_ONLY，不向消费者传播 include）
-# - ENVIRONMENT MYLIB_RHI_VK_VALIDATION=1：C15 门禁——Release 构建也强制开
+# - ENVIRONMENT DSWY_RHI_VK_VALIDATION=1：C15 门禁——Release 构建也强制开
 #   validation（debug 构建本就默认开）；layer 发现由 vk_ensure_layer_search_path
 #   按 vulkan-1.dll 同目录注入 VK_LAYER_PATH
 # - 仍需加入文件末尾的 _RHI_ALL_TEST_TARGETS 补链 foreach（触达
@@ -115,20 +121,19 @@ if(TARGET dswy_rhi_vulkan)
         test_rhi_vk_device_info
     )
     foreach(_vk ${_RHI_VK_TESTS})
-        mylib_add_simple_test(${_vk} rhi_vulkan debug_test message)
+        dswy_add_simple_test(${_vk} rhi_vulkan debug_test message)
         if(TARGET Vulkan::Vulkan)
             target_link_libraries(${_vk} PRIVATE Vulkan::Vulkan)
         elseif(TARGET Vulkan::Loader)
             target_link_libraries(${_vk} PRIVATE Vulkan::Loader)
         endif()
-        # C15：MYLIB_RHI_VK_VALIDATION=1 —— Release 也强制开 validation
+        # C15：DSWY_RHI_VK_VALIDATION=1 —— Release 也强制开 validation
         # （debug 构建本就默认开）；VK_LAYER_PATH —— layer 发现（见上）
         set_tests_properties(${_vk} PROPERTIES
-            ENVIRONMENT "MYLIB_RHI_VK_VALIDATION=1;VK_LAYER_PATH=${_RHI_VK_LAYER_PATH}")
+            ENVIRONMENT "DSWY_RHI_VK_VALIDATION=1;VK_LAYER_PATH=${_RHI_VK_LAYER_PATH}")
         list(APPEND _RHI_ALL_TEST_TARGETS ${_vk})
     endforeach()
     unset(_RHI_VK_TESTS)
-    unset(_RHI_VK_LAYER_PATH)
     unset(_vk)
     unset(_vk_prefix)
 endif()
@@ -142,14 +147,14 @@ endif()
 #                         dswy_ui_rhi 与 OpenGL/GLEW；无 GL 上下文时真空跑 PASS
 #                         并打印自描述汇总行（口径同 test_gl_bind_state）。
 # ------------------------------------------------------------------------------
-mylib_add_simple_test(test_ui_rhi_batch ui_rhi ui_core debug_test message)
+dswy_add_simple_test(test_ui_rhi_batch ui_rhi ui_core debug_test message)
 list(APPEND _RHI_ALL_TEST_TARGETS test_ui_rhi_batch)
 if(TARGET OpenGL::GL)
     target_link_libraries(test_ui_rhi_batch PRIVATE OpenGL::GL)
 endif()
 
 if(TARGET dswy_ui_rhi AND OpenGL_FOUND AND GLEW_FOUND)
-    mylib_add_executable(
+    dswy_add_executable(
         NAME test_ui_rhi_batch_gl
         SOURCES test_ui_rhi_batch_gl.cpp
         DEPENDS ui_rhi ui_core debug_test message
@@ -170,7 +175,7 @@ endif()
 
 # T4 反哺：RHI 抽象缺口跨后端验收（float/vec4 uniform、动态状态/拓扑、
 # uniform location 与编译日志、sampler 绑定、附件化 framebuffer）
-mylib_add_executable(
+dswy_add_executable(
     NAME test_rhi_graphics_state
     SOURCES test_rhi_graphics_state.cpp
     DEPENDS rhi ui_rhi ui_core debug_test message
@@ -193,37 +198,37 @@ if(OpenGL_FOUND AND glfw3_FOUND)
     # GL 绑定状态镜像 ↔ GL 实际状态 一致性探针（P5）
     # 需要真实 GL 上下文（gl_context 的 GLFW 隐藏窗口分支）：USE_GLFW 是
     # dswy_rhi_opengl 的 PRIVATE 定义，不传递给消费者 ⇒ 本目标须自行定义。
-    mylib_add_simple_test(test_gl_bind_state rhi_opengl debug_test)
+    dswy_add_simple_test(test_gl_bind_state rhi_opengl debug_test)
     target_compile_definitions(test_gl_bind_state PRIVATE USE_GLFW)
 
     # P6-B R1：GL 原生 half 扩展矩阵 + DX12 DXC 可用性探针（无参秒级；GL 65542
     # 按 G-2 口径真空跑 SKIP 绿——同 test_gl_bind_state 的 GLFW 隐藏窗口夹具）
-    mylib_add_simple_test(test_rhi_fp16_ext_probe rhi_opengl debug_test)
+    dswy_add_simple_test(test_rhi_fp16_ext_probe rhi_opengl debug_test)
     target_compile_definitions(test_rhi_fp16_ext_probe PRIVATE USE_GLFW)
 
     # GL 缓冲池溢出模式状态机单测（纯逻辑，无需 GL 上下文；回归 2026-11-01
     # 显存假告警：采样失败不得借 85/80 滞回自激振荡）
-    mylib_add_simple_test(test_gl_buffer_pool_overflow rhi_opengl debug_test)
+    dswy_add_simple_test(test_gl_buffer_pool_overflow rhi_opengl debug_test)
 
     # T1：device_info 的共享内存（LDS）上限字段探针——钉住 GL 后端确实查询并上报
     # GL_MAX_COMPUTE_SHARED_MEMORY_SIZE（0x8262），真值独立重查、不取自被测方。
     # 需真实 GL 上下文（同 test_gl_bind_state 的 GLFW 隐藏窗口夹具）。
-    mylib_add_simple_test(test_gl_device_lds rhi_opengl debug_test)
+    dswy_add_simple_test(test_gl_device_lds rhi_opengl debug_test)
     target_compile_definitions(test_gl_device_lds PRIVATE USE_GLFW)
 
     # T2：RHI 整数纹理格式（r32_uint / r32g32_uint）探针——钉住三后端映射表齐备、
     # 整数格式强制 GL_NEAREST（线性过滤在整数格式上行为未定义）、非整数格式不受影响。
     # 需真实 GL 上下文（同 test_gl_bind_state 的 GLFW 隐藏窗口夹具）。
-    mylib_add_simple_test(test_rhi_int_format rhi_opengl debug_test)
+    dswy_add_simple_test(test_rhi_int_format rhi_opengl debug_test)
     target_compile_definitions(test_rhi_int_format PRIVATE USE_GLFW)
 
     # GL 唯一执行线程（提交执行器）：原地投递 / 跨线程投递 / 设备级创建 /
     # 执行权交接 / 无执行线程拒绝 五用例；需真实 GL 上下文（同上夹具）
-    mylib_add_simple_test(test_gl_submit_executor rhi_opengl debug_test)
+    dswy_add_simple_test(test_gl_submit_executor rhi_opengl debug_test)
     target_compile_definitions(test_gl_submit_executor PRIVATE USE_GLFW)
 
     # T5 修复轮：GL 命令缓冲段末 scissor/深度状态归还与 view_renderer uniform 回归
-    mylib_add_simple_test(test_gl_frame_state rhi_opengl debug_test)
+    dswy_add_simple_test(test_gl_frame_state rhi_opengl debug_test)
     target_compile_definitions(test_gl_frame_state PRIVATE USE_GLFW)
 
     list(APPEND _RHI_ALL_TEST_TARGETS
@@ -238,7 +243,7 @@ endif()
 
 # DX12 显存缓冲池单元测试（Windows + DX12 目标可用时）
 if(WIN32 AND TARGET dswy_rhi_dx12)
-    mylib_add_executable(
+    dswy_add_executable(
         NAME test_dx12_buffer_pool
         SOURCES test_dx12_buffer_pool.cpp
         DEPENDS rhi rhi_dx12 debug_test message
@@ -249,7 +254,7 @@ endif()
 
 # DX12 三硬件队列重叠专项测试（L2-A：DIRECT/COMPUTE/COPY 队列 + 独立 fence + 衔接）
 if(WIN32 AND TARGET dswy_rhi_dx12)
-    mylib_add_executable(
+    dswy_add_executable(
         NAME test_command_queue_triple
         SOURCES test_command_queue_triple.cpp
         DEPENDS rhi rhi_dx12 debug_test message
@@ -261,7 +266,7 @@ endif()
 # DX12 COPY vs DIRECT 上传/读回最小隔离实验（定位 DEVICE_REMOVED 根因，手工运行用）
 # 无 add_test，但它是本目录的构建目标（main 内有 verify() 真校验），故纳入聚合列表。
 if(WIN32 AND TARGET dswy_rhi_dx12)
-    mylib_add_executable(
+    dswy_add_executable(
         NAME test_copy_isolate
         SOURCES test_copy_isolate.cpp
         DEPENDS rhi rhi_dx12 debug_test message
@@ -276,7 +281,7 @@ set(_DEFERRED_SUBMIT_DEPS rhi debug_test message)
 if(OpenGL_FOUND AND glfw3_FOUND AND TARGET dswy_rhi_opengl)
     list(APPEND _DEFERRED_SUBMIT_DEPS rhi_opengl)
 endif()
-mylib_add_executable(
+dswy_add_executable(
     NAME test_rhi_deferred_submit
     SOURCES test_rhi_deferred_submit.cpp
     DEPENDS ${_DEFERRED_SUBMIT_DEPS}
@@ -293,7 +298,7 @@ list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_deferred_submit)
 # 门禁：纯 rhi + debug_test，不需要任何真实后端（用例用假 context 验证包装转发）。
 # 两态兜底：Debug 构型 RHI_DEBUG_ENABLE=1（用例走启用态分支），Release=0
 # （走关闭态分支），两态都必须编过 —— 见 tests/rhi/test_rhi_debug_layer.cpp。
-mylib_add_simple_test(test_rhi_debug_layer rhi debug_test)
+dswy_add_simple_test(test_rhi_debug_layer rhi debug_test)
 list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_debug_layer)
 
 # ------------------------------------------------------------------------------
@@ -302,20 +307,83 @@ list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_debug_layer)
 # 门禁：rhi_hook + debug_test，不需要真实 GPU（用例用假 context 覆盖默认透明、
 # 换槽、backend_type 映射、软失败与 runtime 缓冲所有权）。
 # 两态兜底：Debug 构型 RHI_HOOK_ENABLE=1（钩子 API 存在），Release=0（整头为空）；
-# 本测试两态都编得过、都跑。子目录源不能用 mylib_add_simple_test（它按当前目录
-# 找 <target>.cpp），故显式 mylib_add_executable + add_test，并追加到聚合列表。
-mylib_add_executable(
+# 本测试两态都编得过、都跑。子目录源不能用 dswy_add_simple_test（它按当前目录
+# 找 <target>.cpp），故显式 dswy_add_executable + add_test，并追加到聚合列表。
+dswy_add_executable(
     NAME test_rhi_hook
     SOURCES hook/test_rhi_hook.cpp
     DEPENDS rhi_hook rhi debug_test runtime runtime_memory
 )
 add_test(NAME test_rhi_hook COMMAND test_rhi_hook)
+# 子分支输出路径：build/tests/<构建类型>/rhi/hook（与源码目录 tests/rhi/hook 镜像）
+dswy_set_output_directory(test_rhi_hook KIND test MODULE rhi/hook)
 list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_hook)
+
+# ------------------------------------------------------------------------------
+# 变量别名兼容与调试宏默认值测试（新增库行为验收）
+# ------------------------------------------------------------------------------
+dswy_add_simple_test(test_rhi_compat rhi debug_test)
+list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_compat)
+
+# 旧键 MYLIB_PERF_TIMELINE 优先级 + perf_timeline.h 先于 debug_config.hpp 的包含顺序验收
+# （两个目标分别以旧键 =1 / =0 编译，断言 DSWY_PERF_TIMELINE 跟随旧键且无重复定义）
+dswy_add_executable(
+    NAME test_rhi_compat_perf_legacy_on
+    SOURCES test_rhi_compat_perf_legacy.cpp
+    DEPENDS rhi debug_test
+)
+target_compile_definitions(test_rhi_compat_perf_legacy_on PRIVATE
+    MYLIB_PERF_TIMELINE=1 RHI_COMPAT_EXPECT_PERF_TIMELINE=1)
+add_test(NAME test_rhi_compat_perf_legacy_on COMMAND test_rhi_compat_perf_legacy_on)
+list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_compat_perf_legacy_on)
+
+dswy_add_executable(
+    NAME test_rhi_compat_perf_legacy_off
+    SOURCES test_rhi_compat_perf_legacy.cpp
+    DEPENDS rhi debug_test
+)
+target_compile_definitions(test_rhi_compat_perf_legacy_off PRIVATE
+    MYLIB_PERF_TIMELINE=0 RHI_COMPAT_EXPECT_PERF_TIMELINE=0)
+add_test(NAME test_rhi_compat_perf_legacy_off COMMAND test_rhi_compat_perf_legacy_off)
+list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_compat_perf_legacy_off)
+
+# ------------------------------------------------------------------------------
+# 跨后端抽象一致性测试（同一测试体仅初始化配置的 backend 字段不同）
+# 本构建预期已构建后端 = DSWY_RHI_HAS_OPENGL / DSWY_RHI_HAS_DX12 / DSWY_RHI_HAS_VULKAN；
+# 预期后端必须全部注册并真实初始化跑通（无 SKIP 退出码）。
+# WebUI 仅为保留枚举、当前未接入注册面，不在此注册永久 SKIP 用例。
+# ------------------------------------------------------------------------------
+dswy_add_executable(
+    NAME test_rhi_backend_consistency
+    SOURCES test_rhi_backend_consistency.cpp
+    DEPENDS rhi debug_test message
+)
+# GL 上下文隐藏窗口分支：USE_GLFW 为 dswy_rhi_opengl 的 PRIVATE 定义，不向消费者传播
+target_compile_definitions(test_rhi_backend_consistency PRIVATE USE_GLFW)
+add_test(NAME test_rhi_backend_consistency_auto COMMAND test_rhi_backend_consistency)
+if(WIN32 AND TARGET dswy_rhi_dx12)
+    add_test(NAME test_rhi_backend_consistency_dx12 COMMAND test_rhi_backend_consistency --backend=directx12)
+    endif()
+if(TARGET dswy_rhi_opengl)
+    add_test(NAME test_rhi_backend_consistency_opengl COMMAND test_rhi_backend_consistency --backend=opengl)
+    endif()
+if(TARGET dswy_rhi_vulkan)
+    add_test(NAME test_rhi_backend_consistency_vulkan COMMAND test_rhi_backend_consistency --backend=vulkan)
+    endif()
+list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_backend_consistency)
+if(TARGET dswy_rhi_vulkan)
+    # 与 Vulkan 专项测试同一环境：Debug 构型默认请求 validation，需注入 layer 搜索路径
+    foreach(_cons test_rhi_backend_consistency_auto test_rhi_backend_consistency_vulkan)
+        set_tests_properties(${_cons} PROPERTIES
+            ENVIRONMENT "DSWY_RHI_VK_VALIDATION=1;VK_LAYER_PATH=${_RHI_VK_LAYER_PATH}")
+    endforeach()
+    unset(_cons)
+endif()
 
 # ------------------------------------------------------------------------------
 # 符号面补链（RHI 显式注册改造，2026-10；T3 增 Vulkan 后端）
 # ------------------------------------------------------------------------------
-# 全局存在性宏（MYLIB_RHI_HAS_OPENGL / MYLIB_RHI_HAS_DX12 / MYLIB_RHI_HAS_VULKAN，
+# 全局存在性宏（DSWY_RHI_HAS_OPENGL / DSWY_RHI_HAS_DX12 / DSWY_RHI_HAS_VULKAN，
 # 顶层 CMake 定义）下，
 # 凡触达 backend_registry::instance() / context_factory::create 的 TU 会引用
 # 「本构建全部已构建后端」的 register_backend 符号——符号声明在头、实现随后端库、

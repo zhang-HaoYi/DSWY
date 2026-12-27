@@ -54,7 +54,7 @@ gpu_backend_decl.h
 | `<chrono>` 被包含但本头未使用 | 成员与接口签名里没有 `std::chrono` 类型；实现文件用到 `steady_clock`。属冗余包含，不影响正确性 |
 | 未包含 `message/print.hpp` | 本头的 inline 方法（第 92-125 行）不含日志调用，无需该头。header-only 分支（`gpu_backend.h`）的内联方法要 `print`，那边显式包含了 |
 
-链接：本头不产生符号，实现由 `mylib_CV` 提供。
+链接：本头不产生符号，实现由 `dswy_CV` 提供。
 
 <a id="3"></a>
 ## 3. 类型定义
@@ -309,7 +309,7 @@ D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
 
 | 项 | 说明 |
 |---|---|
-| `CV_FRAME_GPU_COMPILATION` 宏 | 由 `src/CV/gpu/gpu_backend.cpp` 第 15 行定义，是库模式与 header-only 模式的唯一开关。外部使用者不应自行定义；若在别处定义，`gpu_backend.h` 会退化成仅声明头，且必须能链接到 `mylib_CV` |
+| `CV_FRAME_GPU_COMPILATION` 宏 | 由 `src/CV/gpu/gpu_backend.cpp` 第 15 行定义，是库模式与 header-only 模式的唯一开关。外部使用者不应自行定义；若在别处定义，`gpu_backend.h` 会退化成仅声明头，且必须能链接到 `dswy_CV` |
 | header-only 分支（`gpu_backend.h` 的 `#else`） | 保留自 `CV_frame` 时代的单头形态。类布局缺 6 个 dispatcher、纹理缓存与 DX12 成员，也没有 `generate_interpolated_frames` 等接口。新代码不应使用 |
 
 <a id="7"></a>

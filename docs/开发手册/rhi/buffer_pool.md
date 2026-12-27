@@ -47,7 +47,7 @@
 
 > **T10.2（G3）去 AI 依赖**：本头**不再** include / 引用 `AI/network/gpu/gpu_backend.h`（`gpu_tensor`）。池只按 `rhi::buffer_handle` 收发缓冲，AI 网络层（`gpu_tensor` / `gpu_buffer`）在自己的调用点做句柄适配（如 `gpu_backend.cpp` 的 `buf.buffer = std::move(handle.buffer)`）。
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 

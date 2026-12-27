@@ -1,93 +1,70 @@
-#include <cassert>
-#include <iostream>
-#include <vector>
-#include <nlohmann/json.hpp>
+// ==============================================================================
+// test_command_queue.cpp
+// WebUI 命令队列单元测试（debug::test 框架）
+// ==============================================================================
+#include "debug/test.hpp"
 #include "rhi/webui/bridge/command_queue.h"
 
-void test_queue_push() {
+#include <nlohmann/json.hpp>
+#include <cstdint>
+#include <vector>
+
+DEBUG_TEST(webui_command_queue, push) {
     rhi::webui::command_queue q;
-    
-    nlohmann::json cmd1 = {{"command", "drawArrays"}, {"count", 3}};
+    const nlohmann::json cmd1 = {{"command", "drawArrays"}, {"count", 3}};
     q.push(cmd1, 1);
-    assert(q.size() == 1);
-    
-    nlohmann::json cmd2 = {{"command", "drawElements"}, {"count", 6}};
+    DEBUG_EXPECT_EQ(q.size(), static_cast<size_t>(1));
+    const nlohmann::json cmd2 = {{"command", "drawElements"}, {"count", 6}};
     q.push(cmd2, 2);
-    assert(q.size() == 2);
-    
-    std::cout << "test_queue_push PASSED" << std::endl;
+    DEBUG_EXPECT_EQ(q.size(), static_cast<size_t>(2));
 }
 
-void test_queue_flush() {
+DEBUG_TEST(webui_command_queue, flush) {
     rhi::webui::command_queue q;
-    
     q.push({{"command", "drawArrays"}}, 1);
     q.push({{"command", "drawElements"}}, 2);
     q.push({{"command", "clear"}}, 3);
-    
-    auto cmds = q.flush();
-    assert(cmds.size() == 3);
-    assert(q.empty());
-    
-    assert(cmds[0].request_id == 1);
-    assert(cmds[1].request_id == 2);
-    assert(cmds[2].request_id == 3);
-    
-    std::cout << "test_queue_flush PASSED" << std::endl;
+    const auto cmds = q.flush();
+    DEBUG_EXPECT_EQ(cmds.size(), static_cast<size_t>(3));
+    DEBUG_EXPECT_TRUE(q.empty());
+    DEBUG_EXPECT_EQ(cmds[0].request_id, 1u);
+    DEBUG_EXPECT_EQ(cmds[1].request_id, 2u);
+    DEBUG_EXPECT_EQ(cmds[2].request_id, 3u);
 }
 
-void test_queue_clear() {
+DEBUG_TEST(webui_command_queue, clear) {
     rhi::webui::command_queue q;
-    
     q.push({{"command", "drawArrays"}}, 1);
     q.push({{"command", "drawElements"}}, 2);
-    assert(q.size() == 2);
-    
+    DEBUG_EXPECT_EQ(q.size(), static_cast<size_t>(2));
     q.clear();
-    assert(q.empty());
-    
-    std::cout << "test_queue_clear PASSED" << std::endl;
+    DEBUG_EXPECT_TRUE(q.empty());
 }
 
-void test_queue_binary() {
+DEBUG_TEST(webui_command_queue, binary_command) {
     rhi::webui::command_queue q;
-    
-    std::vector<uint8_t> data = {0x01, 0x02, 0x03, 0x04};
+    const std::vector<uint8_t> data = {0x01, 0x02, 0x03, 0x04};
     q.push_binary(1, data);
-    
-    auto cmds = q.flush();
-    assert(cmds.size() == 1);
-    assert(cmds[0].is_binary == true);
-    assert(cmds[0].binary_data == data);
-    
-    std::cout << "test_queue_binary PASSED" << std::endl;
+    const auto cmds = q.flush();
+    DEBUG_EXPECT_EQ(cmds.size(), static_cast<size_t>(1));
+    DEBUG_EXPECT_TRUE(cmds[0].is_binary);
+    DEBUG_EXPECT_TRUE(cmds[0].binary_data == data);
 }
 
-void test_queue_mixed() {
+DEBUG_TEST(webui_command_queue, mixed_order) {
     rhi::webui::command_queue q;
-    
     q.push({{"command", "drawArrays"}}, 1);
-    
-    std::vector<uint8_t> tex_data = {0xFF, 0x00, 0x00, 0xFF}; // red pixel
+    const std::vector<uint8_t> tex_data = {0xFF, 0x00, 0x00, 0xFF};
     q.push_binary(2, tex_data);
-    
     q.push({{"command", "clear"}}, 3);
-    
-    auto cmds = q.flush();
-    assert(cmds.size() == 3);
-    assert(!cmds[0].is_binary);
-    assert(cmds[1].is_binary);
-    assert(!cmds[2].is_binary);
-    
-    std::cout << "test_queue_mixed PASSED" << std::endl;
+    const auto cmds = q.flush();
+    DEBUG_EXPECT_EQ(cmds.size(), static_cast<size_t>(3));
+    DEBUG_EXPECT_FALSE(cmds[0].is_binary);
+    DEBUG_EXPECT_TRUE(cmds[1].is_binary);
+    DEBUG_EXPECT_FALSE(cmds[2].is_binary);
 }
 
-int main() {
-    test_queue_push();
-    test_queue_flush();
-    test_queue_clear();
-    test_queue_binary();
-    test_queue_mixed();
-    std::cout << "All command queue tests PASSED" << std::endl;
-    return 0;
+int main(int argc, char** argv) {
+    ::debug::test::init(&argc, argv);
+    return ::debug::test::run_all_tests();
 }

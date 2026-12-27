@@ -61,6 +61,16 @@
 
 `VK_LAYER_PATH` 一类路径 env 不做大小写折叠，走双参 `env_on(name, out)`：已设置且非空返回 true 并写入 out，未设置或空值返回 false 且 out 不变。
 
+### 5.4 CV 诊断环境键
+
+| 规范键 | 旧键回退 | 读取点 | 说明 |
+|---|---|---|---|
+| `DSWY_CENSUS_DIAG` | `MYLIB_CENSUS_DIAG` | `src/CV/camera/stereo_camera.cpp` | 首个字符为 `1` 打开 Census 诊断 |
+| `DSWY_CENSUS_DIAG_EVERY` | `MYLIB_CENSUS_DIAG_EVERY` | `src/CV/camera/stereo_camera.cpp` | 打点间隔，正整数 N，默认 30 |
+| `DSWY_SCREENSHOT_TEST_OUTPUT` | `MYLIB_SCREENSHOT_TEST_OUTPUT` | `tests/cv/capture/test_cv_screenshot.cpp` | 截图测试产物目录（CTest 下发） |
+
+三个键在 `include/debug/debug_config.hpp` 与 `cmake/DSWYDebugConfig.cmake` 统合登记；读取经本头 `env_on`，规范键未设置或为空时自动回退同名 `MYLIB_` 旧键。
+
 ## 6 易错点
 
 - `10` 不再按首字符判真：旧 `fp16_env_on` 的首字符口径已废除，测试按统一真值表断言其为假。

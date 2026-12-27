@@ -1,39 +1,44 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file dx12_perf_timeline.h
  * @brief DX12 侧的 perf_timeline 实现（QUERY_HEAP_TYPE_TIMESTAMP）
  *
  * ## 形态
  *
- * 与 include/rhi/directx12/ 其它文件一致：header-only（mylib_rhi_dx12 只有
+ * 与 include/rhi/directx12/ 其它文件一致：header-only（dswy_rhi_dx12 只有
  * dx12_backend_register.cpp 一个 TU）。本头只依赖 d3d12.h + wrl + windows.h，
- * **不**包含 dx12_device.h / dx12_context.h / message：设备与队列由外部显式
+ * 不包含 dx12_device.h / dx12_context.h / message：设备与队列由外部显式
  * bind() 或经惰性解析钩子取到，使本头能被独立 TU（探针/测试）直接包含，
  * 不拖入整条 DX12 头链。
  *
  * ## 实现要点（query heap + EndQuery + ResolveQueryData + GetTimestampFrequency）
  *
- * - `CreateQueryHeap(D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2×k_max_slots)`：
+ * - CreateQueryHeap(D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2×k_max_slots)：
  *   一个 mark 占 begin/end 两个 query；READBACK heap 的读回缓冲接
- *   ResolveQueryData；`ID3D12CommandQueue::GetTimestampFrequency` 取频率换算毫秒。
- * - begin_mark / end_mark 各在**本设施自有**的直接命令列表上记一次 EndQuery，
- *   并立即 ExecuteCommandLists 到**应用同一个 DIRECT 队列**：时间戳因此落在队列
+ *   ResolveQueryData；ID3D12CommandQueue::GetTimestampFrequency 取频率换算毫秒。
+ * - begin_mark / end_mark 各在本设施自有的直接命令列表上记一次 EndQuery，
+ *   并立即 ExecuteCommandLists 到应用同一个 DIRECT 队列：时间戳因此落在队列
  *   真实执行序列中对应调用的位置，语义 = 调用点（节点边界）打点。
  *   本设施不需要应用命令列表处于录制态——它自带 allocator/list，Reset→EndQuery
  *   →Close→Execute 全在一次调用内闭环，也不与应用的 open list 冲突（D3D12 允许
  *   多列表并行录制）。
  * - 取回只在 collect()：一条命令列表 ResolveQueryData → Signal → CPU 等待（唯一
  *   允许阻塞的点）→ Map 读回算差值。节点内绝不等待。
- *   一次等待足够：所有提交（含 Resolve 列表）都进**同一条** DIRECT 队列，Signal
+ *   一次等待足够：所有提交（含 Resolve 列表）都进同一条 DIRECT 队列，Signal
  *   排在这些 ExecuteCommandLists 之后，故 fence 值达成 ⇒ 此前提交的每个列表都
- *   已在 GPU 侧执行完。submit_query 本身**不** Signal（每帧仅 end_frame/collect
+ *   已在 GPU 侧执行完。submit_query 本身不 Signal（每帧仅 end_frame/collect
  *   两次 Signal），因此不存在「每 query 一次 Signal」的膨胀。
- * - 帧内/帧间安全（allocator 复用铁律）：**每个 query 一个独立 allocator +
- *   command list**（池长 = k_query_capacity = k_max_slots×2，begin 用
+ * - 帧内/帧间安全（allocator 复用铁律）：每个 query 一个独立 allocator +
+ *   command list（池长 = k_query_capacity = k_max_slots×2，begin 用
  *   query=2*slot、end 用 query=2*slot+1，索引即 query 索引，不做整除/取模），
  *   帧内每个 query 至多使用一次、绝不重复 Reset；跨帧复用由
- *   **m_list_seq / m_fenced_seq** 提交序号水位把守：submit_query 在 Reset 前若发现
+ *   m_list_seq / m_fenced_seq 提交序号水位把守：submit_query 在 Reset 前若发现
  *   该 allocator 上次提交的序号 > m_fenced_seq（尚未被 fence 确认完成），先
  *   signal+wait 把它等到 GPU 侧完成再 Reset；begin_frame() 若发现仍有未被确认的
  *   在飞提交同样先收敛（converge_in_flight），再复位账本。于是任何时刻被 Reset 的
@@ -41,7 +46,7 @@
  *
  * ## 粒度约束（如实，不伪造）
  *
- * v3 GPU 路径当前**每个节点 submit_and_wait**，故本设施只能在节点边界打点：它给出
+ * v3 GPU 路径当前每个节点 submit_and_wait，故本设施只能在节点边界打点：它给出
  * 「节点之间」的 GPU 时间轴，不是算子内部的细粒度分段。每个 mark 额外引入一次
  * 单命令列表提交（微秒级），属观测者效应，报告里须标注。
  *
@@ -49,12 +54,12 @@
  *
  * 未 bind / bind 失败（设备或队列为空、query heap 建不出、GetTimestampFrequency
  * 失败）⇒ available() = false，backend_name() 带上原因，所有打点安全空转。
- * 本设施**不会**因为「应用命令列表不在录制态」而失效——它自带列表。
+ * 本设施不会因为「应用命令列表不在录制态」而失效——它自带列表。
  */
 
 #include "../debug/perf_timeline.h"
 
-#if MYLIB_PERF_TIMELINE
+#if DSWY_PERF_TIMELINE
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -65,6 +70,14 @@
 #include <cstring>
 #include <vector>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace directx12 {
 
@@ -83,7 +96,7 @@ public:
     // 每帧最大 mark 数（一个 mark = begin/end 两个 query）
     static constexpr std::uint32_t k_max_slots = 128;
     // query 总数 = timestamp 槽数 = allocator/list 池长度。
-    // **每个 query 独占一个 allocator + command list**（begin 用 2*slot、end 用
+    // 每个 query 独占一个 allocator + command list（begin 用 2*slot、end 用
     // 2*slot+1，索引即 query 索引）：这样任何一次 Reset 都只作用于「本帧
     // 已用过（或从未用过）的那一个」allocator，与其它 query 的在飞提交互不相干。
     static constexpr std::uint32_t k_query_capacity = k_max_slots * 2;
@@ -371,7 +384,7 @@ private:
         return m_submit_seq <= m_fenced_seq;
     }
 
-    // 在**本 query 独占**的列表上记一次 EndQuery 并立即交给同一 DIRECT 队列。
+    // 在本 query 独占的列表上记一次 EndQuery 并立即交给同一 DIRECT 队列。
     // query_index 直接就是池索引（begin: 2*slot，end: 2*slot+1），不整除、不取模：
     // 因此 begin 与 end 各用各的 allocator/list，任意时刻被 Reset 的 allocator
     // 只可能是「本 query 上一次提交用的那个」，绝不与其它 query 的在飞提交别名。
@@ -512,4 +525,4 @@ private:
 } // namespace directx12
 } // namespace rhi
 
-#endif // MYLIB_PERF_TIMELINE
+#endif // DSWY_PERF_TIMELINE

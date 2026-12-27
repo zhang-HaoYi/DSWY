@@ -55,7 +55,7 @@ cv.h
 └── error.h
 ```
 
-平台头：无。标准库/OpenCV 依赖：`src/CV/cv.cpp` 需要 `<opencv2/core.hpp>`。链接目标：`mylib_CV`。
+平台头：无。标准库/OpenCV 依赖：`src/CV/cv.cpp` 需要 `<opencv2/core.hpp>`。链接目标：`dswy_CV`。
 
 <a id="3"></a>
 ## 3. 类型定义

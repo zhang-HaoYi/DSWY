@@ -4,9 +4,9 @@
 > 职责：定义 buffer_meta_info、buffer_data_view、buffer_inspector_config、buffer_inspector 等接口。
 > 交叉链接：[rhi 分支总览](../README.md)
 
-> **R1b 起：关闭态整头消失。** 本头受整头 `#if RHI_DEBUG_ENABLE` 包裹 —— `RHI_DEBUG_ENABLE=0` 时
+> **R1b 起：关闭态整头消失。** 本头受整头 `#if DSWY_RHI_DEBUG_ENABLE` 包裹 —— `DSWY_RHI_DEBUG_ENABLE=0` 时
 > 本模块的类型 / 函数 / 字符串**全部不存在**（C3 关闭态零成本），包含本头的 TU 在关闭态下只拿到宏层。
-> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约，且被
+> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `DSWY_PERF_TIMELINE` 控制（T1 契约，且被
 > `dx12_perf_timeline.h` / `dx12_backend_register.cpp` / `profile_layer.cpp` 真实包含）。
 > 运行期级别 `debug_level` 与 `RHI_TRACE` 宏在**两态都存在**，定义点见 [rhi_debug_config](rhi_debug_config.md)。
 
@@ -64,7 +64,7 @@
 | `#include` | `cstring` | 由源码声明引入 |
 | `#include` | `cctype` | 由源码声明引入 |
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 
@@ -149,7 +149,7 @@
 | `std::vector<buffer_meta_info> get_buffers_by_type(buffer_type type) const` | type: buffer_type | `std::vector<buffer_meta_info>` | 按类型获取缓冲区 |
 | `std::vector<buffer_data_view> generate_hex_view( const void* data, size_t data_size, const buffer_inspector_config& config = buffer_inspector_config() ) const` | data: const void*, data_size: size_t, config: const buffer_inspector_config& = buffer_inspector_config() | `std::vector<buffer_data_view>` | 生成十六进制数据视图（需传入已映射的数据指针） |
 | `public: static buffer_inspector& get_instance() { static buffer_inspector instance; return instance; }` | 无 | `public: static buffer_inspector&` | 未提供说明 |
-| `void register_buffer( void* ptr, const std::string& name, size_t size, buffer_type type, buffer_usage usage, memory_property memory ) { std::lock_guard<std::mutex> lock(inspector_mutex); buffer_meta_info info; info.ptr = ptr; info.name = name.empty() ? ("buffer_" + ptr_to_str(ptr)) : name; info.size = size; info.type = type; info.usage = usage; info.memory = memory; info.is_mapped = false; info.is_valid = true; buffer_map[ptr_to_str(ptr)] = info; resource_viewer::get_instance().register_resource( resource_kind::buffer, ptr, info.name, info.size, info.to_string() ); #if RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { print(MES::_log, "缓冲区检查器注册: " + info.to_string()); } #endif }` | ptr: void*, name: const std::string&, size: size_t, type: buffer_type, usage: buffer_usage, buffer_map: memory_property memory ) { std::lock_guard<std::mutex> lock(inspector_mutex); buffer_meta_info info; info.ptr = ptr; info.name = name.empty() ? ("buffer_" + ptr_to_str(ptr)) : name; info.size = size; info.type = type; info.usage = usage; info.memory = memory; info.is_mapped = false; info.is_valid = true; buffer_map[ptr_to_str(ptr)] = info; resource_viewer::get_instance().register_resource( resource_kind::buffer, ptr: ptr, name: info., size: info., _log: info.to_string() ); #if RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { print(MES::, "缓冲区检查器注册: " + info.to_string(): "缓冲区检查器注册: " + info.to_string() | `void` | 注册缓冲区 |
+| `void register_buffer( void* ptr, const std::string& name, size_t size, buffer_type type, buffer_usage usage, memory_property memory ) { std::lock_guard<std::mutex> lock(inspector_mutex); buffer_meta_info info; info.ptr = ptr; info.name = name.empty() ? ("buffer_" + ptr_to_str(ptr)) : name; info.size = size; info.type = type; info.usage = usage; info.memory = memory; info.is_mapped = false; info.is_valid = true; buffer_map[ptr_to_str(ptr)] = info; resource_viewer::get_instance().register_resource( resource_kind::buffer, ptr, info.name, info.size, info.to_string() ); #if DSWY_RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { print(MES::_log, "缓冲区检查器注册: " + info.to_string()); } #endif }` | ptr: void*, name: const std::string&, size: size_t, type: buffer_type, usage: buffer_usage, buffer_map: memory_property memory ) { std::lock_guard<std::mutex> lock(inspector_mutex); buffer_meta_info info; info.ptr = ptr; info.name = name.empty() ? ("buffer_" + ptr_to_str(ptr)) : name; info.size = size; info.type = type; info.usage = usage; info.memory = memory; info.is_mapped = false; info.is_valid = true; buffer_map[ptr_to_str(ptr)] = info; resource_viewer::get_instance().register_resource( resource_kind::buffer, ptr: ptr, name: info., size: info., _log: info.to_string() ); #if DSWY_RHI_DEBUG_ENABLE if (should_log(debug_level::verbose)) { print(MES::, "缓冲区检查器注册: " + info.to_string(): "缓冲区检查器注册: " + info.to_string() | `void` | 注册缓冲区 |
 | `std::lock_guard<std::mutex> lock(inspector_mutex)` | inspector_mutex: inspector_mutex | `std::lock_guard<std::mutex>` | 未提供说明 |
 | `resource_viewer::get_instance().register_resource( resource_kind::buffer, ptr, info.name, info.size, info.to_string() )` | buffer: ).register_resource( resource_kind::, ptr: ptr, name: info., size: info., info.to_string(): info.to_string() | `构造` | 同时注册到资源查看器 |
 | `print(MES::_log, "缓冲区检查器注册: " + info.to_string())` | _log: MES::, "缓冲区检查器注册: " + info.to_string(): "缓冲区检查器注册: " + info.to_string() | `构造` | 未提供说明 |

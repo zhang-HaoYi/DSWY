@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file backend_registry.h
  * @brief 渲染后端显式注册中心与工厂模式
@@ -18,14 +23,14 @@
  *
  * ## 拓扑理由（防循环依赖 / 防剥离）
  *
- * - ensure_backends_registered() 对后端注册函数仅做**前向声明**，实现在各后端库：
- *   「声明在头、实现随库、最终 exe 解析」——mylib_rhi 不引入对
- *   mylib_rhi_opengl / mylib_rhi_dx12 的 CMake 链接依赖（合库前拓扑保持）。
+ * - ensure_backends_registered() 对后端注册函数仅做前向声明，实现在各后端库：
+ *   「声明在头、实现随库、最终 exe 解析」——dswy_rhi 不引入对
+ *   dswy_rhi_opengl / dswy_rhi_dx12 的 CMake 链接依赖（合库前拓扑保持）。
  * - 符号引用本身（而非静态对象）把 register TU 拉进最终链接，
  *   因此不依赖 WHOLE_ARCHIVE、不依赖静态初始化顺序。
- * - MYLIB_RHI_HAS_OPENGL / MYLIB_RHI_HAS_DX12 / MYLIB_RHI_HAS_VULKAN 为
- *   **全局构建期存在性宏**（顶层 CMake 按 OpenGL/GLEW 是否找到、WIN32 是否、
- *   MYLIB_RHI_WITH_VULKAN 开关 + Vulkan 依赖是否找到定义），全部 TU 一致，
+ * - DSWY_RHI_HAS_OPENGL / DSWY_RHI_HAS_DX12 / DSWY_RHI_HAS_VULKAN 为
+ *   全局构建期存在性宏（顶层 CMake 按 OpenGL/GLEW 是否找到、WIN32 是否、
+ *   DSWY_RHI_WITH_VULKAN 开关 + Vulkan 依赖是否找到定义），全部 TU 一致，
  *   避免"链接传播宏"导致同一 inline 函数在不同 TU 定义不同的 ODR 违规。
  *
  * @see rhi::backend_registry
@@ -34,6 +39,7 @@
  */
 
 #include "types.h"
+#include "../config.hpp"
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -41,6 +47,14 @@
 #include <functional>
 #include <vector>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 
     class context; // 前向声明
@@ -48,12 +62,12 @@ namespace rhi {
     // ── 各后端显式注册入口（声明在头、实现随后端库、最终 exe 解析）──
     // 由 ensure_backends_registered() / force_register_all() 显式触发，
     // 不再依赖"静态自动注册对象被链接器保留"（已知剥离事故的根治）。
-    namespace opengl { void register_backend(); }
-#if defined(MYLIB_RHI_HAS_DX12)
-    namespace directx12 { void register_backend(); }
+    namespace opengl { DSWY_API void register_backend(); }
+#if defined(DSWY_RHI_HAS_DX12)
+    namespace directx12 { DSWY_API void register_backend(); }
 #endif
-#if defined(MYLIB_RHI_HAS_VULKAN)
-    namespace vulkan { void register_backend(); }
+#if defined(DSWY_RHI_HAS_VULKAN)
+    namespace vulkan { DSWY_API void register_backend(); }
 #endif
 
     /**
@@ -68,7 +82,7 @@ namespace rhi {
      *
      * - 重复调用不重复插入、不产生任何日志（register_backend 为 emplace 幂等，
      *   无告警刷屏）。
-     * - 存在性宏（MYLIB_RHI_HAS_*，顶层 CMake 按"本构建是否包含该后端"全局定义）
+     * - 存在性宏（DSWY_RHI_HAS_*，顶层 CMake 按"本构建是否包含该后端"全局定义）
      *   剔除未构建的后端，不产生符号引用；宏与链接无关——触达本函数的 TU 须
      *   链接本构建全部已构建后端（符号声明在头、实现随库、最终 exe 解析）。
      * - 请求未构建/未注册的后端类型：create() 抛出明确的 rhi_error
@@ -93,13 +107,13 @@ namespace rhi {
         {
             std::lock_guard<std::mutex> lock(reg_mutex);
             if (!done.load(std::memory_order_relaxed)) {
-#ifdef MYLIB_RHI_HAS_OPENGL
+#ifdef DSWY_RHI_HAS_OPENGL
                 opengl::register_backend();
 #endif
-#if defined(MYLIB_RHI_HAS_DX12)
+#if defined(DSWY_RHI_HAS_DX12)
                 directx12::register_backend();
 #endif
-#if defined(MYLIB_RHI_HAS_VULKAN)
+#if defined(DSWY_RHI_HAS_VULKAN)
                 vulkan::register_backend();
 #endif
                 done.store(true, std::memory_order_release);

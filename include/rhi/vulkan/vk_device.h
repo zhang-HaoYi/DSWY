@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 // ============================================================================
 // include/rhi/vulkan/vk_device.h — Vulkan 设备实现（T4a/T4b/T4c）
 //
@@ -18,7 +23,7 @@
 // 手册：docs/开发手册/rhi/vulkan/vk_device.md（C12 同批产出）
 // ============================================================================
 
-#if defined(MYLIB_RHI_HAS_VULKAN)
+#if defined(DSWY_RHI_HAS_VULKAN)
 
 #include "../device.h"
 #include "../resources.h"
@@ -32,6 +37,14 @@
 #include <string>
 #include <vector>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace vulkan {
 
@@ -184,11 +197,11 @@ namespace vulkan {
             const std::string& /*shader_code*/,
             const std::string& /*entry_point*/
         ) override {
-            throw rhi_error("not_implemented: vk create_shader 尚未实现（T7 rhi-vk-shader）");
+            return nullptr; /* 空桩：vk create_shader 尚未实现（T7 rhi-vk-shader） */
         }
 
         std::unique_ptr<pipeline_layout> create_pipeline_layout() override {
-            throw rhi_error("not_implemented: vk create_pipeline_layout 尚未实现（T6 rhi-vk-pipeline）");
+            return nullptr; /* 空桩：vk create_pipeline_layout 尚未实现（T6 rhi-vk-pipeline） */
         }
 
         std::unique_ptr<graphics_pipeline> create_graphics_pipeline(
@@ -198,44 +211,44 @@ namespace vulkan {
             pipeline_layout* /*layout*/,
             render_pass* /*render_pass*/
         ) override {
-            throw rhi_error("not_implemented: vk create_graphics_pipeline 尚未实现（T6 rhi-vk-pipeline）");
+            return nullptr; /* 空桩：vk create_graphics_pipeline 尚未实现（T6 rhi-vk-pipeline） */
         }
 
         std::unique_ptr<compute_pipeline> create_compute_pipeline(
             shader* /*compute_shader*/,
             pipeline_layout* /*layout*/
         ) override {
-            throw rhi_error("not_implemented: vk create_compute_pipeline 尚未实现（T6 rhi-vk-pipeline）");
+            return nullptr; /* 空桩：vk create_compute_pipeline 尚未实现（T6 rhi-vk-pipeline） */
         }
 
         std::unique_ptr<command_pool> create_command_pool() override {
-            throw rhi_error("not_implemented: vk create_command_pool 尚未实现（T5 rhi-vk-command）");
+            return nullptr; /* 空桩：vk create_command_pool 尚未实现（T5 rhi-vk-command） */
         }
 
         std::unique_ptr<descriptor_pool> create_descriptor_pool(
             const descriptor_pool_create_info& /*create_info*/
         ) override {
-            throw rhi_error("not_implemented: vk create_descriptor_pool 尚未实现（T6 rhi-vk-pipeline）");
+            return nullptr; /* 空桩：vk create_descriptor_pool 尚未实现（T6 rhi-vk-pipeline） */
         }
 
         std::unique_ptr<swapchain> create_swapchain(
             void* /*window_handle*/,
             extents2d /*extents*/
         ) override {
-            throw rhi_error("not_implemented: vk create_swapchain 尚未实现（T8 rhi-vk-swapchain）");
+            return nullptr; /* 空桩：vk create_swapchain 尚未实现（T8 rhi-vk-swapchain） */
         }
 
         std::unique_ptr<render_pass> create_render_pass(
             const render_pass_create_info& /*create_info*/
         ) override {
-            throw rhi_error("not_implemented: vk create_render_pass 尚未实现（T5 rhi-vk-command）");
+            return nullptr; /* 空桩：vk create_render_pass 尚未实现（T5 rhi-vk-command） */
         }
 
         std::unique_ptr<framebuffer> create_framebuffer(
             render_pass* /*render_pass*/,
             extents2d /*extents*/
         ) override {
-            throw rhi_error("not_implemented: vk create_framebuffer 尚未实现（T5 rhi-vk-command）");
+            return nullptr; /* 空桩：vk create_framebuffer 尚未实现（T5 rhi-vk-command） */
         }
 
         // ── 特性 / 设备信息 ──
@@ -258,6 +271,7 @@ namespace vulkan {
         // 「保守默认占位」不同，vk 按原生能力取真值）
         device_info get_device_info() const override {
             device_info info;
+            info.backend = backend_type::vulkan;
             const auto& limits = m_core->props.limits;
             info.device_name = m_core->props.deviceName;
             info.max_compute_work_group_size = limits.maxComputeWorkGroupSize[0];
@@ -416,4 +430,4 @@ namespace vulkan {
 } // namespace vulkan
 } // namespace rhi
 
-#endif // MYLIB_RHI_HAS_VULKAN
+#endif // DSWY_RHI_HAS_VULKAN

@@ -2,7 +2,7 @@
 
 ## 模块概述
 
-RHI（Render Hardware Interface）模块是 My_lib 的渲染抽象层，提供跨平台的图形渲染接口。通过统一的抽象接口，应用程序可以在不修改渲染代码的情况下切换不同的图形后端（OpenGL、DirectX 12 等），实现"一次编写，多处运行"的渲染代码。
+RHI（Render Hardware Interface）模块是 DSWY 的渲染抽象层，提供跨平台的图形渲染接口。通过统一的抽象接口，应用程序可以在不修改渲染代码的情况下切换不同的图形后端（OpenGL、DirectX 12 等），实现"一次编写，多处运行"的渲染代码。
 
 ### 核心特性
 
@@ -256,6 +256,16 @@ my_scene->update();
 
 ---
 
+## 导出宏与变量命名
+
+- 公共导出符号统一使用 DSWY_API（定义在 include/config.hpp，MYLIB_API 为兼容别名）。非 inline 的公开函数/类（shader_loader、WebRHIBridge、http_server、webui_context/webui_device、rhi::hook 的 capture_present_frame/install_default_hook/capture_frame_dx12/capture_frame_gl/make_dx12_hook/make_gl_hook、fence 等待统计接口、opengl/directx12/vulkan 的 register_backend 与 force_register、vk detail::create_vk_context_instance、event_manager 全局引用 g_event_manager 等）均标注 DSWY_API；header-only inline 模板按需处理。
+- CMake 与 C++ 变量以 DSWY_* 为规范主名；旧名 MYLIB_* / RHI_* 只在变量别名向后兼容区集中映射（include/debug/debug_config.hpp 与各 CMakeLists 别名区）。
+- 后端源码目录已收敛：src/rhi/dx12、src/rhi/opengl、src/rhi/vulkan（不再保留 src/rhi_dx12 等平行目录）。
+- 调试/性能开关统合登记于 include/debug/debug_config.hpp，CMake 侧同步 cmake/DSWYDebugConfig.cmake；完整映射表见 docs/开发手册/rhi/debug/README.md。
+- 测试聚合目标为 test_rhi，输出 build/tests/<Release|Debug>/rhi（hook 子分支输出 rhi/hook）；跨后端一致性测试以 test_rhi_backend_consistency 的 --backend 字段选择后端（directx12/opengl/vulkan），并断言本构建全部预期已构建后端都在运行时注册表中且真实初始化跑通，不使用 SKIP 掩盖。
+
+---
+
 ## 后端注册机制
 
 RHI 使用注册中心模式管理渲染后端，注册已收敛为**显式注册 + 首用防御兜底**（不再依赖静态自动注册对象的构造时机——静态实例曾被链接器剥离产生注册空洞，已根治）：
@@ -284,11 +294,11 @@ auto ctx = rhi::context_factory::create(rhi::backend_type::opengl);
 
 要点：
 
-- **后端注册纯函数**：`rhi::opengl::register_backend()` / `rhi::directx12::register_backend()`，实现分别位于 `src/rhi_opengl/gl_backend_register.cpp`、`src/rhi_dx12/dx12_backend_register.cpp`；`force_register_all()`（`include/rhi/force_register_all.h`）显式调用它们，**不依赖静态对象构造时机、不依赖 WHOLE_ARCHIVE**（符号引用本身把注册 TU 拉进最终链接）。
+- **后端注册纯函数**：`rhi::opengl::register_backend()` / `rhi::directx12::register_backend()`，实现分别位于 `src/rhi/opengl/gl_backend_register.cpp`、`src/rhi/dx12/dx12_backend_register.cpp`；`force_register_all()`（`include/rhi/force_register_all.h`）显式调用它们，**不依赖静态对象构造时机、不依赖 WHOLE_ARCHIVE**（符号引用本身把注册 TU 拉进最终链接）。
 - **幂等**：`register_backend` 为 emplace——重复注册不重复插入、不告警刷屏，显式入口与防御路径可任意次序混用。
-- **全局存在性宏**：`MYLIB_RHI_HAS_OPENGL` / `MYLIB_RHI_HAS_DX12` 由顶层 CMakeLists.txt 在 `add_subdirectory(src)` 前按「本构建是否包含该后端」全局定义（OpenGL+GLEW 找到 / WIN32），与后端目标存在条件一致；宏保证全部 TU 定义一致（无 ODR 分裂）。
+- **全局存在性宏**：`DSWY_RHI_HAS_OPENGL` / `DSWY_RHI_HAS_DX12` 由顶层 CMakeLists.txt 在 `add_subdirectory(src)` 前按「本构建是否包含该后端」全局定义（OpenGL+GLEW 找到 / WIN32），与后端目标存在条件一致；宏保证全部 TU 定义一致（无 ODR 分裂）。
 - **符号面补链口径**：触达 `backend_registry::instance()` / `context_factory::create` 的 TU 会引用本构建全部已构建后端的 register_backend 符号 ⇒ 该 exe 须链接全部已构建后端（补链示例见 `tests/rhi/CMakeLists.txt` 注释段）。
-- **未注册类型**：请求未构建/未注册的后端（如 vulkan）时 `create()` 抛出明确的 `rhi_error("未注册的渲染后端类型...")`，不静默返回空。
+- **未注册类型**：请求未构建/未注册的后端（如 metal / webui 等未接入注册面的类型）时 `create()` 抛出明确的 `rhi_error("未注册的渲染后端类型...")`，不静默返回空；当前本构建可注册后端为 directx12 / opengl / vulkan。
 - **兼容**：`opengl::force_register()` / `directx12::force_register()` 保留为 `register_backend()` 的等价转发（旧调用方不受影响）；`backend_auto_register` 类保留但已标 `@deprecated`，勿在新代码使用。
 
 ---
@@ -297,10 +307,11 @@ auto ctx = rhi::context_factory::create(rhi::backend_type::opengl);
 
 | 后端 | 枚举值 | 平台 | 状态 |
 |------|--------|------|------|
-| OpenGL 4.6 | `backend_type::opengl` | 跨平台 | ✅ 完整支持（含显存缓冲池） |
-| DirectX 12 | `backend_type::directx12` | Windows | ✅ 完整支持（含显存缓冲池） |
-| Vulkan | `backend_type::vulkan` | 跨平台 | 🔧 规划中 |
-| Metal | `backend_type::metal` | macOS/iOS | 🔧 规划中 |
+| OpenGL 4.6 | `backend_type::opengl` | 跨平台 | 完整支持（含显存缓冲池） |
+| DirectX 12 | `backend_type::directx12` | Windows | 完整支持（含显存缓冲池） |
+| Vulkan | `backend_type::vulkan` | 跨平台 | 部分支持：context/device/buffer pool 可用；command/pipeline/descriptor/swapchain 创建为规范空桩（返回空句柄） |
+| Metal | `backend_type::metal` | macOS/iOS | 规划中（未注册） |
+| WebUI | `backend_type::webui` | 浏览器侧桥接 | 仅为保留枚举，未接入统一注册面：遗留 webui_context 头与当前 network API 不同步，不参与一致性测试 |
 
 ---
 
@@ -436,9 +447,9 @@ RHI 模块持续推进头文件依赖瘦身，减少编译时间与模块耦合�
 
 ### 未发布 (2026-10-10) — 后端注册机制显式化
 
-- **唯一显式注册入口**：`force_register_all()`（`force_register_all.h`，签名不变）实现改为显式调用 `opengl::register_backend()` / `directx12::register_backend()` 纯函数（`src/rhi_opengl/gl_backend_register.cpp` / `src/rhi_dx12/dx12_backend_register.cpp`），不再依赖静态自动注册对象的构造时机（静态实例曾被链接器剥离——已知事故根治）；静态自动注册实例全部移除，`force_register()` 保留兼容转发，`backend_auto_register` 标 `@deprecated`
+- **唯一显式注册入口**：`force_register_all()`（`force_register_all.h`，签名不变）实现改为显式调用 `opengl::register_backend()` / `directx12::register_backend()` 纯函数（`src/rhi/opengl/gl_backend_register.cpp` / `src/rhi/dx12/dx12_backend_register.cpp`），不再依赖静态自动注册对象的构造时机（静态实例曾被链接器剥离——已知事故根治）；静态自动注册实例全部移除，`force_register()` 保留兼容转发，`backend_auto_register` 标 `@deprecated`
 - **防御性兜底**：`backend_registry::instance()` 首用调用新增 `ensure_backends_registered()` 补齐本构建全部已含后端（atomic 快路径 + thread_local 重入放行 + mutex 串行 + RAII 异常复位）；`register_backend` 改 emplace 幂等
-- **全局存在性宏**：顶层 CMakeLists.txt 定义 `MYLIB_RHI_HAS_OPENGL` / `MYLIB_RHI_HAS_DX12`（与后端目标存在条件一致，全部 TU 定义一致、无 ODR 分裂）；拓扑保持「声明在头、实现随库、最终 exe 解析」，mylib_rhi 不新增对后端库的链接依赖
+- **全局存在性宏**：顶层 CMakeLists.txt 定义 `DSWY_RHI_HAS_OPENGL` / `DSWY_RHI_HAS_DX12`（与后端目标存在条件一致，全部 TU 定义一致、无 ODR 分裂）；拓扑保持「声明在头、实现随库、最终 exe 解析」，dswy_rhi 不新增对后端库的链接依赖
 - **符号面补链口径**：触达 `instance()` / `context_factory::create` 的 exe 须链接本构建全部已构建后端（已补链 tests/rhi、tests/cv stereo demo）；兜底验证测试 `tests/rhi/test_rhi_register_fallback.cpp`（普通链接无 WHOLE_ARCHIVE、不调 force_register_all 即 create 成功）
 - **验收**：tests/rhi 19 目标构建过、CTest 16/17（唯一失败为存量 GLSL→HLSL X3000，范围外）；质量门两轮 PASS
 

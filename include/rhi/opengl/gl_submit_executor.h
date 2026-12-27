@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file gl_submit_executor.h
  * @brief GL 唯一执行线程（提交执行器）
@@ -44,7 +49,29 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "../../debug/env.hpp"
+#include "../../debug/debug_config.hpp"
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// 本地兼容读取（别名区）：历史无前缀旧键 RHI_GL_SUBMIT_EXECUTOR（首字符 '0' 关闭语义）
+namespace rhi {
+namespace compat {
+inline bool gl_submit_executor_env_enabled() {
+    std::string v;
+    bool have = dswy::debug::env_on(DSWY_RHI_GL_SUBMIT_EXECUTOR, v);
+    if (!have) have = dswy::debug::env_on(RHI_GL_SUBMIT_EXECUTOR, v);
+    return !(have && !v.empty() && v[0] == '0');
+}
+} // namespace compat
+} // namespace rhi
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace opengl {
 
@@ -58,6 +85,12 @@ namespace opengl {
 
         /// 开关（进程启动时读一次；运行期改环境变量不生效）
         bool enabled() const { return enabled_; }
+
+        /// 无缓存的环境判定（测试/诊断用）：规范键优先，未设置时回退 RHI_GL_SUBMIT_EXECUTOR；
+        /// 保持基线语义：值首字符为 '0' 即关闭。
+        static bool env_enabled() {
+            return ::rhi::compat::gl_submit_executor_env_enabled();
+        }
 
         // ==================== 执行线程登记 / 交接 ====================
 
@@ -327,7 +360,7 @@ namespace opengl {
                 // 投递方契约「成功消费一次性」：此处按已完成放行，避免误报失败。
                 return true;
             }
-#if MYLIB_PERF_FENCE_STATS
+#if DSWY_PERF_FENCE_STATS
             const auto t0 = std::chrono::steady_clock::now();
             const fence_wait_kind kind = current_fence_wait_kind();
 #endif
@@ -355,7 +388,7 @@ namespace opengl {
                 }
             }
             if (expired) {
-#if MYLIB_PERF_FENCE_STATS
+#if DSWY_PERF_FENCE_STATS
                 add_fence_poster_wait_us(kind, elapsed_us(t0));
 #endif
                 return false;
@@ -365,7 +398,7 @@ namespace opengl {
                 cur->state = fence_consumed;  // 消费：后续同 token 直接放行（一次性）
                 fences_.erase(cur);
             }
-#if MYLIB_PERF_FENCE_STATS
+#if DSWY_PERF_FENCE_STATS
             add_fence_poster_wait_us(kind, elapsed_us(t0));
 #endif
             return true;
@@ -388,11 +421,11 @@ namespace opengl {
                 // 对象，闭环原 unlock→probe 窗口的 UAF。探针对执行器无重入（只做
                 // GL 0 超时等待/删除与自身成员更新），故持锁不会自死锁。
                 bool done = false;
-#if MYLIB_PERF_FENCE_STATS
+#if DSWY_PERF_FENCE_STATS
                 const auto t0 = std::chrono::steady_clock::now();
 #endif
                 try { done = probe(token); } catch (...) { done = false; }
-#if MYLIB_PERF_FENCE_STATS
+#if DSWY_PERF_FENCE_STATS
                 add_fence_poll_sample(elapsed_us(t0));
 #endif
                 if (done) {
@@ -425,8 +458,8 @@ namespace opengl {
 
     private:
         gl_submit_executor() {
-            const char* v = std::getenv("RHI_GL_SUBMIT_EXECUTOR");
-            enabled_ = !(v != nullptr && v[0] == '0');
+            // 规范键优先，未设置时回退历史旧键；语义见 env_enabled()
+            enabled_ = env_enabled();
         }
 
         static constexpr int k_result_pending = 0;

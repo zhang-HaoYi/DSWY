@@ -42,7 +42,7 @@ gpu_image.h
 └── #include "image_concepts.h"       → include/CV/concepts/image_concepts.h
 ```
 
-链接目标：`mylib_CV`（并传递依赖 `mylib_rhi`）。
+链接目标：`dswy_CV`（并传递依赖 `dswy_rhi`）。
 
 <a id="3"></a>
 ## 3. 类型定义

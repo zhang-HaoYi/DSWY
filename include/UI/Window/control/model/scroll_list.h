@@ -4,7 +4,10 @@
 #include "../../core/ui_renderer.h"
 #include "../../core/ui_event.h"
 #include "../../core/font_manager.h"
+#include "../../core/text_metrics.h"
+#include "../../../Widget/text_policy.h"
 #include "../../theme.h"
+#include <cmath>
 #include <functional>
 #include <string>
 #include <vector>
@@ -180,7 +183,20 @@ public:
                 int text_height = fnt->get_ascent() - fnt->get_descent();
                 text_top_y = item_rect.y + (std::max)(0, (item_height_ - 2 - text_height) / 2);
             }
-            renderer->draw_text(item.text, point(text_x, text_top_y), fnt, text_clr);
+            // 长文本不得盖住滚动条：按可用宽度做省略号截断（滚轮/滑块命中区不受影响）
+            int avail_w = bounds_.width - (text_x - bounds_.x) - 10;
+            if (static_cast<int>(items_.size()) * item_height_ > bounds_.height)
+                avail_w -= kScrollbarWidth;
+            if (avail_w < 0) avail_w = 0;
+            std::string display_text = item.text;
+            if (fnt) {
+                ui::widget::TextPolicy policy;
+                auto width_of = [fnt](const std::string& s) {
+                    return text_metrics::text_width(fnt, s);
+                };
+                display_text = ui::widget::truncate_with_ellipsis(item.text, avail_w, policy, width_of);
+            }
+            renderer->draw_text(display_text, point(text_x, text_top_y), fnt, text_clr);
 
             if (!item.subtitle.empty()) {
                 renderer->draw_text(item.subtitle, point(text_x, item_rect.y + item_height_ / 2 + 2), fnt, pal.on_surface_variant);
@@ -205,9 +221,11 @@ public:
         }
 
         if (e.type == ui_event_type::mouse_motion && is_dragging_scrollbar_) {
+            // 滑块跟手：指针位移按「滚动范围 / 滑块可移动行程」映射，
+            // 不能 1:1 加到 scroll_offset，否则内容大于一屏时滑块只走一半不到。
             int delta = m->y - scrollbar_drag_start_y_;
             scroll_offset_ = std::clamp(
-                scrollbar_drag_start_offset_ + delta,
+                scrollbar_drag_start_offset_ + scroll_delta_for_drag(delta),
                 0, get_max_scroll());
             return true;
         }
@@ -218,6 +236,7 @@ public:
         }
 
         if (e.type == ui_event_type::mouse_wheel) {
+            // 滚轮在标签/标注列表内始终由列表消费并夹取边界（内容不足一屏时保持 0）
             int delta = m->wheel_y * item_height_;
             scroll_offset_ = std::clamp(scroll_offset_ - delta, 0, get_max_scroll());
             return true;
@@ -313,6 +332,18 @@ private:
 
     int get_max_scroll() const {
         return (std::max)(0, static_cast<int>(items_.size()) * item_height_ - bounds_.height);
+    }
+
+    // 指针在滚动条上移动 dy 像素对应的滚动偏移增量（与滑块行程等比）
+    int scroll_delta_for_drag(int dy) const {
+        int max_scroll = get_max_scroll();
+        if (max_scroll <= 0 || bounds_.height <= 0) return 0;
+        int content_height = static_cast<int>(items_.size()) * item_height_;
+        int thumb_h = (std::max)(kScrollbarMinThumbHeight,
+                                 bounds_.height * bounds_.height / (std::max)(1, content_height));
+        int travel = bounds_.height - thumb_h;
+        if (travel <= 0) return 0;
+        return static_cast<int>(std::lround(static_cast<double>(dy) * max_scroll / travel));
     }
 
     void get_scrollbar_thumb(int& thumb_y, int& thumb_h) const {

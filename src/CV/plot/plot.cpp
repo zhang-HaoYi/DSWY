@@ -321,62 +321,62 @@ void draw_grid_and_ticks(cv::Mat& dst, const cv::Rect& area,
 // =====================================================================
 
 // config 校验：width/height <=0 或 < 2*margin+50、margin <= 0 均为非法
-mylib::result<void, cv_error> validate_config(const plot_config& config)
+dswy::result<void, cv_error> validate_config(const plot_config& config)
 {
     if (config.margin <= 0) {
-        return mylib::result<void, cv_error>::failure(
+        return dswy::result<void, cv_error>::failure(
             cv_error::invalid_param,
             "绘图配置非法: margin 必须为正数, 实际 " + std::to_string(config.margin));
     }
     if (config.width <= 0 || config.height <= 0) {
-        return mylib::result<void, cv_error>::failure(
+        return dswy::result<void, cv_error>::failure(
             cv_error::invalid_param,
             "绘图配置非法: width/height 必须为正数, 实际 "
             + std::to_string(config.width) + "x" + std::to_string(config.height));
     }
     int min_size = 2 * config.margin + 50;
     if (config.width < min_size || config.height < min_size) {
-        return mylib::result<void, cv_error>::failure(
+        return dswy::result<void, cv_error>::failure(
             cv_error::invalid_param,
             "绘图配置非法: width/height 不得小于 2*margin+50=" + std::to_string(min_size)
             + ", 实际 " + std::to_string(config.width) + "x" + std::to_string(config.height));
     }
-    return mylib::result<void, cv_error>::success();
+    return dswy::result<void, cv_error>::success();
 }
 
-mylib::result<void, cv_error> validate_line_chart(const line_chart& chart)
+dswy::result<void, cv_error> validate_line_chart(const line_chart& chart)
 {
     if (chart.series.empty()) {
-        return mylib::result<void, cv_error>::failure(
+        return dswy::result<void, cv_error>::failure(
             cv_error::empty_input, "绘制折线图失败: series 为空");
     }
     for (std::size_t i = 0; i < chart.series.size(); ++i) {
         const line_series& s = chart.series[i];
         if (s.y.empty()) {
-            return mylib::result<void, cv_error>::failure(
+            return dswy::result<void, cv_error>::failure(
                 cv_error::empty_input,
                 "绘制折线图失败: series[" + std::to_string(i) + "] 的 y 为空");
         }
         if (!s.x.empty() && s.x.size() != s.y.size()) {
-            return mylib::result<void, cv_error>::failure(
+            return dswy::result<void, cv_error>::failure(
                 cv_error::invalid_param,
                 "绘制折线图失败: series[" + std::to_string(i) + "] 的 x/y 数量不匹配 ("
                 + std::to_string(s.x.size()) + " vs " + std::to_string(s.y.size()) + ")");
         }
     }
-    return mylib::result<void, cv_error>::success();
+    return dswy::result<void, cv_error>::success();
 }
 
-mylib::result<void, cv_error> validate_confusion_matrix(const confusion_matrix_chart& chart)
+dswy::result<void, cv_error> validate_confusion_matrix(const confusion_matrix_chart& chart)
 {
     if (chart.matrix.empty()) {
-        return mylib::result<void, cv_error>::failure(
+        return dswy::result<void, cv_error>::failure(
             cv_error::empty_input, "绘制混淆矩阵失败: matrix 为空");
     }
     std::size_t n = chart.matrix.size();
     for (std::size_t i = 0; i < n; ++i) {
         if (chart.matrix[i].size() != n) {
-            return mylib::result<void, cv_error>::failure(
+            return dswy::result<void, cv_error>::failure(
                 cv_error::invalid_param,
                 "绘制混淆矩阵失败: matrix 不是方阵 (第 " + std::to_string(i)
                 + " 行长度 " + std::to_string(chart.matrix[i].size())
@@ -385,23 +385,23 @@ mylib::result<void, cv_error> validate_confusion_matrix(const confusion_matrix_c
         // 混淆矩阵计数值不得为负
         for (int v : chart.matrix[i]) {
             if (v < 0) {
-                return mylib::result<void, cv_error>::failure(
+                return dswy::result<void, cv_error>::failure(
                     cv_error::invalid_param,
                     "绘制混淆矩阵失败: matrix 含负值 (第 " + std::to_string(i)
                     + " 行出现 " + std::to_string(v) + ")");
             }
         }
     }
-    return mylib::result<void, cv_error>::success();
+    return dswy::result<void, cv_error>::success();
 }
 
-mylib::result<void, cv_error> validate_distribution(const distribution_chart& chart)
+dswy::result<void, cv_error> validate_distribution(const distribution_chart& chart)
 {
     if (chart.labels.empty()) {
-        return mylib::result<void, cv_error>::failure(
+        return dswy::result<void, cv_error>::failure(
             cv_error::empty_input, "绘制分布图失败: labels 为空");
     }
-    return mylib::result<void, cv_error>::success();
+    return dswy::result<void, cv_error>::success();
 }
 
 // =====================================================================
@@ -700,70 +700,70 @@ void render_distribution(cv::Mat& dst, const cv::Rect& area,
 // 公开接口
 // =====================================================================
 
-mylib::result<cv::Mat, cv_error> draw_line_chart(
+dswy::result<cv::Mat, cv_error> draw_line_chart(
     const line_chart& chart, const plot_config& config)
 {
     auto cfg = validate_config(config);
     if (!cfg.ok()) {
-        return mylib::result<cv::Mat, cv_error>::failure(cfg.error(), cfg.message());
+        return dswy::result<cv::Mat, cv_error>::failure(cfg.error(), cfg.message());
     }
     auto data = validate_line_chart(chart);
     if (!data.ok()) {
-        return mylib::result<cv::Mat, cv_error>::failure(data.error(), data.message());
+        return dswy::result<cv::Mat, cv_error>::failure(data.error(), data.message());
     }
 
     cv::Mat canvas(config.height, config.width, CV_8UC3, k_white);
     render_line_chart(canvas, cv::Rect(0, 0, config.width, config.height), chart, config);
-    return mylib::result<cv::Mat, cv_error>::success(std::move(canvas));
+    return dswy::result<cv::Mat, cv_error>::success(std::move(canvas));
 }
 
-mylib::result<cv::Mat, cv_error> draw_confusion_matrix(
+dswy::result<cv::Mat, cv_error> draw_confusion_matrix(
     const confusion_matrix_chart& chart, const plot_config& config)
 {
     auto cfg = validate_config(config);
     if (!cfg.ok()) {
-        return mylib::result<cv::Mat, cv_error>::failure(cfg.error(), cfg.message());
+        return dswy::result<cv::Mat, cv_error>::failure(cfg.error(), cfg.message());
     }
     auto data = validate_confusion_matrix(chart);
     if (!data.ok()) {
-        return mylib::result<cv::Mat, cv_error>::failure(data.error(), data.message());
+        return dswy::result<cv::Mat, cv_error>::failure(data.error(), data.message());
     }
 
     cv::Mat canvas(config.height, config.width, CV_8UC3, k_white);
     render_confusion_matrix(canvas, cv::Rect(0, 0, config.width, config.height),
                             chart, config);
-    return mylib::result<cv::Mat, cv_error>::success(std::move(canvas));
+    return dswy::result<cv::Mat, cv_error>::success(std::move(canvas));
 }
 
-mylib::result<cv::Mat, cv_error> draw_dataset_distribution(
+dswy::result<cv::Mat, cv_error> draw_dataset_distribution(
     const distribution_chart& chart, const plot_config& config)
 {
     auto cfg = validate_config(config);
     if (!cfg.ok()) {
-        return mylib::result<cv::Mat, cv_error>::failure(cfg.error(), cfg.message());
+        return dswy::result<cv::Mat, cv_error>::failure(cfg.error(), cfg.message());
     }
     auto data = validate_distribution(chart);
     if (!data.ok()) {
-        return mylib::result<cv::Mat, cv_error>::failure(data.error(), data.message());
+        return dswy::result<cv::Mat, cv_error>::failure(data.error(), data.message());
     }
 
     cv::Mat canvas(config.height, config.width, CV_8UC3, k_white);
     render_distribution(canvas, cv::Rect(0, 0, config.width, config.height),
                         chart, config);
-    return mylib::result<cv::Mat, cv_error>::success(std::move(canvas));
+    return dswy::result<cv::Mat, cv_error>::success(std::move(canvas));
 }
 
-mylib::result<cv::Mat, cv_error> draw_charts(
+dswy::result<cv::Mat, cv_error> draw_charts(
     const std::vector<std::variant<line_chart, confusion_matrix_chart, distribution_chart>>& charts,
     int cols, const plot_config& config)
 {
     if (charts.empty()) {
-        return mylib::result<cv::Mat, cv_error>::failure(
+        return dswy::result<cv::Mat, cv_error>::failure(
             cv_error::empty_input, "多图拼版失败: charts 为空");
     }
     auto cfg = validate_config(config);
     if (!cfg.ok()) {
-        return mylib::result<cv::Mat, cv_error>::failure(cfg.error(), cfg.message());
+        return dswy::result<cv::Mat, cv_error>::failure(cfg.error(), cfg.message());
     }
 
     const int n = static_cast<int>(charts.size());
@@ -790,7 +790,7 @@ mylib::result<cv::Mat, cv_error> draw_charts(
         std::string err_msg;
         std::visit([&](const auto& chart) {
             using chart_t = std::decay_t<decltype(chart)>;
-            mylib::result<void, cv_error> v = mylib::result<void, cv_error>::success();
+            dswy::result<void, cv_error> v = dswy::result<void, cv_error>::success();
             if constexpr (std::is_same_v<chart_t, line_chart>) {
                 v = validate_line_chart(chart);
                 if (v.ok()) {
@@ -814,7 +814,7 @@ mylib::result<cv::Mat, cv_error> draw_charts(
         }, charts[i]);
 
         if (err != cv_error::success) {
-            return mylib::result<cv::Mat, cv_error>::failure(err, err_msg);
+            return dswy::result<cv::Mat, cv_error>::failure(err, err_msg);
         }
     }
 
@@ -829,7 +829,7 @@ mylib::result<cv::Mat, cv_error> draw_charts(
         cv::line(canvas, cv::Point(0, y), cv::Point(config.width - 1, y), sep, 1);
     }
 
-    return mylib::result<cv::Mat, cv_error>::success(std::move(canvas));
+    return dswy::result<cv::Mat, cv_error>::success(std::move(canvas));
 }
 
 } // namespace CV::plot

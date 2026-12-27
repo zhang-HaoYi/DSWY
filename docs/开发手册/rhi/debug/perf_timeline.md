@@ -8,7 +8,7 @@
 
 1. [模块定位](#1-模块定位)
 2. [引入方式与依赖](#2-引入方式与依赖)
-3. [编译期开关 MYLIB_PERF_TIMELINE](#3-编译期开关-mylib_perf_timeline)
+3. [编译期开关 DSWY_PERF_TIMELINE](#3-编译期开关-dswy_perf_timeline)
 4. [刻意不做整头包裹](#4-刻意不做整头包裹)
 5. [类型定义](#5-类型定义)
 6. [API 参考](#6-api-参考)
@@ -46,47 +46,43 @@
 
 | 类型 | 依赖 | 用途 |
 |---|---|---|
-| `#include` | `<atomic>` `<cstdint>` `<vector>` | 仅 `MYLIB_PERF_TIMELINE=1` 时拉入 |
+| `#include` | `../../debug/debug_config.hpp` | 无条件包含；仅预处理器逻辑，是 `DSWY_PERF_TIMELINE` 的唯一派生来源 |
+| `#include` | `<atomic>` `<cstdint>` `<vector>` | 仅 `DSWY_PERF_TIMELINE=1` 时拉入 |
 | `#include` | 无其它 rhi / AI / 平台头 | **零后端依赖**是硬约束（同 `include/rhi/fp16_env.h` 的写法：公共头零后端依赖 + 惰性钩子 + 缓存位） |
 
-`MYLIB_PERF_TIMELINE=0` 时本头**只做开关计算**，一个 `#include` 都不拉，接口定义整段消失。
+`DSWY_PERF_TIMELINE=0` 时本头只包含 `debug_config.hpp`（预处理器逻辑），不拉重头，接口定义整段消失。
 
-## 3. 编译期开关 MYLIB_PERF_TIMELINE
+## 3. 编译期开关 DSWY_PERF_TIMELINE
 
-| 输入 | 结果 |
+`DSWY_PERF_TIMELINE` 的唯一派生点是 `include/debug/debug_config.hpp`；`perf_timeline.h` 只消费不派生。
+
+| 输入（按优先级） | 结果 |
 |---|---|
-| 未定义 `MYLIB_PERF_TIMELINE` 且定义了 `MYLIB_PERF_PROFILE` | `MYLIB_PERF_TIMELINE = 1` |
-| 未定义 `MYLIB_PERF_TIMELINE` 且未定义 `MYLIB_PERF_PROFILE` | `MYLIB_PERF_TIMELINE = 0` |
-| 外部已定义 `MYLIB_PERF_TIMELINE`（探针 / CI 反证用） | 以外部值为准，本头不覆盖 |
+| 外部已定义 `DSWY_PERF_TIMELINE` | 以外部值为准 |
+| 外部已定义旧键 `MYLIB_PERF_TIMELINE` | `DSWY_PERF_TIMELINE = MYLIB_PERF_TIMELINE` |
+| 已定义 `DSWY_PERF_PROFILE` 或旧键 `MYLIB_PERF_PROFILE`（存在性语义） | `DSWY_PERF_TIMELINE = 1` |
+| 否则 `DSWY_DEBUG_PROFILE` 为真（继承 `DSWY_V3_PROFILE` / `DSWY_DEBUG_LAYER`） | `DSWY_PERF_TIMELINE = 1` |
+| 以上都不满足 | `DSWY_PERF_TIMELINE = 0` |
 
-```cpp
-// include/rhi/debug/perf_timeline.h 的实际形态
-#ifndef MYLIB_PERF_TIMELINE
-    #if defined(MYLIB_PERF_PROFILE)
-        #define MYLIB_PERF_TIMELINE 1
-    #else
-        #define MYLIB_PERF_TIMELINE 0
-    #endif
-#endif
-```
-
-- 只认 `MYLIB_PERF_PROFILE`（cpp 入口处声明变量 + rhi/v3 内部 `#if` 展开，**不经 CMake option**，避免触碰顶层 CMake 禁区）。
+- 派生代码位于 `include/debug/debug_config.hpp`（`#ifndef DSWY_PERF_TIMELINE` 链式判断，然后旧名别名区提供 `MYLIB_PERF_TIMELINE` 与 `DSWY_PERF_TIMELINE` 同值）。
+- `perf_timeline.h` 无条件 `#include "../../debug/debug_config.hpp"` 后仅判断 `#if DSWY_PERF_TIMELINE`；不再自行定义，避免包含顺序下的宏重定义或旧键被覆盖。
+- cpp 入口处可声明 `DSWY_PERF_PROFILE` + 内部 `#if` 展开，不经 CMake option（避免触碰顶层 CMake 禁区）；旧的 `MYLIB_PERF_TIMELINE` / `MYLIB_PERF_PROFILE` 仍按上表优先级兼容。
 - 关闭时**整个接口定义消失**（不是空函数体）：不留符号、不留字符串、不留分支——这是 T1 契约，
-  调用方同样必须整段 `#if MYLIB_PERF_TIMELINE` 包起来。
+  调用方同样必须整段 `#if DSWY_PERF_TIMELINE` 包起来。
 
 ## 4. 刻意不做整头包裹
 
-本头**没有** `#if RHI_DEBUG_ENABLE` 整头包裹（方案 §7.4，2026-12-01 父裁定把它移出包裹名单）：
+本头**没有** `#if DSWY_RHI_DEBUG_ENABLE` 整头包裹（方案 §7.4，2026-12-01 父裁定把它移出包裹名单）：
 
 | 理由 | 说明 |
 |---|---|
-| 已有自洽开关 | `MYLIB_PERF_TIMELINE` 派生自 T1 的 `MYLIB_PERF_PROFILE`，关闭态零成本已由 T1 契约达成，不需要第二层 |
+| 已有自洽开关 | `DSWY_PERF_TIMELINE` 派生自 T1 的 `DSWY_PERF_PROFILE`，关闭态零成本已由 T1 契约达成，不需要第二层 |
 | 被产品真实包含 | `include/rhi/directx12/dx12_perf_timeline.h:55`、`src/rhi/directx12/dx12_backend_register.cpp`、`src/AI/neural_network/v3/run/profile_layer.cpp:33` |
-| 叠加会打残后端实现 | 若再套 `RHI_DEBUG_ENABLE`，在 `MYLIB_PERF_TIMELINE=1 && RHI_DEBUG_ENABLE=0` 组合（如 Release + 显式 `-DMYLIB_PERF_PROFILE`）下，`dx12_perf_timeline.h` 的 `#if MYLIB_PERF_TIMELINE` 段引用不到 `rhi::debug::perf_timeline` ⇒ **C2039**，破坏 T1 契约 |
-| C3 由自身开关保证 | 关闭态（`MYLIB_PERF_TIMELINE=0`）类型/符号/字符串同样全消失，不叠加第二层 |
+| 叠加会打残后端实现 | 若再套 `DSWY_RHI_DEBUG_ENABLE`，在 `DSWY_PERF_TIMELINE=1 && DSWY_RHI_DEBUG_ENABLE=0` 组合（如 Release + 显式 `-DDSWY_PERF_PROFILE`）下，`dx12_perf_timeline.h` 的 `#if DSWY_PERF_TIMELINE` 段引用不到 `rhi::debug::perf_timeline` ⇒ **C2039**，破坏 T1 契约 |
+| C3 由自身开关保证 | 关闭态（`DSWY_PERF_TIMELINE=0`）类型/符号/字符串同样全消失，不叠加第二层 |
 
-编译矩阵佐证（R1b 质量轮 56 次编译之一）：`perf_timeline` 头在 `RHI_DEBUG_ENABLE=0` 与 `=1` 两态下
-obj **逐字节相同**（Release 659/659、Debug 1994/1994）——正是「不受 `RHI_DEBUG_ENABLE` 影响」的直接证据。
+编译矩阵佐证（R1b 质量轮 56 次编译之一）：`perf_timeline` 头在 `DSWY_RHI_DEBUG_ENABLE=0` 与 `=1` 两态下
+obj **逐字节相同**（Release 659/659、Debug 1994/1994）——正是「不受 `DSWY_RHI_DEBUG_ENABLE` 影响」的直接证据。
 
 ## 5. 类型定义
 
@@ -139,7 +135,7 @@ obj **逐字节相同**（Release 659/659、Debug 1994/1994）——正是「不
 | `install_perf_timeline(tl)` | `perf_timeline*` | `void` | 由后端 `register_backend()` 幂等调用（重复覆盖为同一实现，无副作用） |
 
 存储用函数内 `static std::atomic<perf_timeline*>`：inline 函数内的 static 局部量在全程序唯一（ODR 保证），
-无需新增 `.cpp`、无需 `mylib_rhi` 源列表变更。
+无需新增 `.cpp`、无需 `dswy_rhi` 源列表变更。
 
 ### 6.3 稳定单例访问
 
@@ -156,7 +152,7 @@ obj **逐字节相同**（Release 659/659、Debug 1994/1994）——正是「不
 #include <cstdio>
 
 int main() {
-#if MYLIB_PERF_TIMELINE
+#if DSWY_PERF_TIMELINE
     rhi::debug::perf_timeline* tl = rhi::debug::get_perf_timeline();
     if (tl == nullptr) {
         std::printf("perf_timeline: not installed (treated as unavailable)\n");
@@ -168,7 +164,7 @@ int main() {
     }
     std::printf("perf_timeline: backend=%s\n", tl->backend_name());
 #else
-    std::printf("perf_timeline: compiled out (MYLIB_PERF_TIMELINE=0)\n");
+    std::printf("perf_timeline: compiled out (DSWY_PERF_TIMELINE=0)\n");
 #endif
     return 0;
 }
@@ -177,20 +173,20 @@ int main() {
 预期输出（三种典型构型，均无 GPU 参与）：
 
 ```text
-# 缺省构型（未定义 MYLIB_PERF_PROFILE、未挂载任何后端）
-perf_timeline: compiled out (MYLIB_PERF_TIMELINE=0)
+# 缺省构型（未定义 DSWY_PERF_PROFILE、未挂载任何后端）
+perf_timeline: compiled out (DSWY_PERF_TIMELINE=0)
 
-# -DMYLIB_PERF_PROFILE 且进程级槽位仍为 null（GL/VK 当前形态）
+# -DDSWY_PERF_PROFILE 且进程级槽位仍为 null（GL/VK 当前形态）
 perf_timeline: not installed (treated as unavailable)
 
-# -DMYLIB_PERF_PROFILE 且已 install_perf_timeline(&gl_perf_timeline_instance())
+# -DDSWY_PERF_PROFILE 且已 install_perf_timeline(&gl_perf_timeline_instance())
 perf_timeline: backend=gl available=false
 ```
 
 ## 8. 易错点
 
-> **不要给本头加 `#if RHI_DEBUG_ENABLE` 整头包裹。** 叠加后在 `MYLIB_PERF_TIMELINE=1 && RHI_DEBUG_ENABLE=0`
-> 组合下 `dx12_perf_timeline.h` 的 `#if MYLIB_PERF_TIMELINE` 段引用不到 `rhi::debug::perf_timeline` ⇒ C2039。
+> **不要给本头加 `#if DSWY_RHI_DEBUG_ENABLE` 整头包裹。** 叠加后在 `DSWY_PERF_TIMELINE=1 && DSWY_RHI_DEBUG_ENABLE=0`
+> 组合下 `dx12_perf_timeline.h` 的 `#if DSWY_PERF_TIMELINE` 段引用不到 `rhi::debug::perf_timeline` ⇒ C2039。
 
 > **`label` 指针由调用方保活。** 实现只存指针、不复制字符串；传临时 `std::string::c_str()` 会在 `collect()`
 > 之前悬空。
@@ -201,7 +197,7 @@ perf_timeline: backend=gl available=false
 > **未挂载 ≠ 可用。** `get_perf_timeline()` 返回 `nullptr` 时调用方必须整段跳过，**不得报数**；
 > 这与「误报可用」严格不同（不会伪造数据）。
 
-> **关闭态调用方也要整段 `#if MYLIB_PERF_TIMELINE`。** 关闭时整个接口定义消失（不是空函数体），
+> **关闭态调用方也要整段 `#if DSWY_PERF_TIMELINE`。** 关闭时整个接口定义消失（不是空函数体），
 > 不门控直接调用是编译错误，不是零成本。
 
 > **`gl_perf_timeline` / `vk_perf_timeline` 当前恒不可用。** 后端具备真实 query 能力时的接线步骤：

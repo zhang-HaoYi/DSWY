@@ -20,7 +20,7 @@
 namespace rhi {
 namespace directx12 {
 
-#if MYLIB_PERF_TIMELINE
+#if DSWY_PERF_TIMELINE
 namespace {
 
 // 【T1】惰性解析：注册期拿不到设备（上下文尚未创建），故 register_backend() 只装
@@ -46,7 +46,7 @@ bool resolve_active_dx12_target(dx12_timeline_target& target) {
 }
 
 }  // namespace
-#endif  // MYLIB_PERF_TIMELINE
+#endif  // DSWY_PERF_TIMELINE
 
 // 显式注册 DirectX12 后端到 RHI 后端注册表（幂等，可任意次序重复调用）
 void register_backend() {
@@ -64,7 +64,7 @@ void register_backend() {
         return rhi::probe_dx12_native_fp16();
     }, std::memory_order_relaxed);
 
-#if MYLIB_PERF_TIMELINE
+#if DSWY_PERF_TIMELINE
     // 【T1】性能时间戳总体抽象的后端挂载（幂等，多次 register_backend 无害）。
     // 两步：① 装惰性解析钩子（注册期还没有设备，不能在此时建设备/建 query heap）；
     //       ② 把进程级单例登记进抽象层槽位，使 debug::get_perf_timeline() 立刻

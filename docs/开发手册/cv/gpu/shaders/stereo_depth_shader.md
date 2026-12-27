@@ -138,7 +138,7 @@ Census（④）不在上述序列内：它是主链路之前的独立预计算�
 | `binding = 0` | `src_image` | r8 | readonly | 灰度源图（归一化 `[0,1]`，左右目各调一次） |
 | `binding = 1` | `census_image` | rg32ui | writeonly | 输出描述子图，`x` = bit 0..31，`y` = bit 32..47 |
 
-> ⚠️ 输出必须是整数格式（`r32g32_uint`），不能用 `r32g32_float` 或 `r16g16b16a16_float` 承载位串：浮点格式的线性过滤与 NaN/规格化处理会破坏位模式，且 `uvec2` 到 `vec4` 的隐式转换会丢精度。RHI 侧对整数格式已强制 `GL_NEAREST`（[../../../../include/rhi/opengl/gl_resources.h](../../../../include/rhi/opengl/gl_resources.h) 的纹理构造分支），采样不会被插值破坏。
+> ⚠️ 输出必须是整数格式（`r32g32_uint`），不能用 `r32g32_float` 或 `r16g16b16a16_float` 承载位串：浮点格式的线性过滤与 NaN/规格化处理会破坏位模式，且 `uvec2` 到 `vec4` 的隐式转换会丢精度。RHI 侧对整数格式已强制 `GL_NEAREST`（[../../../../../include/rhi/opengl/gl_resources.h](../../../../../include/rhi/opengl/gl_resources.h) 的纹理构造分支），采样不会被插值破坏。
 
 ### 2.5 Census 主匹配（⑤）
 

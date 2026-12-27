@@ -1,8 +1,13 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 #include "../resources.h"
 #include "../types.h"
-#include "../../debug/env.hpp"  // T3：统一 env 解析 mylib::debug::env_on
+#include "../../debug/env.hpp"  // T3：统一 env 解析 dswy::debug::env_on
 #include "gl_resources.h"
 #include "gl_shader.h"
 #include "gl_pipeline.h"
@@ -15,6 +20,29 @@
 #include <functional>
 #include <cstdlib>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// 本地兼容读取（别名区）：历史无前缀旧键 RHI_GL_*
+namespace rhi {
+namespace compat {
+inline bool gl_dispatch_debug_log_env() {
+    return dswy::debug::env_on_compat(DSWY_RHI_GL_DISPATCH_DEBUG_LOG, RHI_GL_DISPATCH_DEBUG_LOG);
+}
+inline bool gl_dispatch_full_error_check_env() {
+    return dswy::debug::env_on_compat(DSWY_RHI_GL_FULL_ERROR_CHECK, RHI_GL_FULL_ERROR_CHECK);
+}
+inline bool gl_uav_barrier_all_bits_env() {
+    return dswy::debug::env_on_compat(DSWY_RHI_GL_LEGACY_ALL_BARRIERS, RHI_GL_LEGACY_ALL_BARRIERS);
+}
+} // namespace compat
+} // namespace rhi
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace opengl {
 
@@ -25,11 +53,11 @@ namespace opengl {
     // 环境变量不带 MYLIB 前缀（RHI_* 旁路），全集登记见
     // docs/开发手册/rhi/debug/README.md 统一映射表。
     // V1：逐 dispatch 日志（创建/开始/结束/销毁命令缓冲区 + glDispatchCompute 日志）
-    inline bool gl_dispatch_debug_log = mylib::debug::env_on("RHI_GL_DISPATCH_DEBUG_LOG");
+    inline bool gl_dispatch_debug_log = ::rhi::compat::gl_dispatch_debug_log_env();
     // V2：逐 dispatch 前后全量 glGetError（诊断）；关 = 绑定段末/批尾统一一次探测
-    inline bool gl_dispatch_full_error_check = mylib::debug::env_on("RHI_GL_FULL_ERROR_CHECK");
+    inline bool gl_dispatch_full_error_check = ::rhi::compat::gl_dispatch_full_error_check_env();
     // V3：uav_barrier 回退 GL_ALL_BARRIER_BITS 旧行为（含关闭同段去重的掩码覆盖判定）
-    inline bool gl_uav_barrier_all_bits = mylib::debug::env_on("RHI_GL_LEGACY_ALL_BARRIERS");
+    inline bool gl_uav_barrier_all_bits = ::rhi::compat::gl_uav_barrier_all_bits_env();
 
     // OpenGL命令缓冲区实现
     class gl_command_buffer : public command_buffer {
@@ -812,12 +840,12 @@ namespace opengl {
 
         bool submit_and_wait() override {
             // N3 观测：与 DX12 wait_for_queue 对称记一次 fence/同步等待
-            // T1：MYLIB_PERF_FENCE_STATS=0 时本段整段消失（见 rhi/types.h）
+            // T1：DSWY_PERF_FENCE_STATS=0 时本段整段消失（见 rhi/types.h）
             // T2-A B2：跨线程时执行线程只发射 + 登记 fence，调用方等完成信号；
             // 执行线程空闲轮询推进，队列不再被 glFinish 节拍化。
             auto& ex = gl_submit_executor::instance();
             if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
-#if MYLIB_PERF_FENCE_STATS
+#if DSWY_PERF_FENCE_STATS
                 note_fence_wait();
                 fence_wait_elapsed waited;
 #endif
@@ -831,7 +859,7 @@ namespace opengl {
             // 执行线程（或无执行线程的旧行为）：原地 glFinish；等待前后各泵一次，
             // 推进其它线程排队的投递，避免本线程长等待时队列饿死。执行线程是唯一
             // 执行者，没有别的线程可代等，故此处保留同步等待（关闭态逐位一致）。
-#if MYLIB_PERF_FENCE_STATS
+#if DSWY_PERF_FENCE_STATS
             note_fence_wait();
             fence_wait_elapsed waited;
 #endif
@@ -889,9 +917,9 @@ namespace opengl {
                 // submit_deferred 分支内，该分支无外层 guard）——套与 wait 路径一致的
                 // batch_tail 计数 guard，防止本次等待被错记 other 桶
                 fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
-                // T1：MYLIB_PERF_FENCE_STATS=0 时埋点整段消失（guard 保留：只是
+                // T1：DSWY_PERF_FENCE_STATS=0 时埋点整段消失（guard 保留：只是
                 // 线程局部 kind 标记，不影响控制流）
-#if MYLIB_PERF_FENCE_STATS
+#if DSWY_PERF_FENCE_STATS
                 note_fence_wait();
                 fence_wait_elapsed waited;  // T5-R0：耗时入桶（析构早于 fg，kind 正确）
 #endif
@@ -923,7 +951,7 @@ namespace opengl {
         }
 
         // 两后端重试契约一致（与 compute_shader.h wait_deferred_internal 注释同步表述）：
-        // 成功才消费句柄（一次性）；超时/失败**保留**待等句柄不删除，调用方可原 token 重试
+        // 成功才消费句柄（一次性）；超时/失败保留待等句柄不删除，调用方可原 token 重试
         // （GL=sync 对象保留在册、DX12=fence 值重复等待天然有效）。
         bool wait_deferred(uint64_t token) override {
             if (token == k_deferred_invalid_token || token == k_deferred_completed_token) {
@@ -940,8 +968,8 @@ namespace opengl {
                 print(MES::_err, "<OpenGL_Command_Buffer> 延迟等待失败: token 不是本缓冲在册的待等 sync");
                 return false;
             }
-            // T1：MYLIB_PERF_FENCE_STATS=0 时埋点整段消失（见 rhi/types.h）
-#if MYLIB_PERF_FENCE_STATS
+            // T1：DSWY_PERF_FENCE_STATS=0 时埋点整段消失（见 rhi/types.h）
+#if DSWY_PERF_FENCE_STATS
             note_fence_wait();
 #endif
             GLenum st = GL_WAIT_FAILED;
@@ -971,7 +999,7 @@ namespace opengl {
         bool wait_fence_blocking(GLsync sync, GLenum& st) {
             {
                 // T5-R0：耗时只圈住 glClientWaitSync 阻塞段（后续错误打印/删句柄不入桶）
-#if MYLIB_PERF_FENCE_STATS
+#if DSWY_PERF_FENCE_STATS
                 fence_wait_elapsed waited;
 #endif
                 // FLUSH_COMMANDS：确保本上下文未刷新命令进入驱动，fence 才可能被推进

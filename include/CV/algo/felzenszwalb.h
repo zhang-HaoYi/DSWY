@@ -1,9 +1,26 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
+
 #include <opencv2/core.hpp>
 #include <vector>
 #include "CV/error.h"
-#include "mylib/result.hpp"
+#include "dswy/result.hpp"
 
 namespace CV::algo {
 
@@ -22,7 +39,7 @@ struct Edge {
 // k         超参数：100 精细 / 300 中等 / 500 粗略（默认 125）
 // min_size  最小区域大小（默认 200）
 // colored   true 返回彩色标签图，false 返回整数标签图
-mylib::result<cv::Mat, cv_error> felzenszwalb(
+DSWY_API dswy::result<cv::Mat, cv_error> felzenszwalb(
     const cv::Mat& img,
     float sigma = 0.8f,
     float k = 125.0f,
@@ -30,11 +47,11 @@ mylib::result<cv::Mat, cv_error> felzenszwalb(
     bool colored = false);
 
 // 从标签图提取各区域的裁剪图
-mylib::result<std::vector<cv::Mat>, cv_error> get_mats_from_labels(
+DSWY_API dswy::result<std::vector<cv::Mat>, cv_error> get_mats_from_labels(
     const cv::Mat& image, const cv::Mat& labels);
 
 // 从彩色分割图提取各区域的裁剪图
-mylib::result<std::vector<cv::Mat>, cv_error> get_mats_from_colored(
+DSWY_API dswy::result<std::vector<cv::Mat>, cv_error> get_mats_from_colored(
     const cv::Mat& image, const cv::Mat& colored);
 
 // 轻量辅助函数（inline）

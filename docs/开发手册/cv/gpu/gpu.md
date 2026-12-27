@@ -24,7 +24,7 @@
 | 在调用链中的位置 | 最外层。用户代码 → `CV::gpu::xxx` → `ComputeManager` → `GpuBackend` → 后端 impl（GL / DX12）→ RHI |
 | 设计要点 1 | 无状态。所有函数都是对单例的转发，不需要构造对象，也没有配置项 |
 | 设计要点 2 | 回退策略按算子分别决定，不统一（见 §5.1 矩阵）。这是本模块最需要记住的一张表 |
-| 设计要点 3 | 失败信号统一是"空 `cv::Mat` / 空 `vector`"，不使用 `mylib::result`，也不返回 `cv_error`。与 `scaling`/`interpolation` 的 `result` 风格不同 |
+| 设计要点 3 | 失败信号统一是"空 `cv::Mat` / 空 `vector`"，不使用 `dswy::result`，也不返回 `cv_error`。与 `scaling`/`interpolation` 的 `result` 风格不同 |
 | 与 `gpu_backend.h` 的关系 | 本头 include 的是 `gpu_backend_decl.h`，不是 `gpu_backend.h`。头文件第 3-5 行注释给出原因，见 §2 |
 
 <a id="2"></a>
@@ -50,7 +50,7 @@ gpu.h
 
 > ⚠️ 本头刻意不 include `gpu_backend.h`。源码注释给出的两条理由：`gpu_backend.h` 的 header-only 分支里 `ComputeManager` 成员是 `inline` 定义，与 `gpu_backend.obj`（库模式实现）同时进入链接会产生 `LNK2005` 重复定义；且两个分支的类布局不一致（header-only 分支的成员集比 `gpu_backend_decl.h` 少 6 个 dispatcher 与缓存成员）。若你的工程需要 header-only 形态，只能二选一，不能同时包含两者。详见 [gpu_backend.md](./gpu_backend.md) §2。
 
-链接：`mylib_CV`（含 `src/CV/gpu/gpu_backend.cpp`），PUBLIC 依赖 `mylib_rhi`、`mylib_message`。
+链接：`dswy_CV`（含 `src/CV/gpu/gpu_backend.cpp`），PUBLIC 依赖 `dswy_rhi`、`dswy_message`。
 
 <a id="3"></a>
 ## 3. 类型定义
@@ -253,7 +253,7 @@ Meyers 单例（函数局部 static）。构造函数与析构函数都是 priva
 <a id="6"></a>
 ## 6. 完整示例
 
-以下示例含全部所需 `#include`，可直接编译（需 OpenCV 与 RHI，且 `mylib_CV` 已链接）。运行结果依赖具体 GPU 设备与驱动，未在本环境运行验证。
+以下示例含全部所需 `#include`，可直接编译（需 OpenCV 与 RHI，且 `dswy_CV` 已链接）。运行结果依赖具体 GPU 设备与驱动，未在本环境运行验证。
 
 ```cpp
 #include "CV/gpu/gpu.h"
@@ -336,7 +336,7 @@ int main() {
 ## 7. 常见问题
 
 **Q1：`initialize()` 返回 `false`，日志是"没有可用的GPU后端"。**
-`rhi::backend_registry::instance().is_backend_registered` 对 DX12 与 OpenGL 都返回假。`GpuBackend::initialize` 开头会调 `rhi::force_register_all()` 主动注册（源码注释说明原因：静态库链接时静态注册实例可能被链接器裁剪），若仍为 0 个，说明 RHI 后端目标没有进入链接。检查工程是否链接了 `mylib_rhi` 及其后端源文件，日志首行会打印注册了几个后端。
+`rhi::backend_registry::instance().is_backend_registered` 对 DX12 与 OpenGL 都返回假。`GpuBackend::initialize` 开头会调 `rhi::force_register_all()` 主动注册（源码注释说明原因：静态库链接时静态注册实例可能被链接器裁剪），若仍为 0 个，说明 RHI 后端目标没有进入链接。检查工程是否链接了 `dswy_rhi` 及其后端源文件，日志首行会打印注册了几个后端。
 
 **Q2：`initialize(gpu_backend_type::vulkan)` 返回 `false`。**
 `select_backend` 对非 `none` 的入参直接返回该值（不做可用性检查），随后 `create_context` 的 `switch` 只处理 `directx12`（仅 Windows）与 `opengl`，`vulkan` 与 `cpu` 落 `default` 返回 `nullptr`，打 err"创建上下文失败"。枚举里的 `vulkan`/`cpu` 是占位值，当前无实现。

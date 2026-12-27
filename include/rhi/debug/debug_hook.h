@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 // ============================================================================
 // R2 接线钩子（方案 section 6 R2 任务 1）
 //
@@ -17,17 +22,25 @@
 //   DX12 缓冲池会退化成「直接创建」分支 ⇒ 行为改变，违反 C4。
 //   故包装必须显式开启（rhi::debug::debug_layer::enable()），默认透明。
 //
-// 关闭态（RHI_DEBUG_ENABLE == 0）：本头整体为空 —— 不产生槽位、不产生符号、
+// 关闭态（DSWY_RHI_DEBUG_ENABLE == 0）：本头整体为空 —— 不产生槽位、不产生符号、
 // 不产生字符串（C3）。context.h 的调用点同样整段在 #if 内，关闭构型的
 // create() 与基线逐位一致（C4）。
 // ============================================================================
 #include "rhi_debug_config.h"
 
-#if RHI_DEBUG_ENABLE // whole-head wrap: closed state => this header is empty
+#if DSWY_RHI_DEBUG_ENABLE // whole-head wrap: closed state => this header is empty
 
 #include <atomic>
 #include <memory>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 
 class context;   // 前向声明：本头不依赖 context.h（避免循环包含）
@@ -56,4 +69,4 @@ inline context_wrap_fn get_context_wrapper() noexcept {
 } // namespace debug
 } // namespace rhi
 
-#endif // RHI_DEBUG_ENABLE -- whole-head wrap end
+#endif // DSWY_RHI_DEBUG_ENABLE -- whole-head wrap end

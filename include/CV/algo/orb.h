@@ -1,11 +1,28 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
+
 #include <opencv2/core.hpp>
 #include <opencv2/features2d.hpp>   // cv::ORB
 #include <opencv2/imgproc.hpp>      // cv::CLAHE
 #include <vector>
 #include "CV/error.h"
-#include "mylib/result.hpp"
+#include "dswy/result.hpp"
 
 namespace CV::algo {
 
@@ -42,17 +59,17 @@ struct OrbResult {
 };
 
 // ORB 检测器：内部复用 ORB 实例与 Mat 缓冲，适合逐帧调用
-class OrbDetector {
+class DSWY_API OrbDetector {
 public:
     explicit OrbDetector(const OrbConfig& cfg = {});
 
     // 提取 ORB 特征 + 描述子；mask 为空即全图有效
-    mylib::result<OrbResult, cv_error> detect_and_compute(
+    dswy::result<OrbResult, cv_error> detect_and_compute(
         const cv::Mat& image,
         const cv::Mat& mask = cv::Mat());
 
     // 仅检测关键点（不计算描述子）；mask 为空即全图有效
-    mylib::result<std::vector<cv::KeyPoint>, cv_error> detect(
+    dswy::result<std::vector<cv::KeyPoint>, cv_error> detect(
         const cv::Mat& image,
         const cv::Mat& mask = cv::Mat());
 
@@ -73,30 +90,30 @@ private:
 // ── 便捷自由函数：内部转发 OrbDetector（每次调用独立实例） ──
 
 // 提取 ORB 特征 + 描述子
-mylib::result<OrbResult, cv_error> orb_detect_and_compute(
+DSWY_API dswy::result<OrbResult, cv_error> orb_detect_and_compute(
     const cv::Mat& image,
     const OrbConfig& cfg = {},
     const cv::Mat& mask = cv::Mat());
 
 // 仅检测关键点（不计算描述子）
-mylib::result<std::vector<cv::KeyPoint>, cv_error> orb_detect(
+DSWY_API dswy::result<std::vector<cv::KeyPoint>, cv_error> orb_detect(
     const cv::Mat& image,
     const OrbConfig& cfg = {},
     const cv::Mat& mask = cv::Mat());
 
 // 匹配两组描述子（BFMatcher，Hamming 距离，交叉检查）
-mylib::result<std::vector<cv::DMatch>, cv_error> orb_match(
+DSWY_API dswy::result<std::vector<cv::DMatch>, cv_error> orb_match(
     const cv::Mat& desc1,
     const cv::Mat& desc2);
 
 // 良好匹配筛选（KNN + Lowe's ratio test）
-mylib::result<std::vector<cv::DMatch>, cv_error> orb_match_good(
+DSWY_API dswy::result<std::vector<cv::DMatch>, cv_error> orb_match_good(
     const cv::Mat& desc1,
     const cv::Mat& desc2,
     float ratio_thresh = 0.75f);
 
 // 近似最近邻匹配（FLANN + LSH 索引，要求 CV_8U 描述子，大规模特征时优于 BF）
-mylib::result<std::vector<cv::DMatch>, cv_error> orb_match_flann(
+DSWY_API dswy::result<std::vector<cv::DMatch>, cv_error> orb_match_flann(
     const cv::Mat& desc1,
     const cv::Mat& desc2,
     float ratio_thresh = 0.75f);

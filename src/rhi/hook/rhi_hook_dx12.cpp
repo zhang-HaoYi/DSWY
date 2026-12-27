@@ -14,7 +14,7 @@
 
 #include "rhi/hook/rhi_hook.h"
 
-#if RHI_HOOK_ENABLE && (defined(_WIN32) || defined(_WIN64))
+#if DSWY_RHI_HOOK_ENABLE && (defined(_WIN32) || defined(_WIN64))
 
 #include "rhi/hook/rhi_hook_types.h"
 #include "rhi/hook/dx12_present_hook.h"
@@ -169,4 +169,4 @@ namespace hook {
 } // namespace hook
 } // namespace rhi
 
-#endif // RHI_HOOK_ENABLE && Windows
+#endif // DSWY_RHI_HOOK_ENABLE && Windows

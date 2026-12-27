@@ -38,7 +38,7 @@ orb.h
 ├── <opencv2/imgproc.hpp>（cv::CLAHE）
 ├── <vector>
 ├── #include "CV/error.h"
-└── #include "mylib/result.hpp"
+└── #include "dswy/result.hpp"
 ```
 
 实现文件额外依赖：`<opencv2/features2d.hpp>`（`BFMatcher`/`FlannBasedMatcher`/`LineSegmentDetector`）、`message/print.hpp`。
@@ -80,8 +80,8 @@ orb.h
 | 成员 | 签名 |
 |---|---|
 | 构造 | `explicit OrbDetector(const OrbConfig& cfg = {})` |
-| 检测+描述 | `mylib::result<OrbResult, cv_error> detect_and_compute(const cv::Mat& image, const cv::Mat& mask = cv::Mat())` |
-| 仅检测 | `mylib::result<std::vector<cv::KeyPoint>, cv_error> detect(const cv::Mat& image, const cv::Mat& mask = cv::Mat())` |
+| 检测+描述 | `dswy::result<OrbResult, cv_error> detect_and_compute(const cv::Mat& image, const cv::Mat& mask = cv::Mat())` |
+| 仅检测 | `dswy::result<std::vector<cv::KeyPoint>, cv_error> detect(const cv::Mat& image, const cv::Mat& mask = cv::Mat())` |
 | private | `prepare_gray`、`grid_select`，成员 `cfg_` / `orb_` / `clahe_` / `gray_buf_` / `last_logged_count_` |
 
 <a id="4"></a>
@@ -99,7 +99,7 @@ orb.h
 ### 4.2 `detect_and_compute`
 
 ```cpp
-mylib::result<OrbResult, cv_error> detect_and_compute(
+dswy::result<OrbResult, cv_error> detect_and_compute(
     const cv::Mat& image, const cv::Mat& mask = cv::Mat());
 ```
 
@@ -154,9 +154,9 @@ mylib::result<OrbResult, cv_error> detect_and_compute(
 ### 4.5 自由函数
 
 ```cpp
-mylib::result<OrbResult, cv_error> orb_detect_and_compute(
+dswy::result<OrbResult, cv_error> orb_detect_and_compute(
     const cv::Mat& image, const OrbConfig& cfg = {}, const cv::Mat& mask = cv::Mat());
-mylib::result<std::vector<cv::KeyPoint>, cv_error> orb_detect(
+dswy::result<std::vector<cv::KeyPoint>, cv_error> orb_detect(
     const cv::Mat& image, const OrbConfig& cfg = {}, const cv::Mat& mask = cv::Mat());
 ```
 
@@ -165,7 +165,7 @@ mylib::result<std::vector<cv::KeyPoint>, cv_error> orb_detect(
 ### 4.6 `orb_match`（BF）
 
 ```cpp
-mylib::result<std::vector<cv::DMatch>, cv_error> orb_match(
+dswy::result<std::vector<cv::DMatch>, cv_error> orb_match(
     const cv::Mat& desc1, const cv::Mat& desc2);
 ```
 
@@ -178,7 +178,7 @@ mylib::result<std::vector<cv::DMatch>, cv_error> orb_match(
 ### 4.7 `orb_match_good`（KNN + Lowe ratio）
 
 ```cpp
-mylib::result<std::vector<cv::DMatch>, cv_error> orb_match_good(
+dswy::result<std::vector<cv::DMatch>, cv_error> orb_match_good(
     const cv::Mat& desc1, const cv::Mat& desc2, float ratio_thresh = 0.75f);
 ```
 
@@ -191,7 +191,7 @@ mylib::result<std::vector<cv::DMatch>, cv_error> orb_match_good(
 ### 4.8 `orb_match_flann`（FLANN + LSH）
 
 ```cpp
-mylib::result<std::vector<cv::DMatch>, cv_error> orb_match_flann(
+dswy::result<std::vector<cv::DMatch>, cv_error> orb_match_flann(
     const cv::Mat& desc1, const cv::Mat& desc2, float ratio_thresh = 0.75f);
 ```
 

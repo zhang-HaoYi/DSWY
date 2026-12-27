@@ -36,11 +36,11 @@
 lanczos.h
 ├── <cmath>（+ #define _USE_MATH_DEFINES / M_PI 兜底宏）
 ├── <opencv2/opencv.hpp>
-├── #include "mylib/result.hpp"   → include/mylib/result.hpp
+├── #include "dswy/result.hpp"   → include/dswy/result.hpp
 └── #include "CV/error.h"         → include/CV/error.h
 ```
 
-实现文件额外依赖 `message/print.hpp`（空输入时打 `_err` 日志）。链接目标：`mylib_CV`。
+实现文件额外依赖 `message/print.hpp`（空输入时打 `_err` 日志）。链接目标：`dswy_CV`。
 
 <a id="3"></a>
 ## 3. 类型定义
@@ -76,7 +76,7 @@ inline float lanczos_kernel(float x, int window);
 签名（逐字）：
 
 ```cpp
-mylib::result<cv::Mat, cv_error> lanczos(
+dswy::result<cv::Mat, cv_error> lanczos(
     const cv::Mat& src, int dst_width, int dst_height, int window = 3);
 ```
 
@@ -116,7 +116,7 @@ mylib::result<cv::Mat, cv_error> lanczos(
 签名（逐字）：
 
 ```cpp
-mylib::result<cv::Mat, cv_error> preserve_luminance(
+dswy::result<cv::Mat, cv_error> preserve_luminance(
     const cv::Mat& src, const cv::Mat& dst);
 ```
 

@@ -158,7 +158,7 @@ T4 补充（A2/A3/A4 UI、引擎、CV 侧收口；C8 裁定：UI 侧保持调用
 
 ### 4.6 B4 观测读数
 
-`MYLIB_PERF_FENCE_STATS`（缺省 1）下新增三组纯观测读数（`include/rhi/types.h` / `src/rhi/fence_wait_counter.cpp`）：
+`DSWY_PERF_FENCE_STATS`（缺省 1）下新增三组纯观测读数（`include/rhi/types.h` / `src/rhi/fence_wait_counter.cpp`）：
 
 | 读数 | 含义 | 关闭态 |
 |---|---|---|
@@ -198,8 +198,10 @@ T4 补充（A2/A3/A4 UI、引擎、CV 侧收口；C8 裁定：UI 侧保持调用
 
 | 环境变量 | 缺省 | 作用 |
 |---|---|---|
-| `RHI_GL_SUBMIT_EXECUTOR` | `1`（开） | `0` = 关闭：所有 post 原地执行，行为回到旧路径（旧路径本就无跨线程安全保障，关闭态不新增也不修复该问题） |
+| `DSWY_RHI_GL_SUBMIT_EXECUTOR` | `1`（开） | 值首字符为 `0` 即关闭（其余值如 `1`/`off` 视为开）：所有 post 原地执行，行为回到旧路径（旧路径本就无跨线程安全保障，关闭态不新增也不修复该问题） |
 
+读取口径：规范键 `DSWY_RHI_GL_SUBMIT_EXECUTOR` 优先（含同名 `MYLIB_RHI_GL_SUBMIT_EXECUTOR` 回退），
+仅规范键未设置时回退历史旧键 `RHI_GL_SUBMIT_EXECUTOR`；判定保持基线首字符语义（`v[0] == '0'` 关闭）。
 进程启动时读一次，运行中改环境变量无效；全集登记见
 [../debug/README.md](../debug/README.md) 统一映射表。
 
@@ -228,7 +230,7 @@ B4 读数（`fence_poll_count` / `fence_poll_us` / `fence_poster_wait_us`）。
 - 触碰 thread_local 绑定态 bs() 的段不得整体投递（见 §4.5），否则会在执行线程上
   改到别人的绑定态。
 - 错误取走必须与发射同线程：把 take_last_error 留在投递方会读到空串，GL 错误静默丢失。
-- 关闭态（RHI_GL_SUBMIT_EXECUTOR=0）不提供跨线程安全：多线程发射仍依赖调用方自己的
+- 关闭态（DSWY_RHI_GL_SUBMIT_EXECUTOR 首字符为 0，或旧键 RHI_GL_SUBMIT_EXECUTOR 同口径）不提供跨线程安全：多线程发射仍依赖调用方自己的
   线程亲和纪律。
 - 交接（make_current_on_thread）要求旧持有线程已释放上下文；本设施只串行化归属改写，
   不会替旧持有线程解绑。- 死锁窗口：投递方在持有 frame_slot 互斥（frame_slot::m）期间投递并阻塞等待，若执行

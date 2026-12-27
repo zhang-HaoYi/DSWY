@@ -7,7 +7,7 @@
 
 RHI 调试层的**退出报告**：在调试上下文析构或显式 `shutdown()` 时，汇总一份运行期统计并输出。
 
-整头受 `#if RHI_DEBUG_ENABLE` 包裹 —— 关闭态不产生任何类型、函数、字符串（C3）。
+整头受 `#if DSWY_RHI_DEBUG_ENABLE` 包裹 —— 关闭态不产生任何类型、函数、字符串（C3）。
 
 ## 2. 引入方式与依赖
 
@@ -57,8 +57,8 @@ RHI 调试层的**退出报告**：在调试上下文析构或显式 `shutdown()
 
 | 条件 | 目标 |
 |---|---|
-| 未设 `MYLIB_RHI_DEBUG_REPORT` | `stderr` |
-| 设了 `MYLIB_RHI_DEBUG_REPORT=<路径>` | `fopen(path, "ab")` 追加写的显式文件句柄 |
+| 未设 `DSWY_RHI_DEBUG_REPORT` | `stderr` |
+| 设了 `DSWY_RHI_DEBUG_REPORT=<路径>` | `fopen(path, "ab")` 追加写的显式文件句柄 |
 
 格式（实测输出）：
 

@@ -64,7 +64,7 @@
 | `#include` | `unordered_map` | 由源码声明引入 |
 | `#include` | `unordered_set` | 由源码声明引入 |
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 
@@ -150,7 +150,7 @@
 
 ### `struct descriptor_write_key`
 
-强制全部指纹恒同 + RHI_DESC_CACHE_NO_BUCKET_COMPARE=1 跳过二次比对可复现错命中
+强制全部指纹恒同 + DSWY_RHI_DESC_CACHE_NO_BUCKET_COMPARE=1 跳过二次比对可复现错命中
 
 字段：
 
@@ -595,10 +595,10 @@
 
 ## 9. T15 增补（2026-12-23）：描述符缓存容量、旧纪元清理与 O(1) 计数
 
-- **缓存容量**：`descriptor_cache_capacity()` 取代常量 `k_descriptor_cache_max=256`。DX12 缺省 4096，GL 恒 256（GL 描述符集持有 buffer 的 shared_ptr，扩大会延长 GL 缓冲寿命）。开关 `MYLIB_RHI_DESC_CACHE_LARGE`：缺省开；精确 "0" 回退 256（每次容量检查读 env），仅 DX12 生效。
+- **缓存容量**：`descriptor_cache_capacity()` 取代常量 `k_descriptor_cache_max=256`。DX12 缺省 4096，GL 恒 256（GL 描述符集持有 buffer 的 shared_ptr，扩大会延长 GL 缓冲寿命）。开关 `DSWY_RHI_DESC_CACHE_LARGE`：缺省开；精确 "0" 回退 256（每次容量检查读 env），仅 DX12 生效。
 - **O(1) 条目计数**：新增 `descriptor_cache_entries_`（插入 +1、清空归零），替换旧 `descriptor_cache_entry_count()` 的每次 miss 遍历全表求和；大容量下后者每 epoch 约 900 miss × 数千条（打点实测约 18 ms/epoch，计入 ensure_ns 未计入分项）。
 - **旧纪元条目清理**：`ensure_descriptor_set` 发现 `pool_generation` 与上次清理时的纪元不同（`last_purged_generation_`）时，移除所有 `key.pool_generation != pool_gen` 的条目并同步计数/打点。依据：完整键比对要求纪元相等，旧纪元条目不可能再命中；不清会累积到容量上限后一次性清空（实测一次约 53 ms 尖峰）。GL 池纪元恒 0，初值 0，不触发清理。
-- **打点**：`MYLIB_T15_PROF=1`（精确 "1"）时 `ensure_descriptor_set` 分项计时（probe_ns 排序/指纹/查桶、miss 的 alloc/write/insert）、`record_batch_dispatch` 计时（rec_ns）、dispatch 计数；每批尾 `end_batch_submit_internal` 向 stderr 输出 `[t15-prof][cs_batch]`（增量）；进程退出输出 `[t15-prof][cs_total]`（**累计总量**，由首次 `enabled()` 经 `std::atexit` 登记，计数/打印互斥对象堆分配不析构，不依赖静态析构次序）；关闭态仅一次 static bool 判断。
+- **打点**：`DSWY_RHI_T15_PROF=1`（精确 "1"）时 `ensure_descriptor_set` 分项计时（probe_ns 排序/指纹/查桶、miss 的 alloc/write/insert）、`record_batch_dispatch` 计时（rec_ns）、dispatch 计数；每批尾 `end_batch_submit_internal` 向 stderr 输出 `[t15-prof][cs_batch]`（增量）；进程退出输出 `[t15-prof][cs_total]`（**累计总量**，由首次 `enabled()` 经 `std::atexit` 登记，计数/打印互斥对象堆分配不析构，不依赖静态析构次序）；关闭态仅一次 static bool 判断。
 - **deferred 在途安全（T18 修复）**：`end_batch_submit_deferred` 成功后 pending 期间不再重置 `s.ctx`，其 entries 的 `entry.set` shared_ptr 钉住批内描述符集及共享 slab 槽位；描述符缓存按旧纪元清理/容量清空只丢缓存引用，不释放或复用在途 set 的槽位。`wait_deferred_locked` 在 GPU 确认完成后才释放 `s.ctx`（槽位随之可回收）；等待失败保留待等项与 ctx 以便重试，析构/关停兜底仍先等 GPU。非批单算子 dispatch 在 pending 期间仍允许（其 submit_and_wait 为全队列同步，P2-3）。测试：`test_rhi_dx12` 的 `deferred_batch_descriptor_sets_pinned_until_wait`（旧纪元清理 + 新 set 分配，pending 不复用、wait 后回收）与 `deferred_batch_survives_capacity_clear`（256 容量清空，pending 不复用、wait 后回收、GPU 输出校验）。
 - **实测（zhizhiworkroom batch8 5 epoch）**：hits 248 / misses 4612；池纪元 gen 每 epoch 值 +2（5 epoch 观测 2/4/6/8/10；每 epoch 一次旧纪元清理事件），因此跨代命中极少，miss 主要来自旧键纪元失效；清理后 cache_cur 自 1 增至峰值 925、末值 348；ensure 合计从 1919.7 ms 降到 67.6 ms（5 epoch，约 13.5 ms/epoch、1.7 ms/图），cmd 录制合计 15.9 ms（约 0.4 ms/图），ensure+cmd 约 2.1 ms/图。同窗配对 A/B 与回归见 `rhi/directx12/dx12_descriptor_set.md` §7 与 `ai/neural_network/v3/train.md` §13.25。
 - **遗留**：池纪元每 epoch 2 次推进使缓存无法跨 epoch 命中；精确到资源实例的 liveness 键需要在 rhi::buffer 暴露实例身份（超出 T15 范围，登记为后续方向）。

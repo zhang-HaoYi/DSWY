@@ -10,12 +10,12 @@
 //   4. sampler 原生创建
 //   5. C4 溢出三接口状态机 + 使用期数值一致性（set_overflow/release_storage/
 //      ensure_storage/is_storage_released）
-//   6. **C4 端到端触发链路**（对齐 GL 调用方路径）：池按脚本化显存使用率进入
+//   6. C4 端到端触发链路（对齐 GL 调用方路径）：池按脚本化显存使用率进入
 //      溢出模式 → acquire → upload → readback 数值一致 → 回池 retire 释放
-//      VRAM → 复用 → 退出溢出恢复驻留；**溢出模式下数值一致性断言**，
+//      VRAM → 复用 → 退出溢出恢复驻留；溢出模式下数值一致性断言，
 //      不复刻 GL「驱逐在用缓冲→数值归零」缺陷。
 //
-// 运行环境：ctest 注册带 MYLIB_RHI_VK_VALIDATION=1。
+// 运行环境：ctest 注册带 DSWY_RHI_VK_VALIDATION=1。
 // ==============================================================================
 
 #include "debug/test.hpp"

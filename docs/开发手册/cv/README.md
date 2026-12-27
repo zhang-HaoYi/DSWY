@@ -1,8 +1,8 @@
 # cv 分支开发手册
 
 > 适用范围：`My_lib/include/CV/` 与 `My_lib/src/CV/`
-> 职责分工：CV 分支提供图像处理（缩放/锐化）、光流帧插值、图像哈希检索、特征检测与匹配、图像分割、图表绘制、图像 IO、相机采集与深度伪彩渲染、屏幕捕获与 GPU 加速计算后端，共 9 个子模块群 45 个源模块。
-> 手册拆分方案：每个 `.h` 模块对应一本手册，目录与源码树同构。根级入口见 [cv.md](./cv.md) 与 [error.md](./error.md)；`concepts/` 类型约束、`scaling/` 缩放、`interpolation/` 插帧、`hash/` 哈希、`algo/` 算法、`io/` 读写、`plot/` 绘图、`camera/` 相机、`capture/` 捕获、`gpu/`（含 `gpu/shaders/`）GPU 后端各成子目录。
+> 职责分工：CV 分支提供图像处理（缩放/锐化）、光流帧插值、图像哈希检索、特征检测与匹配、图像分割、图表绘制、图像 IO、相机采集与深度伪彩渲染、屏幕捕获与 GPU 加速计算后端，共 10 个子模块群、49 个公共头文件、20 个实现 .cpp（计数按 include/CV 与 src/CV 实际文件核对）。
+> 手册拆分方案：每个 `.h` 模块对应一本手册，目录与源码树同构（`capture/screenshot.md` 同时覆盖 `screenshot.h` 与 `screenshot_scheme.h`）。根级入口见 [cv.md](./cv.md) 与 [error.md](./error.md)；`concepts/` 类型约束、`scaling/` 缩放、`interpolation/` 插帧、`hash/` 哈希、`algo/` 算法、`io/` 读写、`plot/` 绘图、`camera/` 相机、`capture/` 捕获、`gpu/`（含 `gpu/shaders/`）GPU 后端各成子目录。
 
 ## 1. 这个分支是什么
 
@@ -21,7 +21,7 @@ CV 分支解决以下几件事：
 | 约定 | 说明 |
 |---|---|
 | 命名空间 | 全部包在 `namespace CV` 下，子模块逐级嵌套（`CV::scaling`、`CV::gpu::shaders` 等） |
-| 返回值 | 除 GPU 后端与相机采集类外，处理函数一律返回 `mylib::result<T, cv_error>`（见 [error.md](./error.md)），不抛异常 |
+| 返回值 | 除 GPU 后端与相机采集类外，处理函数一律返回 `dswy::result<T, cv_error>`（见 [error.md](./error.md)），不抛异常 |
 | 错误枚举 | 统一使用 `CV::cv_error`，描述文本由 `cv_error_message()` 提供 |
 | 图像容器 | 8 位 `cv::Mat` 是默认载体；泛型接口经 `ReadableImage`/`ContiguousImage` concept 约束（见 [concepts/image_concepts.md](./concepts/image_concepts.md)） |
 | 颜色约定 | `cv::Mat` 按 OpenCV BGR/BGRA 语义；仅 `io/stb_image` 边界做 RGB↔BGR 转换（stb 内部是 RGB） |
@@ -65,6 +65,7 @@ CV 分支解决以下几件事：
 | `include/CV/camera/stereo_camera.h` | camera | `StereoCamera`：拼接帧拆分 + GPU/CPU 深度 + 标定换算公制米 |
 | `include/CV/camera/realsense_camera.h` | camera | `RealSenseCamera`：Intel RealSense 四路硬件同步流 + `enumerate_realsense_devices` |
 | `include/CV/camera/depth_colormap.h` | camera | 深度图 → 伪彩图：百分位裁剪 + 固定量程钳制 + 近暖远冷 + 无效置黑（header-only） |
+| `include/CV/camera/stereo_depth_filter.h` | camera | 视差域无效哨兵 `CV::kDisparityInvalid` 与归一化 `CV::normalize_disparity_sentinel`（header-only） |
 | `include/CV/capture/com_ptr.h` | capture | RAII COM 指针（仅 `_WIN32`） |
 | `include/CV/capture/screen_capture.h` | capture（历史页） | 旧 `ScreenCapture` 手册历史留档；源码头已删除，仅手册 `capture/screen_capture.md` 保留作历史参考 |
 | `include/CV/capture/screenshot/screenshot_scheme.h` | capture/screenshot | `capture_scheme` 六值枚举与 `capture_scope` 抓取范围 |
@@ -90,7 +91,7 @@ CV 分支解决以下几件事：
 
 | 相对路径 | 归属模块 | 说明 |
 |---|---|---|
-| `src/CV/CMakeLists.txt` | 构建 | 库目标 `mylib_CV`（STATIC），列出全部参与编译的 .cpp |
+| `src/CV/CMakeLists.txt` | 构建 | 库目标 `dswy_CV`（STATIC），列出全部参与编译的 .cpp |
 | `src/CV/cv.cpp` | cv.md | `set_num_threads` 实现（转调 `cv::setNumThreads`） |
 | `src/CV/scaling/lanczos.cpp` | scaling/lanczos.md | `lanczos`、`preserve_luminance` |
 | `src/CV/scaling/cas_sharpen.cpp` | scaling/cas_sharpen.md | CPU CAS 实现 |
@@ -148,6 +149,7 @@ CV 分支解决以下几件事：
 | [camera/stereo_camera.md](./camera/stereo_camera.md) | `StereoCamera` + 标定换算公制米 |
 | [camera/realsense_camera.md](./camera/realsense_camera.md) | `RealSenseCamera` + 四路流与对齐 |
 | [camera/depth_colormap.md](./camera/depth_colormap.md) | 深度伪彩渲染：百分位裁剪 + 近暖远冷 |
+| [camera/stereo_depth_filter.md](./camera/stereo_depth_filter.md) | 视差域无效哨兵与归一化 |
 | [capture/com_ptr.md](./capture/com_ptr.md) | `ComPtr` |
 | [capture/screen_capture.md](./capture/screen_capture.md) | 旧 `ScreenCapture`（历史页，源码已删，仅作参考） |
 | [capture/screenshot.md](./capture/screenshot.md) | 系统截图统一 API（GDI / GDI+ / BitBlt、scheme、全屏/窗口抓取） |
@@ -181,7 +183,7 @@ include/CV/cv.h
 │   ├── #include "CV/scaling/cas_sharpen.h"
 │   └── #include "CV/concepts/image_concepts.h"
 ├── #include "interpolation/frame_interpolation.h" → include/CV/interpolation/frame_interpolation.h
-│   ├── #include "../../mylib/result.hpp"   → include/mylib/result.hpp（返回值包装）
+│   ├── #include "../../dswy/result.hpp"   → include/dswy/result.hpp（返回值包装）
 │   ├── #include "../error.h"               → include/CV/error.h
 │   ├── #include "../concepts/image_concepts.h"
 │   ├── #include "interpolation_config.h"
@@ -217,7 +219,7 @@ include/CV/cv.h
 
 | 项 | 定义位置 | 说明 |
 |---|---|---|
-| 返回值包装 | `include/mylib/result.hpp` | `mylib::result<T, E>`：`result::success(v)` / `result::failure(e, msg)`；查询 `ok()`、`explicit operator bool`、`value()`、`value_or(d)`、`error()`、`message()`。`result<void, E>` 无 value 侧 |
+| 返回值包装 | `include/dswy/result.hpp` | `dswy::result<T, E>`：`result::success(v)` / `result::failure(e, msg)`；查询 `ok()`、`explicit operator bool`、`value()`、`value_or(d)`、`error()`、`message()`。`result<void, E>` 无 value 侧 |
 | 错误枚举 | `include/CV/error.h` | `CV::cv_error`：`success=0`、`empty_input`、`invalid_param`、`gpu_failure`、`device_not_found`、`io_failure`、`not_initialized`、`already_initialized`、`platform_unsupported`；描述函数 `CV::cv_error_message(cv_error)` 返回中文 `const char*`。全表见 [error.md](./error.md) |
 | 未使用的枚举值 | `include/CV/error.h` | `device_not_found`、`not_initialized`、`already_initialized` 在当前 CV 源码中由 API 声明但不作为返回值出现（相机类失败返回 `bool`），检索到时应按"平台/状态类错误"理解 |
 | 日志 | `include/message/print.hpp` | 各模块经 `print(MES::_err/_war/_log/_inf, ...)` 输出；失败路径普遍带日志，返回值不重复承载文本（`result::message()` 为准） |
@@ -237,24 +239,23 @@ include/CV/cv.h
 构建与链接（`src/CV/CMakeLists.txt`）：
 
 ```cmake
-# 库目标：add_library(mylib_CV STATIC ...)，源码级 PUBLIC 依赖
-target_link_libraries(mylib_CV PUBLIC mylib_message mylib_rhi)
-# OpenCV 与 nlohmann_json 均 QUIET 探测：未找到时目标仍可配置，
-# 但依赖 OpenCV 的模块无法编译（本手册所有 API 都以 OpenCV 存在为前提）
-if(OpenCV_FOUND)
-    target_link_libraries(mylib_CV PUBLIC ${OpenCV_LIBS})
+# 库目标：三段结构（变量声明区 -> 变量别名向后兼容区 -> 正文要求合规区）
+# 规范入口 dswy_add_library(NAME CV TYPE STATIC SOURCES ... DEPENDS message rhi)
+# 产出 dswy_CV 目标与 mylib_CV 兼容别名；依赖统一走 dswy_* 目标名。
+dswy_add_library(NAME CV TYPE STATIC SOURCES ${DSWY_CV_SOURCES} DEPENDS message rhi)
+# OpenCV 与 nlohmann_json 均 QUIET 探测：找到时 DSWY_CV_HAS_OPENCV=1，
+# 未找到时 DSWY_CV_HAS_OPENCV=0（截图库以 PUBLIC 编译定义下发，
+# MYLIB_CV_HAS_OPENCV 旧名同步兼容）。
+if(DSWY_CV_HAS_OPENCV)
+    target_link_libraries(dswy_CV PUBLIC ${OpenCV_LIBS})
 endif()
-# RealSense：CONFIG QUIET 探测，找到则链 realsense2::realsense2 并定义 MYLIB_HAS_REALSENSE=1，
-# 未找到则编入 realsense_camera_stub.cpp（方法返回 false）。两个 TU 互斥，绝不同时编入。
-find_package(realsense2 CONFIG QUIET)
-if(realsense2_FOUND)
-    target_link_libraries(mylib_CV PUBLIC realsense2::realsense2)
-    target_compile_definitions(mylib_CV PUBLIC MYLIB_HAS_REALSENSE=1)
-    set(_CV_REALSENSE_SOURCE camera/realsense_camera.cpp)
-else()
-    set(_CV_REALSENSE_SOURCE camera/realsense_camera_stub.cpp)
+# RealSense：CONFIG QUIET 探测，找到则 DSWY_HAS_REALSENSE=ON 并链 realsense2::realsense2，
+# 编入 camera/realsense_camera.cpp；未找到则 DSWY_HAS_REALSENSE=OFF，编入
+# camera/realsense_camera_stub.cpp（方法返回 false）。两个 TU 互斥，绝不同时编入。
+# DSWY_HAS_REALSENSE=1 与旧名 MYLIB_HAS_REALSENSE=1 同时下发。
+if(DSWY_HAS_REALSENSE)
+    target_link_libraries(dswy_CV PUBLIC realsense2::realsense2)
 endif()
-target_sources(mylib_CV PRIVATE ${_CV_REALSENSE_SOURCE})
 # Windows 额外链接：d3d11 dxgi mfplat mfuuid mf（相机枚举与屏幕捕获）
 ```
 
@@ -414,27 +415,27 @@ int main() {
 ## 7. 依赖与平台
 
 ```text
-mylib_CV (STATIC)
-├── mylib_message        （日志 print）
-├── mylib_rhi            （GPU 后端、纹理/缓冲、DX12 staging）
+dswy_CV (STATIC)
+├── dswy_message        （日志 print）
+├── dswy_rhi            （GPU 后端、纹理/缓冲、DX12 staging）
 ├── OpenCV 4.x           （QUIET 探测；核心依赖：core/imgproc/features2d/videoio/highgui）
 ├── realsense2           （CONFIG QUIET 探测；仅 RealSenseCamera。未找到时编入 stub TU，类符号照常存在但所有方法返回 false）
 ├── nlohmann_json        （QUIET 探测；仅 hash/hash_library 需要）
-├── thread::pool         （include/thread/pool.hpp，来自 mylib 其他分支）
+├── thread::pool         （include/thread/pool.hpp，来自 DSWY 其他分支）
 ├── file::path           （include/file/path.hpp，hash 落盘定位可执行目录）
 ├── id::uid              （include/id/uid.hpp，hash 主键）
 ├── runtime::memory      （buffer_pool.hpp，StereoCamera 中间缓冲池）
-├── mylib_cv_screenshot （独立 STATIC 库：GDI/GDI+/BitBlt 系统截图，显式链 runtime/runtime_memory/runtime_registry）
-├── mylib_rhi_hook （T2 独立 STATIC 库：present 抓帧钩子，显式链 runtime/runtime_memory/runtime_registry）
-├── mylib_cv_screenshot_hook （T3 联合聚合 STATIC 库：聚合 cv_screenshot + rhi_hook + runtime 三库，覆盖 rhi 三值工厂）
+├── dswy_cv_screenshot （独立 STATIC 库：GDI/GDI+/BitBlt 系统截图，显式链 runtime/runtime_memory/runtime_registry）
+├── dswy_rhi_hook （T2 独立 STATIC 库：present 抓帧钩子，显式链 runtime/runtime_memory/runtime_registry）
+├── dswy_cv_screenshot_hook （T3 联合聚合 STATIC 库：聚合 cv_screenshot + rhi_hook + runtime 三库，覆盖 rhi 三值工厂）
 ├── stb_image / stb_image_write （include/stb_image.h，仅 io/stb_image.cpp 展开实现）
 └── Windows 系统库：d3d11、dxgi、mfplat、mfuuid、mf、gdiplus、user32、gdi32
 ```
 
 | 平台 | 模块 | 实现方式 / 限制 |
 |---|---|---|
-| Windows | capture 系统截图 | `mylib_cv_screenshot`：GDI/GDI+/BitBlt 三方案 + scheme 统一 API；全屏/指定窗口抓取，窗口路径 PrintWindow/窗口 DC 直取（黑屏软失败） |
-| Windows | capture 联合截图 | `mylib_cv_screenshot_hook`：同一 API 六 scheme 切换，dx12/opengl/vk 经 rhi present 钩子抓帧转 BGR；关闭态 rhi 三值软失败 |
+| Windows | capture 系统截图 | `dswy_cv_screenshot`：GDI/GDI+/BitBlt 三方案 + scheme 统一 API；全屏/指定窗口抓取，窗口路径 PrintWindow/窗口 DC 直取（黑屏软失败） |
+| Windows | capture 联合截图 | `dswy_cv_screenshot_hook`：同一 API 六 scheme 切换，dx12/opengl/vk 经 rhi present 钩子抓帧转 BGR；关闭态 rhi 三值软失败 |
 | Windows | camera 枚举 | MF 预筛（`MFEnumDeviceSources`）+ DSHOW 优先 + CAP_ANY 兜底；`enumerate_cameras` 单索引 3s 超时保险 |
 | Windows | camera 打开 | MSMF 提速：`_putenv("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS=0")`，须在任何 `VideoCapture` 前 |
 | Windows | camera RealSense | 四路流（彩色 BGR8 / 深度 Z16 / IR1 Y8 / IR2 Y8）走 librealsense2。`realsense2` 是 **SHARED** 库，`realsense2.dll` 需随 exe 部署（本仓库 vcpkg AppLocal 已生效）。需 USB3 才可能四路同开 640×480@30 |
@@ -455,3 +456,53 @@ mylib_CV (STATIC)
 2. **查 API 与参数**：直接看各模块手册 §3 类型定义与 §4 API 参考；跨模块共享的配置结构在 `scaling/scaling_config.md` 与 `interpolation/interpolation_config.md`，两份配置的字段被 GPU 后端完全消费。
 3. **排错**：先看 [error.md](./error.md) 的错误码全表与"典型触发场景"列；GPU 问题查 [gpu/gpu_backend.md](./gpu/gpu_backend.md) §5（后端选择、`TypedUAVLoadAdditionalFormats` 门控、tile 与缓存）；相机问题查 [camera/camera_backend_utils.md](./camera/camera_backend_utils.md) §5（帧率验收、MJPG、MSMF 提速）与 [camera/camera_base.md](./camera/camera_base.md) §5（枚举超时与预筛）。
 4. **着色器参数改动**：任何 shader push constant 变更须同步三处——`gpu/shaders/*.h` 的 GLSL `push_constant_1_N` 与 HLSL cbuffer 字段顺序、`gpu_backend.cpp` 的 `make_xxx_push_constants`、调用点参数；GL/DX12 共用同一构造，序号错位不会报错只会静默取错值。
+
+## 9. 兼容宏、导出宏与调试环境键
+
+所有公共头统一为三段结构（头文件声明区 -> 变量别名向后兼容区 -> 正文要求合规区），声明区包含 `include/config.hpp` 并取得 `DSWY_API`；非 inline 公开函数与公开类补 `DSWY_API`，header-only inline/模板按导出需要处理。`MYLIB_API` 旧别名保留在 `include/config.hpp` 与各头别名区。
+
+| 项 | 规范名 | 旧名兼容 | 说明 |
+|---|---|---|---|
+| 导出宏 | `DSWY_API`（`include/config.hpp`） | `MYLIB_API` | 静态构建为空；动态库按 `DSWY_EXPORTS` / 平台决定 |
+| OpenCV 存在性 | `DSWY_CV_HAS_OPENCV`（0/1） | `MYLIB_CV_HAS_OPENCV` | CMake 以 PUBLIC 编译定义下发；`screenshot.h` 声明区归一化旧输入 |
+| RealSense 存在性 | `DSWY_HAS_REALSENSE`（找到 SDK 时 =1） | `MYLIB_HAS_REALSENSE` | CMake 同时下发两个宏；`realsense_camera.h` 别名区互通 |
+| Census 诊断开关 | 环境键 `DSWY_CENSUS_DIAG` | `MYLIB_CENSUS_DIAG` | 首个字符为 1 打开；规范键未设置或为空时回退旧键 |
+| Census 打点间隔 | 环境键 `DSWY_CENSUS_DIAG_EVERY` | `MYLIB_CENSUS_DIAG_EVERY` | 正整数 N，默认 30 |
+| 截图测试输出目录 | 环境键 `DSWY_SCREENSHOT_TEST_OUTPUT` | `MYLIB_SCREENSHOT_TEST_OUTPUT` | CTest 下发；测试经 `dswy::debug::env_on` 读取 |
+| 调试层开关 | `DSWY_DEBUG_LAYER` | `MYLIB_DEBUG_LAYER` | 见 debug 手册；`RHI_HOOK_ENABLE` 由其派生 |
+
+三个环境键统合登记在 `include/debug/debug_config.hpp` 与 `cmake/DSWYDebugConfig.cmake`，运行期由 `include/debug/env.hpp` 的 `dswy::debug::env_on` 读取（优先 `DSWY_` 键，未设置或空值时显式回退同名 `MYLIB_` 键）。错误返回类型统一为 `dswy::result<T, cv_error>`（`include/dswy/result.hpp`），`mylib::result` / `mylib::error_code` 仅作旧调用方别名保留。
+
+## 10. 测试与回归
+
+- 聚合目标：`test_cv` 覆盖 `tests/cv` 下全部（含条件）测试目标；`cmake --build build --config <cfg> --target test_cv`。
+- 测试框架：全部为 `debug::test`（`DEBUG_TEST` / `DEBUG_EXPECT_*` / `DEBUG_ASSERT_*` + `init` / `run_all_tests`），每文件一个目标并注册 CTest。
+- 输出路径：根级测试落 `build/tests/<Release|Debug>/cv/`；`capture/` 源落 `build/tests/<Release|Debug>/cv/capture/`；`camera/` 源落 `build/tests/<Release|Debug>/cv/camera/`。
+- CTest 示例：`ctest --test-dir build -C <cfg> -R "test_cv_|test_camera_base_loop" --output-on-failure`。
+- 手动真机探针 `realsense_probe` 位于 `tests/manual/`，不注册 CTest，输出 `build/tests/<cfg>/cv/realsense_probe.exe`。
+
+| 测试目标 | 源 | 覆盖 | 输出目录 |
+|---|---|---|---|
+| `test_cv_scaling` | `tests/cv/test_cv_scaling.cpp` | 缩放 / Lanczos / CAS | cv |
+| `test_cv_hash` | `tests/cv/test_cv_hash.cpp` | 哈希算法 / 数据库 CRUD | cv |
+| `test_cv_interpolation` | `tests/cv/test_cv_interpolation.cpp` | 场景切换 / 空输入 | cv |
+| `test_cv_algo` | `tests/cv/test_cv_algo.cpp` | Felzenszwalb 分割 | cv |
+| `test_cv_orb` | `tests/cv/test_cv_orb.cpp` | ORB 检测 / 匹配 / 实例复用 / 错误路径 | cv |
+| `test_cv_io` | `tests/cv/test_cv_io.cpp` | stb_image IO | cv |
+| `test_cv_plot` | `tests/cv/test_cv_plot.cpp` | 图表绘制 / 落盘 | cv |
+| `test_cv_depth_colormap` | `tests/cv/test_cv_depth_colormap.cpp` | 深度伪彩 / 裁剪 | cv |
+| `test_cv_stereo_depth` | `tests/cv/test_cv_stereo_depth.cpp` | 视差无效哨兵 / 归一化 | cv |
+| `test_cv_realsense_camera` | `tests/cv/test_cv_realsense_camera.cpp` | RealSense 纯函数 / 枚举 / 无设备软跳过 | cv |
+| `test_cv_stereo_calibration` | `tests/cv/test_cv_stereo_calibration.cpp` | 标定结构与米制换算 | cv |
+| `test_cv_stereo_rectify` | `tests/cv/test_cv_stereo_rectify.cpp` | 极线校正 / remap | cv |
+| `test_cv_stereo_census` | `tests/cv/test_cv_stereo_census.cpp` | Census GPU/CPU 对拍（需 GL 上下文） | cv |
+| `test_cv_stereo_depth_census` | `tests/cv/test_cv_stereo_depth_census.cpp` | Census + Hamming 对拍（需 GL 上下文） | cv |
+| `test_cv_stereo_depth_mapping` | `tests/cv/test_cv_stereo_depth_mapping.cpp` | 深度参数兼容映射 | cv |
+| `test_cv_stereo_c2_fallback` | `tests/cv/test_cv_stereo_c2_fallback.cpp` | SAD 回退路径对拍（需 GL 上下文） | cv |
+| `test_cv_config` | `tests/cv/test_cv_config.cpp` | 宏别名 / result 类型别名 / 环境键优先级与回退 / CV/gpu/gpu.h 转发层 | cv |
+| `test_cv_gpu_header` | `tests/cv/test_cv_gpu_header.cpp` | CV/gpu/gpu_backend.h 默认 header-only 分支类型与成员签名编译覆盖 | cv |
+| `test_camera_base_loop` | `tests/cv/camera/test_camera_base_loop.cpp` | CameraBase 采集线程异常与 stop 超时 | cv/camera |
+| `test_cv_screenshot` | `tests/cv/capture/test_cv_screenshot.cpp` | 系统截图统一 API / 软失败 / 异步守卫 | cv/capture |
+| `test_cv_screenshot_hook` | `tests/cv/capture/test_cv_screenshot_hook.cpp` | 联合聚合库六 scheme / context 注入 | cv/capture |
+
+腐化测试处置：删除 `tests/cv/test_cv_camera_upscale.cpp`、`tests/cv/test_cv_camera_interpolation.cpp`、`tests/cv/test_cv_stereo_camera.cpp` 及 `tests/cv/camera_probe.h`——三者是需本地摄像头与人工按 ESC 退出的交互式 GUI demo，已以 DISABLED 摘出 CTest 但仍污染聚合构建，按 STANDARDS §4.2 / §4.6 摘除源文件、目标、CTest 与文档引用；`test_cv_orb.cpp` 从交互式摄像头演示改写为确定性 `debug::test` 用例。

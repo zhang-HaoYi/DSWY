@@ -24,7 +24,7 @@
 // 半精度转换工具单源（AI/CV 共享 core/fp16.h，禁双份实现——ρ² 单源同款）：
 // float_to_half_bits / half_bits_to_float 原本内联于本文件（R2 光流链 rg16f 化），
 // 已抽至该头供 AI 模块 fp16 混合精度与 CV 侧共用。
-// 注意：抽取时修复了一处原实现 RNE 进位缺陷（`| man` → `+ man`，奇指数 man=1024
+// 注意：抽取时修复了一处原实现 RNE 进位缺陷（| man → + man，奇指数 man=1024
 // 进位被吞），详见 core/fp16.h 头注【P0 修复】——CV 光流链窄域边界行为随之变更
 // （仅「2^k 正下方应进位」输入由错值变正确值）。
 #include "AI/neural_network/core/fp16.h"
@@ -185,7 +185,7 @@ cv::Mat convert_back_from_rgba(const cv::Mat& output, int original_channels) {
 // 转换实现（float_to_half_bits / half_bits_to_float）已抽至共享单源
 // AI/neural_network/core/fp16.h（见文件顶部 include，AI 模块 fp16 混合精度
 // 与 CV 侧共用）——本处仅留命名空间别名供下方调用点使用，
-// **禁止回填第二份实现**（ρ² 单源同款，ciou_geometry.h 先例）。
+// 禁止回填第二份实现（ρ² 单源同款，ciou_geometry.h 先例）。
 namespace core = ::AI::neural_network::core;
 
 // CV_32FC2 → CV_16FC2（上传前转半精度；连续内存逐分量转换，
@@ -246,7 +246,7 @@ inline cv::Mat convert_flow_to_float(const cv::Mat& half_flow) {
 // 最坏组合，R13；R1 low_res_backward=true 再 +2：反向整图流 + 反向中值输出）：
 //   prev/curr 2（通用段）+ 层帧 6 + 层流 8 + 初值 6 + median 2 + warp 8 + blend 4
 //   + vis 2（visMap 原始/中值各 1）+ R1 低分辨率反向流 2
-//   = 40 < LRU 容量 64 ✓（levels==3 → 34；levels==2 → 28；levels==1 → 20；
+//   = 40 < LRU 容量 64 OK（levels==3 → 34；levels==2 → 28；levels==1 → 20；
 //   apply_median=false 再 -2；occlusion_aware=false 再 -2；N=1 → 31；
 //   各槽位值域 64..127 / 128..157 / 160..161 / 164..165 与通用段 0..15 互不
 //   重叠，不冲突）
@@ -2412,7 +2412,7 @@ cv::Mat cas_sharpen_dx12_impl(rhi::device* device,
 //      单 dispatch 3×3 中值滤波——median(visMap→visMapM)（rg32f 算子复用，
 //      消除遮挡边界逐像素 vis 跳变 / 孤立翻转，blend 权重空间平滑），2 view
 //      → end（同步 +1）
-//      批内依赖：读 ⑦½输出（跨批已同步）；批间：blend 读 ⑦¾输出✓
+//      批内依赖：读 ⑦½输出（跨批已同步）；批间：blend 读 ⑦¾输出OK
 //   ⑧ 批 warp_dispatcher：每时刻 2 个 dispatch——正向补偿 prev → out1_i，
 //      反向补偿 curr → out2_i，共 2N 个 dispatch → end（同步 8）
 //      批内依赖：读 ⑦流与 ①帧（均跨批已同步）；各 dispatch 写不同输出纹理，
@@ -2428,7 +2428,7 @@ cv::Mat cas_sharpen_dx12_impl(rhi::device* device,
 //      → end（同步 9）
 //      独立成批原因：warp 输出→blend 输入为跨批 image 写读依赖，rhi 批内
 //      UAV barrier 仅覆盖 storage buffer（无 image 屏障），故不与 warp 同批；
-//      遮挡 blend 读 vis（⑦¾ 输出）同为跨批✓
+//      遮挡 blend 读 vis（⑦¾ 输出）同为跨批OK
 //   ⑩ 外层命令缓冲：走缓存 staging 归位 COMMON + 各 blend_i
 //      UAV→COMMON→COPY_SOURCE 拷回 → submit_and_wait（同步 10）
 //      → CPU 逐帧读回 → 转回原通道
@@ -3461,7 +3461,7 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
         // rg32f 算子对 visMap 跑一次 3×3 中值滤波（单 pass 2 view：读 visMap
         // 原始、写 visMap 中值）→ end（同步 +1）。动机：遮挡边界 vis 逐像素
         // 跳变导致 blend 权重碎片切换，中值消除孤立翻转、平滑过渡
-        // 批内依赖：读 ⑦½输出（跨批已同步）；批间：blend 读 ⑦¾输出✓
+        // 批内依赖：读 ⑦½输出（跨批已同步）；批间：blend 读 ⑦¾输出OK
         if (occlusion_aware &&
             !run_batch(flow_median_dispatcher, "vis-median", 2,
                        [&](view_keepalive_list& views) -> bool {

@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 #include "../context.h"
 #include "../types.h"
 #include "../multi_gpu.h"
@@ -13,6 +18,14 @@
 #include <string>
 #include <atomic>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace directx12 {
 
@@ -97,10 +110,10 @@ namespace directx12 {
 
     // ===== T5：线程私有 fence CPU 等待事件 =====
     // 解除既有硬契约「同一时刻至多一次 DIRECT fence CPU 等待」（V2 多帧并发提交
-    // 要求每队列 fence 多值在飞 + 按帧等待）：每次 CPU wait 使用**调用线程私有**的
+    // 要求每队列 fence 多值在飞 + 按帧等待）：每次 CPU wait 使用调用线程私有的
     // 手动复位事件，ResetEvent / SetEventOnCompletion / WaitForSingleObject 全部落
     // 在同一私有句柄上——多线程并发等待同一 fence 的不同值互不干扰（fence 侧
-    // SetEventOnCompletion 本就支持多事件、多值单调在飞）。私有性由 `static thread_local`
+    // SetEventOnCompletion 本就支持多事件、多值单调在飞）。私有性由 static thread_local
     // 存储保证（修复轮 P1：原先漏写 thread_local ⇒ 进程级共享单事件，多线程打同一
     // 句柄会互相提前唤醒/漏信号）；线程退出时 thread_local 对象析构 RAII CloseHandle；
     // 从不等待的线程不创建句柄。V1 / 训练路径（单线程等待）语义与次数不变。
@@ -692,7 +705,7 @@ namespace directx12 {
                 m_current_frame_index = m_swap_chain->GetCurrentBackBufferIndex();
                 // T9：深度附件在 Present 前后保持 DEPTH_WRITE（每帧只清不重建），
                 // 跨帧复用同一张深度是合法的（D3D12 允许同一资源跨帧保持 DEPTH_WRITE，
-                // 前提是每帧清深度）。此处**不重置深度状态**（重置会导致下一帧重复
+                // 前提是每帧清深度）。此处不重置深度状态（重置会导致下一帧重复
                 // 发起 COMMON→DEPTH_WRITE 转换而资源实际已是 DEPTH_WRITE = 非法屏障）。
                 // 诊断：比较 m_render_targets[index] 与 swapchain GetBuffer 是否为同一资源
                 ComPtr<ID3D12Resource> cur;
@@ -823,7 +836,7 @@ namespace directx12 {
         }
 
         // 等待 signal_direct_no_wait 返回的值（不新发 Signal；已完成值 ≥ 目标 → 快速路径）。
-        // T5：等待事件改为**调用线程私有**（current_fence_wait_event），与 wait_for_queue
+        // T5：等待事件改为调用线程私有（current_fence_wait_event），与 wait_for_queue
         // 共用的 m_fence_event 契约「同一时刻至多一次 DIRECT fence CPU 等待」已解除——
         // V2 多帧并发提交下多线程可同时按各自帧的 fence 值等待（多值在飞、互不干扰）。
         // 既有调用方（V1 逐算子批尾 / 训练批尾 / 测试 wait_deferred）语义不变。
@@ -834,8 +847,8 @@ namespace directx12 {
                 return false;
             }
             // N3 观测：与 wait_for_queue 对称记一次（实际等待路径；快速路径也计）
-            // T1：MYLIB_PERF_FENCE_STATS=0 时本段整段消失（见 rhi/types.h）
-#if MYLIB_PERF_FENCE_STATS
+            // T1：DSWY_PERF_FENCE_STATS=0 时本段整段消失（见 rhi/types.h）
+#if DSWY_PERF_FENCE_STATS
             note_fence_wait();
             // T5-R0：次数旁增加耗时累计（快速路径析构 ≈0；成功路径=SetEvent+Wait 阻塞段）
             fence_wait_elapsed waited;
@@ -901,9 +914,9 @@ namespace directx12 {
         // D32_FLOAT 深度 + 1 个 DSV 描述符（复用 m_dsv_heap 的 1 个槽位）。
         // 生命周期：create_render_targets() 内建（首建与 resize 共用同一条路径，
         // 天然跟随尺寸）→ resize() 经同路径重建 → shutdown() 内 Reset。
-        // 状态纪律（D4）：初态 COMMON；开深度时按跟踪值发起 **一次**
+        // 状态纪律（D4）：初态 COMMON；开深度时按跟踪值发起 一次
         // COMMON→DEPTH_WRITE 转换，之后跨帧保持 DEPTH_WRITE（每帧只清不重建）；
-        // resize 后资源重建 ⇒ 状态复位 COMMON。**禁止每帧重复转换**
+        // resize 后资源重建 ⇒ 状态复位 COMMON。禁止每帧重复转换
         // （重复转换 = 非法屏障 ⇒ debug layer 报错甚至设备移除）。
         // 格式纪律（D2）：深度格式恒为 D32_FLOAT；PSO 的
         // rendering.depth_attachment_format 必须严格一致（不一致 ⇒ 校验层报错）。
@@ -1034,7 +1047,7 @@ namespace directx12 {
             ComPtr<IDXGIDevice> dxgi_device;
             if (FAILED(m_device->QueryInterface(IID_PPV_ARGS(&dxgi_device)))) return;
             ComPtr<IDXGIAdapter1> adapter;
-            // IDXGIDevice::GetAdapter 仅接受 IDXGIAdapter**，先取基类接口再查询 IDXGIAdapter1
+            // IDXGIDevice::GetAdapter 仅接受 IDXGIAdapter，先取基类接口再查询 IDXGIAdapter1
             ComPtr<IDXGIAdapter> base_adapter;
             if (FAILED(dxgi_device->GetAdapter(base_adapter.GetAddressOf()))) return;
             if (FAILED(base_adapter.As(&adapter))) return;
@@ -1163,8 +1176,8 @@ namespace directx12 {
             }
 
             // N3 观测：每次进入 fence 等待路径记一次（含快速路径；纯计数）
-            // T1：MYLIB_PERF_FENCE_STATS=0 时本段整段消失（见 rhi/types.h）
-#if MYLIB_PERF_FENCE_STATS
+            // T1：DSWY_PERF_FENCE_STATS=0 时本段整段消失（见 rhi/types.h）
+#if DSWY_PERF_FENCE_STATS
             note_fence_wait();
             // T5-R0：次数旁增加耗时累计（成功路径=Signal+快速路径检查+Wait 阻塞段；
             // 失败路径含错误打印属罕见分支，观测用途可容忍）

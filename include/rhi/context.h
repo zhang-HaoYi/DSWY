@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file context.h
  * @brief RHI 上下文和设备工厂
@@ -8,7 +13,7 @@
  * 
  * context 是最顶层的 RHI 对象，负责设备的创建和生命周期管理：
  * 
- * ```
+ * 
  * context (渲染上下文)
  *   └── device (GPU 设备)
  *         ├── buffer (缓冲区)
@@ -21,7 +26,7 @@
  *         ├── swapchain (交换链)
  *         ├── fence (围栏)
  *         └── semaphore (信号量)
- * ```
+ * 
  * 
  * 关键规则：
  * - device 必须比其创建的所有资源存活更久
@@ -37,7 +42,7 @@
 #include "types.h"
 #include "backend_registry.h"
 // R2 接线钩子槽（方案 section 6 R2 任务 1）。关闭态本头整体为空（C3），
-// 下方 create() 的包装调用同样整段在 #if RHI_DEBUG_ENABLE 内（C4）。
+// 下方 create() 的包装调用同样整段在 #if DSWY_RHI_DEBUG_ENABLE 内（C4）。
 #include "debug/debug_hook.h"
 #include "../message/print.hpp"
 #include <atomic>
@@ -45,6 +50,14 @@
 #include <memory>
 #include <vector>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 
     class window_attachment;
@@ -260,8 +273,8 @@ namespace rhi {
          * @param type 后端类型（opengl、dx12、vulkan 等）
          * @return 新创建的 context 实例
          * @throws rhi_error 若指定后端尚未注册（如该后端未构建进本工程）——文案含"未注册"
-         * @throws rhi_error 若指定后端**已注册但未实现**（骨架期 Vulkan 抛
-         *         backend_not_implemented 文案，**不含**"未注册"）——注册≠可用（C9），
+         * @throws rhi_error 若指定后端已注册但未实现（骨架期 Vulkan 抛
+         *         backend_not_implemented 文案，不含"未注册"）——注册≠可用（C9），
          *         两类信号可由文案区分
          *
          * 使用 backend_registry 查找已注册的后端工厂并创建实例；
@@ -281,7 +294,7 @@ namespace rhi {
             } else {
                 made = backend_registry::instance().create_context(type);
             }
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
             // R2 接线点（唯一收敛点）：调试层显式开启后，这里把原生 context 包成
             // debug_context。默认槽位为空 ⇒ 直接返回原生对象，与基线逐位一致（C4）。
             // P4 纪律：本调用点属重头实体（debug_hook.h 的包装槽），必须 #if 门控。
@@ -324,8 +337,8 @@ namespace rhi {
          * @return 逐候选判定结果；available() = 已注册且 initialize 成功
          *
          * 语义：注册表里有工厂（is_backend_registered）只说明"编进来了"，不说明
-         * "能初始化"。本函数真实走一遍 create → initialize → shutdown，因此**有副作用
-         * 与耗时**（DX12 会建设备、GL 会建隐藏窗口上下文），仅供诊断/用例/启动自检，
+         * "能初始化"。本函数真实走一遍 create → initialize → shutdown，因此有副作用
+         * 与耗时（DX12 会建设备、GL 会建隐藏窗口上下文），仅供诊断/用例/启动自检，
          * 不得用作热路径查询；重复调用会重复建/销。
          */
         static backend_attempt probe_backend(backend_type type) {
@@ -400,7 +413,7 @@ namespace rhi {
          * @return 成功时返回已 initialize() 的 context；全部候选失败时返回 nullptr
          *
          * 候选列表构造规则（T10.2 修正后）：
-         * - preferred == directx12：候选 = {directx12, opengl}（**天然不含 vk**）
+         * - preferred == directx12：候选 = {directx12, opengl}（天然不含 vk）
          * - preferred == opengl：候选 = {opengl}（不回退——回退语义仅限「指定 DX12
          *   失败 → GL」与 auto）
          * - preferred == none：候选 = select_backend 展开的平台优先级列表
@@ -411,7 +424,7 @@ namespace rhi {
          *
          * 每个候选依次：①被排除 ⇒ 记录并跳过；②未注册 ⇒ 记录并跳过；
          * ③create 包 try/catch；④initialize() 包 try/catch——失败则 shutdown 并
-         * **继续尝试后续候选**。失败路径只记日志不抛出（旧 C9「vulkan 失败即抛、
+         * 继续尝试后续候选。失败路径只记日志不抛出（旧 C9「vulkan 失败即抛、
          * 不回退」已移除：vk 不再挡路，也不再把异常抛穿 compute_context::initialize）。
          *
          * 成功路径打印一行结构化日志：最终 backend、候选链、每个候选的失败原因、
@@ -424,7 +437,7 @@ namespace rhi {
         }
 
         /**
-         * @brief 同 create_with_fallback，但**全部候选失败时抛 rhi_error**
+         * @brief 同 create_with_fallback，但全部候选失败时抛 rhi_error
          * @throws rhi_error 文案含每个候选的失败原因（供调用方记录/降级）
          *
          * 保留 create_with_fallback 的旧契约（不抛、返回 nullptr）不动；需要
@@ -562,7 +575,7 @@ namespace rhi {
                 }
             } else if (preferred == backend_type::directx12) {
                 // 指定 DX12：失败（未注册/create 抛/initialize 失败）时回退 GL；
-                // 候选里**不含 vk**（与 T10「vk 不做 AI compute」口径同构）
+                // 候选里不含 vk（与 T10「vk 不做 AI compute」口径同构）
                 candidates = { backend_type::directx12, backend_type::opengl };
             } else {
                 candidates = { preferred };

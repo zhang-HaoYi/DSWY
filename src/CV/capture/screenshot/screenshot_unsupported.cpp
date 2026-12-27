@@ -9,7 +9,7 @@
 
 #include "CV/capture/screenshot/screenshot.h"
 
-#if !defined(_WIN32) || !MYLIB_CV_HAS_OPENCV
+#if !defined(_WIN32) || !DSWY_CV_HAS_OPENCV
 
 #include "runtime/registry/type_registry.hpp"
 #include "runtime/thread_pool.hpp"
@@ -23,13 +23,13 @@ namespace {
 
 // 无参工厂类型：与 register_strategy 写入的工厂一致，供 TypeRegistry 分派。
 using capture_factory =
-    std::function<mylib::result<cv::Mat>(const capture_scope&)>;
+    std::function<dswy::result<cv::Mat>(const capture_scope&)>;
 
 // 无 OpenCV 或非 WIN32 下所有 scheme 的工厂恒 unsupported 软失败（不引 X11）。
 capture_factory make_unsupported_factory() {
     return [](const capture_scope&) {
-        return mylib::result<cv::Mat>::failure(
-            mylib::error_code::unsupported,
+        return dswy::result<cv::Mat>::failure(
+            dswy::error_code::unsupported,
             "系统截图需要 OpenCV 且仅支持 Windows 平台（当前无 OpenCV 或非 WIN32，未引入 X11）");
     };
 }
@@ -53,16 +53,16 @@ bool ensure_registered() {
     return registered;
 }
 
-mylib::result<cv::Mat> dispatch(capture_scheme scheme,
+dswy::result<cv::Mat> dispatch(capture_scheme scheme,
                                  const capture_scope& scope) {
     ensure_registered();
     auto& registry = runtime::registry::type_registry_index();
     auto factory = registry.create_typed<capture_factory>(registry_key(scheme));
     if (!factory.ok()) {
-        return mylib::result<cv::Mat>::failure(factory.error(), factory.message());
+        return dswy::result<cv::Mat>::failure(factory.error(), factory.message());
     }
     if (!(*factory.value())) {
-        return mylib::result<cv::Mat>::failure(mylib::error_code::internal_error,
+        return dswy::result<cv::Mat>::failure(dswy::error_code::internal_error,
                                                 "scheme 工厂为空");
     }
     return (*factory.value())(scope);
@@ -70,11 +70,11 @@ mylib::result<cv::Mat> dispatch(capture_scheme scheme,
 
 }  // namespace
 
-mylib::result<cv::Mat> grab_screenshot(const capture_request& request) {
+dswy::result<cv::Mat> grab_screenshot(const capture_request& request) {
     return dispatch(request.scheme, request.scope);
 }
 
-mylib::result<cv::Mat> grab_screenshot(capture_scheme scheme,
+dswy::result<cv::Mat> grab_screenshot(capture_scheme scheme,
                                         const capture_scope& scope) {
     capture_request request;
     request.scheme = scheme;
@@ -92,12 +92,12 @@ async_frame grab_screenshot_async(const capture_request& request) {
     return async_frame(std::make_shared<async_frame::token_type>(std::move(token)));
 }
 
-mylib::result<void> strategy_registry::register_strategy(
+dswy::result<void> strategy_registry::register_strategy(
     capture_scheme scheme,
-    std::function<mylib::result<cv::Mat>(const capture_scope&)> factory,
+    std::function<dswy::result<cv::Mat>(const capture_scope&)> factory,
     bool overwrite) {
     if (!factory) {
-        return mylib::result<void>::failure(mylib::error_code::invalid_argument,
+        return dswy::result<void>::failure(dswy::error_code::invalid_argument,
                                             "截图策略工厂为空");
     }
     ensure_registered();
@@ -105,7 +105,7 @@ mylib::result<void> strategy_registry::register_strategy(
         registry_key(scheme),
         [factory]() -> std::shared_ptr<void> {
             return std::make_shared<
-                std::function<mylib::result<cv::Mat>(const capture_scope&)>>(factory);
+                std::function<dswy::result<cv::Mat>(const capture_scope&)>>(factory);
         },
         overwrite);
 }
@@ -129,4 +129,4 @@ std::size_t strategy_registry::strategy_count() {
 
 }  // namespace CV::capture::screenshot
 
-#endif  // !defined(_WIN32) || !MYLIB_CV_HAS_OPENCV
+#endif  // !defined(_WIN32) || !DSWY_CV_HAS_OPENCV

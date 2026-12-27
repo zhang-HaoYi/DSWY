@@ -1,7 +1,7 @@
 # rhi 分支开发手册
 
-> 适用范围：`My_lib/include/rhi/` 与 `My_lib/src/rhi/`  
-> 源文件总数：头文件 **138**（`include/rhi/` 下 .h/.hpp）＋ 实现 **9**（`src/rhi/` 下 .cpp）；手册总数：**135** 份（本 README ＋ 134 份分册），覆盖渲染硬件接口、资源、后端、窗口、场景、材质、调试、图形 API 钩子与 WebUI。  
+> 适用范围：`include/rhi/` 与 `src/rhi/`  
+> 源文件总数：头文件 **141**（`include/rhi/` 下 .h/.hpp）＋ 实现 **13**（`src/rhi/` 下 .cpp，含 dx12/opengl/vulkan 注册 TU）；手册总数：**138** 份（本 README ＋ 137 份分册），覆盖渲染硬件接口、资源、后端、窗口、场景、材质、调试、图形 API 钩子与 WebUI。  
 > 手册拆分方案：按源码目录同构拆分；头文件与同名实现合并成册；`fence_wait_counter.cpp` 无同名头文件，单独成册。  
 > 计数口径：`include/rhi/` 头文件与分册一一对应，例外两条 —— `include/rhi/directx12/dx12_perf_timeline.h` 暂无独立分册（存量缺口），`fence_wait_counter.md` 是纯实现 TU 分册（无同名头）。`include/rhi/debug/` 现为 **16 头 / 15 册**（R1b 新增 `metrics_timer.h`，R2 新增 `debug_exit_report.h` 与 `debug_hook.h`，后者暂无独立分册，存量缺口）。`include/rhi/hook/` 为 T2 新增 **5 头 / 1 册**（`rhi_hook.md` 合并收录 5 个钩子头）。索引表另有存量缺口：`include/rhi/vulkan/` 的 7 头 / 7 册未登记在 §2 的两张索引表中（本次修复轮只补 `debug/perf_timeline`，不改动其它存量登记面）。
 
@@ -10,7 +10,7 @@
 
 ## 1. 这个分支是什么
 
-`rhi` 是 My_lib 的渲染硬件接口层。它把图形后端的资源、命令、同步、着色器、窗口、场景、材质、后处理和调试能力收敛到统一接口，应用侧通过 `rhi` 抽象组织渲染逻辑。
+`rhi` 是 DSWY 的渲染硬件接口层。它把图形后端的资源、命令、同步、着色器、窗口、场景、材质、后处理和调试能力收敛到统一接口，应用侧通过 `rhi` 抽象组织渲染逻辑。
 
 分支共同约定：
 
@@ -41,12 +41,12 @@
 | `include/rhi/debug/buffer_inspector.h` | [buffer_inspector](debug/buffer_inspector.md) | 定义 buffer_meta_info、buffer_data_view、buffer_inspector_config、buffer_inspector 等接口。 |
 | `include/rhi/debug/debug_device.h` | [debug_device](debug/debug_device.md) | 定义 debug_device 等接口。 |
 | `include/rhi/debug/debug_layer.h` | [debug_layer](debug/debug_layer.md) | 定义 debug_context、debug_layer 等接口。 |
-| `include/rhi/debug/debug_exit_report.h` | [debug_exit_report](debug/debug_exit_report.md) | R2 新增：退出报告（直接 I/O，不走 message，C6）。定义 exit_report_snapshot、collect_exit_report_snapshot、write_exit_report_once。整头 `#if RHI_DEBUG_ENABLE` 包裹。 |
-| `include/rhi/debug/debug_hook.h` | [debug_layer](debug/debug_layer.md) | R2 新增：context 包装钩子槽（install/get_context_wrapper）。整头 `#if RHI_DEBUG_ENABLE` 包裹；关闭态零符号零串。 |
+| `include/rhi/debug/debug_exit_report.h` | [debug_exit_report](debug/debug_exit_report.md) | R2 新增：退出报告（直接 I/O，不走 message，C6）。定义 exit_report_snapshot、collect_exit_report_snapshot、write_exit_report_once。整头 `#if DSWY_RHI_DEBUG_ENABLE` 包裹。 |
+| `include/rhi/debug/debug_hook.h` | [debug_layer](debug/debug_layer.md) | R2 新增：context 包装钩子槽（install/get_context_wrapper）。整头 `#if DSWY_RHI_DEBUG_ENABLE` 包裹；关闭态零符号零串。 |
 | `include/rhi/debug/debug_macros.h` | [debug_macros](debug/debug_macros.md) | 兼容壳：实体已迁至 rhi_debug_config.h，只保留 include。 |
-| `include/rhi/debug/rhi_debug_config.h` | [rhi_debug_config](debug/rhi_debug_config.md) | 宏层：定义 RHI_DEBUG_ENABLE、debug_level、should_log 与 RHI_TRACE/RHI_DEBUG_* 全部宏体。 |
+| `include/rhi/debug/rhi_debug_config.h` | [rhi_debug_config](debug/rhi_debug_config.md) | 宏层：定义 DSWY_RHI_DEBUG_ENABLE、debug_level、should_log 与 RHI_TRACE/RHI_DEBUG_* 全部宏体。 |
 | `include/rhi/debug/metrics_timer.h` | [metrics_timer](debug/metrics_timer.md) | 定义 cpu_timer、frame_time_recorder（纯标准库，零 GL 依赖）。 |
-| `include/rhi/debug/perf_timeline.h` | [perf_timeline](debug/perf_timeline.md) | 定义 perf_timeline、timeline_mark、unavailable_perf_timeline 等接口；自有开关 MYLIB_PERF_TIMELINE，刻意不做整头 RHI_DEBUG_ENABLE 包裹。 |
+| `include/rhi/debug/perf_timeline.h` | [perf_timeline](debug/perf_timeline.md) | 定义 perf_timeline、timeline_mark、unavailable_perf_timeline 等接口；自有开关 DSWY_PERF_TIMELINE，刻意不做整头 DSWY_RHI_DEBUG_ENABLE 包裹。 |
 | `include/rhi/debug/debug_resource.h` | [debug_resource](debug/debug_resource.md) | 定义 resource_tracker、resource_statistics、debug_buffer、debug_texture、debug_sampler 等接口。 |
 | `include/rhi/debug/frame_history.h` | [frame_history](debug/frame_history.md) | 定义 frame_data、frame_history、performance_trend 等接口。 |
 | `include/rhi/debug/gpu_timer.h` | [gpu_timer](debug/gpu_timer.md) | 定义 gpu_timer、gpu_timer_pool（GL 专用；cpu_timer / frame_time_recorder 已迁至 metrics_timer.h）。 |
@@ -75,8 +75,8 @@
 | `include/rhi/error_recovery.h` | [error_recovery](error_recovery.md) | 定义 error_context、recovery_result、error_recovery_manager、error_statistics 等接口。 |
 | `include/rhi/event_test.h` | [event_test](event_test.md) | 提供 run_event_test_sdl2、window、run_event_test_glfw、run_event_test、print 等函数。 |
 | `include/rhi/force_register_all.h` | [force_register_all](force_register_all.md) | 提供 force_register_all 等函数。 |
-| `include/rhi/hook/rhi_hook.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：present 抓帧钩子公共入口（原子槽 install/get/capture，默认透明、显式安装）。整头 `#if RHI_HOOK_ENABLE`。 |
-| `include/rhi/hook/rhi_hook_config.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：编译开关 RHI_HOOK_ENABLE（派生自中立头 debug/debug_config.hpp）。 |
+| `include/rhi/hook/rhi_hook.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：present 抓帧钩子公共入口（原子槽 install/get/capture，默认透明、显式安装）。整头 `#if DSWY_RHI_HOOK_ENABLE`。 |
+| `include/rhi/hook/rhi_hook_config.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：编译开关 DSWY_RHI_HOOK_ENABLE（派生自中立头 debug/debug_config.hpp）。 |
 | `include/rhi/hook/rhi_hook_types.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：frame_capture / capture_status 数据形态，复用 rhi::backend_type。 |
 | `include/rhi/hook/dx12_present_hook.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：DX12 present 前抓帧声明（平台 `#if` 门控）。 |
 | `include/rhi/hook/gl_present_hook.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：GL glReadPixels 抓帧声明（平台 `#if` 门控）。 |
@@ -164,8 +164,8 @@
 
 | 相对路径 | 归属模块 | 作用 |
 |---|---|---|
-| `src/rhi/CMakeLists.txt` | 构建配置 | 定义 `mylib_rhi` 静态库、依赖和 WebUI 选项；`add_subdirectory(hook)` 创建 `mylib_rhi_hook` |
-| `src/rhi/hook/CMakeLists.txt` | 构建配置 | T2 新增：`mylib_add_library(NAME rhi_hook ...)` 独立 STATIC 库，显式链 runtime 三库，无 CV/OpenCV 依赖 |
+| `src/rhi/CMakeLists.txt` | 构建配置 | 定义 `dswy_rhi` 静态库、依赖和 WebUI 选项；`add_subdirectory(hook)` 创建 `dswy_rhi_hook` |
+| `src/rhi/hook/CMakeLists.txt` | 构建配置 | T2 新增：`dswy_add_library(NAME rhi_hook ...)` 独立 STATIC 库，显式链 runtime 三库，无 CV/OpenCV 依赖 |
 | `src/rhi/hook/rhi_hook.cpp` | [rhi_hook](hook/rhi_hook.md) | T2 新增：查槽/转发/软失败与默认钩子安装 |
 | `src/rhi/hook/rhi_hook_dx12.cpp` | [rhi_hook](hook/rhi_hook.md) | T2 新增：DX12 present 前 CopyTextureRegion → READBACK → Map 抓帧（平台 `#if`） |
 | `src/rhi/hook/rhi_hook_gl.cpp` | [rhi_hook](hook/rhi_hook.md) | T2 新增：GL glReadPixels 抓帧（平台 `#if`） |
@@ -175,6 +175,13 @@
 | `src/rhi/shader_loader.cpp` | [shader_loader](shader_loader.md) | 实现文件，并入对应头文件手册 |
 | `src/rhi/web_rhi_bridge.cpp` | [web_rhi_bridge](webui/web_rhi_bridge.md) | 实现文件，并入对应头文件手册 |
 | `src/rhi/webui/http_server.cpp` | [http_server](webui/protocol/http_server.md) | 实现文件，并入对应头文件手册 |
+| `src/rhi/dx12/CMakeLists.txt` | 构建配置 | DirectX12 后端目标 `dswy_rhi_dx12`（源码目录收敛自 src/rhi_dx12） |
+| `src/rhi/dx12/dx12_backend_register.cpp` | [dx12_backend](directx12/dx12_backend.md) | DirectX12 后端显式注册 TU |
+| `src/rhi/opengl/CMakeLists.txt` | 构建配置 | OpenGL 后端目标 `dswy_rhi_opengl`（源码目录收敛自 src/rhi_opengl） |
+| `src/rhi/opengl/gl_backend_register.cpp` | [opengl_backend](opengl/opengl_backend.md) | OpenGL 后端显式注册 TU |
+| `src/rhi/vulkan/CMakeLists.txt` | 构建配置 | Vulkan 后端目标 `dswy_rhi_vulkan`（源码目录收敛自 src/rhi_vulkan） |
+| `src/rhi/vulkan/vk_backend_register.cpp` | [vk_backend](vulkan/vk_backend.md) | Vulkan 后端显式注册 TU |
+| `src/rhi/dx12_agility_exports.cpp` | 构建配置 | Agility SDK 导出符号库 `dswy_rhi_agility_exports` 的 TU |
 
 ### 源码内说明文件
 
@@ -208,9 +215,9 @@
 | [debug/debug_layer.md](debug/debug_layer.md) | 定义 debug_context、debug_layer 等接口。 |
 | [debug/debug_exit_report.md](debug/debug_exit_report.md) | R2 新增：退出报告（直接 I/O，不走 message，C6）。定义 exit_report_snapshot、collect_exit_report_snapshot、write_exit_report_once。 |
 | [debug/debug_macros.md](debug/debug_macros.md) | 兼容壳：实体已迁至 rhi_debug_config.h，只保留 include。 |
-| [debug/rhi_debug_config.md](debug/rhi_debug_config.md) | 宏层：定义 RHI_DEBUG_ENABLE、debug_level、should_log 与 RHI_TRACE/RHI_DEBUG_* 全部宏体。 |
+| [debug/rhi_debug_config.md](debug/rhi_debug_config.md) | 宏层：定义 DSWY_RHI_DEBUG_ENABLE、debug_level、should_log 与 RHI_TRACE/RHI_DEBUG_* 全部宏体。 |
 | [debug/metrics_timer.md](debug/metrics_timer.md) | 定义 cpu_timer、frame_time_recorder（纯标准库，零 GL 依赖）。 |
-| [debug/perf_timeline.md](debug/perf_timeline.md) | 定义 perf_timeline、timeline_mark、unavailable_perf_timeline 等接口；自有开关 MYLIB_PERF_TIMELINE，刻意不做整头 RHI_DEBUG_ENABLE 包裹。 |
+| [debug/perf_timeline.md](debug/perf_timeline.md) | 定义 perf_timeline、timeline_mark、unavailable_perf_timeline 等接口；自有开关 DSWY_PERF_TIMELINE，刻意不做整头 DSWY_RHI_DEBUG_ENABLE 包裹。 |
 | [debug/debug_resource.md](debug/debug_resource.md) | 定义 resource_tracker、resource_statistics、debug_buffer、debug_texture、debug_sampler 等接口。 |
 | [debug/frame_history.md](debug/frame_history.md) | 定义 frame_data、frame_history、performance_trend 等接口。 |
 | [debug/gpu_timer.md](debug/gpu_timer.md) | 定义 gpu_timer、gpu_timer_pool（GL 专用；cpu_timer / frame_time_recorder 已迁至 metrics_timer.h）。 |
@@ -339,8 +346,11 @@
 | 后端类型 | `include/rhi/types.h` | `none`、`opengl`、`vulkan`、`directx12`、`metal`、`webui` |
 | 队列类型 | `include/rhi/types.h` | `graphics`、`compute`、`copy`；DX12 原生三队列，OpenGL 软映射到同一队列 |
 | 延迟提交句柄 | `include/rhi/resources.h` | `0` 无效，`~0ull` 表示无可等待 GPU 工作，其余为后端句柄 |
-| 构建目标 | `src/rhi/CMakeLists.txt` | `mylib_rhi`，Windows 额外链接 `d3d12`、`dxgi`、`dxguid` |
-| 钩子构建目标 | `src/rhi/hook/CMakeLists.txt` | `mylib_rhi_hook`（T2，独立 STATIC 库），显式链 `mylib_rhi` / `mylib_runtime` / `mylib_runtime_memory` / `mylib_runtime_registry`；开关 `RHI_HOOK_ENABLE` |
+| 构建目标 | `src/rhi/CMakeLists.txt` | `dswy_rhi`，Windows 额外链接 `d3d12`、`dxgi`、`dxguid` |
+| 后端构建目标 | `src/rhi/dx12/CMakeLists.txt` 等 | `dswy_rhi_dx12` / `dswy_rhi_opengl` / `dswy_rhi_vulkan`，由 `DSWY_MODULES_ADVANCED` 注册 `rhi/dx12`、`rhi/opengl`、`rhi/vulkan` |
+| 钩子构建目标 | `src/rhi/hook/CMakeLists.txt` | `dswy_rhi_hook`（T2，独立 STATIC 库），显式链 `dswy_rhi` / `dswy_runtime` / `dswy_runtime_memory` / `dswy_runtime_registry`；开关 `DSWY_RHI_HOOK_ENABLE` |
+| 测试与输出 | `tests/rhi/CMakeLists.txt` | 聚合目标 `test_rhi`；输出 `build/tests/<Release|Debug>/rhi/`，hook 子分支输出 `rhi/hook/` |
+| 导出宏 | `include/config.hpp`、各公共头 | 公共导出符号标注 `DSWY_API`（`MYLIB_API` 为兼容别名）；变量以 `DSWY_*` 为规范主名，旧名仅在别名区映射 |
 
 错误处理以各接口返回值为准，源码没有统一异常错误码。失败返回值包括 `false`、`nullptr`、空 `unique_ptr` 或空句柄。
 
@@ -351,20 +361,18 @@
 
 ### 5.1 构建与链接
 
-`mylib_rhi` 是静态库目标，源文件清单见 `src/rhi/CMakeLists.txt`：
+`dswy_rhi` 是静态库目标，源文件清单见 `src/rhi/CMakeLists.txt`：
 
 ```cmake
-add_library(mylib_rhi STATIC
-    active_device.cpp
-    event_manager.cpp
-    shader_loader.cpp
-    web_rhi_bridge.cpp
-    fence_wait_counter.cpp
-    webui/http_server.cpp
+dswy_add_library(
+    NAME rhi
+    SOURCES active_device.cpp event_manager.cpp shader_loader.cpp
+            web_rhi_bridge.cpp fence_wait_counter.cpp webui/http_server.cpp
+    DEPENDS message config file runtime network
 )
-target_link_libraries(mylib_rhi PUBLIC mylib_message mylib_config mylib_file mylib_runtime mylib_network)
+target_link_libraries(dswy_rhi PUBLIC dswy_message dswy_config dswy_file dswy_runtime dswy_network)
 if(WIN32)
-    target_link_libraries(mylib_rhi PUBLIC d3d12 dxgi dxguid)
+    target_link_libraries(dswy_rhi PUBLIC d3d12 dxgi dxguid)
 endif()
 ```
 
@@ -372,15 +380,26 @@ endif()
 
 ```cmake
 add_executable(demo demo.cpp)
-target_link_libraries(demo PRIVATE mylib_rhi)
+target_link_libraries(demo PRIVATE dswy_rhi)
 ```
 
 最小可用示例**不需要**创建 context / device：`active_device.h` 的查询函数在未初始化时安全返回
 `nullptr` 与 `backend_type::none`，因此下面的程序不依赖任何 GPU 或窗口。要真正创建设备，走
 [rhi.md](rhi.md) 的 `create_context_with_fallback()`，再由 [context.md](context.md) 的 `get_device()` 取设备。
 
-编译标准 C++20（仓库变量 `MYLIB_CXX_STANDARD`）；`mylib_rhi` 的依赖链（message/config/file/runtime/network）
+编译标准 C++20（仓库变量 `DSWY_CXX_STANDARD`）；`dswy_rhi` 的依赖链（message/config/file/runtime/network）
 由 CMake 自动带入，Windows 额外需要 `d3d12`/`dxgi`/`dxguid`。
+
+### 5.1.1 测试与验证
+
+```powershell
+cmake --build build --config Release --target test_rhi
+ctest --test-dir build -C Release -R "test_rhi" --output-on-failure
+```
+
+- 聚合目标 `test_rhi` 覆盖 `tests/rhi/` 下全部测试（含 `hook/` 子目录、兼容性测试 `test_rhi_compat`、`test_rhi_compat_perf_legacy_on/off`、跨后端一致性测试 `test_rhi_backend_consistency`）。
+- 跨后端一致性测试以初始化配置中的 backend 字段（`--backend=directx12|opengl|vulkan`）选择；本构建预期已构建后端（`DSWY_RHI_HAS_OPENGL` / `DSWY_RHI_HAS_DX12` / `DSWY_RHI_HAS_VULKAN`）必须全部在运行时注册表中并真实初始化跑通，缺失或失败即断言失败，不使用 SKIP。当前可注册后端为 directx12 / opengl / vulkan；WebUI 仅为保留枚举、未接入注册面。
+- 输出路径：`build/tests/<Release|Debug>/rhi/`；hook 子分支 `rhi/hook/`。
 
 ### 5.2 最小示例
 
@@ -412,9 +431,9 @@ active backend type: 0
 
 ### 5.3 易错点
 
-- `src/rhi/CMakeLists.txt` 中 `BUILD_WEBUI` 默认开启，WebUI 头文件会加入 `mylib_rhi` 的私有源列表。
+- `src/rhi/CMakeLists.txt` 中 `BUILD_WEBUI` 默认开启，WebUI 头文件会加入 `dswy_rhi` 的私有源列表。
 - DirectX 12 相关链接项只在 Windows 下生效；Linux 构型不要照抄该分支。
-- 头文件模块不单独产生库目标，链接仍由 `mylib_rhi` 或上层目标决定。
+- 头文件模块不单独产生库目标，链接仍由 `dswy_rhi` 或上层目标决定。
 - `get_active_device()` 是**服务定位器**，由各 context 在 `initialize()` 成功后调用 `set_active_device()`
   填充；没有 context 时它返回 `nullptr` 属正常，不是错误。
 - 本手册为无示例体例，§5.2 是唯一例外（`STANDARDS.md` §6.2 要求分支 README 含可编译的最小示例）。
@@ -436,12 +455,12 @@ active backend type: 0
 ## 7. 依赖与平台
 
 ```text
-mylib_rhi
-├── mylib_message
-├── mylib_config
-├── mylib_file
-├── mylib_runtime
-├── mylib_network
+dswy_rhi
+├── dswy_message
+├── dswy_config
+├── dswy_file
+├── dswy_runtime
+├── dswy_network
 ├── Windows: d3d12, dxgi, dxguid
 └── WebUI: nlohmann_json（可选，找到时启用 JSON 相关能力）
 ```
@@ -450,7 +469,7 @@ mylib_rhi
 |---|---|---|
 | Windows | DirectX 12 | 使用 `d3d12`、`dxgi`、`dxguid`，提供原生三队列 |
 | Windows / 其他 | OpenGL | 单上下文软队列，`graphics`、`compute`、`copy` 按提交顺序执行 |
-| 浏览器侧 | WebUI | 通过 HTTP/WebSocket 桥接，能力受构建选项和依赖影响 |
+| 浏览器侧 | WebUI | 仅为保留枚举（`backend_type::webui`），未接入统一注册面；遗留 webui_context 头与当前 network API 未同步，不参与本构建可注册后端与一致性测试 |
 
 ## 8. 手册使用建议
 
@@ -462,6 +481,7 @@ mylib_rhi
 
 - 源码内 README 与实现的版本信息不完全同步，本手册只记录源码实现可确认的构建与行为事实。
 - 部分后端接口只有声明，具体行为需要在对应后端实现目录中核对。
+- WebUI 完整后端（`include/rhi/webui/webui_context.h`、`http_server.h`、`websocket_server.h`）仍引用旧版 network API，未接入 `backend_registry`；已移除永久 SKIP 的一致性用例，当前可注册后端为 directx12 / opengl / vulkan。
 - 除 §5.2 的最小示例外，本手册不提供完整运行示例（无示例体例）。
 - `include/rhi/directx12/dx12_perf_timeline.h` 暂无独立分册页（存量缺口，与 `perf_timeline.md` 的交叉链接以头文件路径代替）。
 

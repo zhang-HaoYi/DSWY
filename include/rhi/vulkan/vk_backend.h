@@ -1,33 +1,47 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 // ============================================================================
 // include/rhi/vulkan/vk_backend.h — Vulkan 后端注册头（T3 骨架 → T4 真实工厂）
 //
 // 宏语义（与 directx12/dx12_backend.h 的 _WIN32 分支同构）：
-//   MYLIB_RHI_HAS_VULKAN 由顶层 CMakeLists 在 add_subdirectory(src) 前按
-//   「MYLIB_RHI_WITH_VULKAN 开关 ON 且 find_package(Vulkan) 成功（vulkan-loader +
-//   vulkan-headers）」**全局定义**，与 src/rhi_vulkan 目标存在条件严格一致
-//   （同源同值：MYLIB_RHI_VULKAN_ENABLED）⇒ 全部 TU 中本头定义一致、
+//   DSWY_RHI_HAS_VULKAN 由顶层 CMakeLists 在 add_subdirectory(src) 前按
+//   「DSWY_RHI_WITH_VULKAN 开关 ON 且 find_package(Vulkan) 成功（vulkan-loader +
+//   vulkan-headers）」全局定义，与 src/rhi/vulkan 目标存在条件严格一致
+//   （同源同值：DSWY_RHI_VULKAN_ENABLED）⇒ 全部 TU 中本头定义一致、
 //   同一 inline 函数处处相同（无 ODR 分裂）。禁止按目标传播该宏。
 //   开关 OFF / 依赖缺失 ⇒ 走 #else 空实现分支（模式同 dx12_backend.h:60-101）。
 //
 // 注册 ≠ 可用（C9）：
-//   T3 骨架期工厂抛 backend_not_implemented；**T4 起工厂返回真实 vk_context**
+//   T3 骨架期工厂抛 backend_not_implemented；T4 起工厂返回真实 vk_context
 //   （尚未经 initialize——初始化由调用方触发；创建/初始化失败按 C9 开发期口径
 //   直接抛错、不回退）。vk_backend_not_implemented_message 常量保留（T3 语义
 //   记录 + 跨构建可用），已不再由工厂抛出。
 //
 // 本头保持「不包含任何 Vulkan SDK 头」（T3 不变量）：真实工厂以
-// detail::create_vk_context_instance() 声明 + src/rhi_vulkan 实现的转发方式落地，
+// detail::create_vk_context_instance() 声明 + src/rhi/vulkan 实现的转发方式落地，
 // 既有包含方（backend_registry / force_register_all / 测试）零连带。
 // ============================================================================
 
-#if defined(MYLIB_RHI_HAS_VULKAN)
+#if defined(DSWY_RHI_HAS_VULKAN)
 
 #include "../backend_registry.h"
+#include "../../config.hpp"
 #include "../context.h"
 #include <memory>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace vulkan {
 
@@ -80,26 +94,26 @@ namespace vulkan {
         return vk_features_cache_storage();
     }
 
-    /// T4：真实 vk_context 创建入口（实现位于 src/rhi_vulkan/vk_backend_register.cpp，
+    /// T4：真实 vk_context 创建入口（实现位于 src/rhi/vulkan/vk_backend_register.cpp，
     /// 需要 Vulkan SDK 头 ⇒ 本头保持「不包含任何 Vulkan SDK 头」的 T3 不变量，
     /// 以声明+转发方式落地工厂，vk_backend.h 的既有包含方零连带）。
     /// 不带 vk 构建不声明本符号（宏裁剪，与注册符号同款）。
     namespace detail {
-        std::unique_ptr<context> create_vk_context_instance();
+        DSWY_API std::unique_ptr<context> create_vk_context_instance();
     }
 
     /**
      * @brief 注册≠可用信号文案（C9；T3 骨架期语义记录）
      *
      * T4 起工厂不再抛出本文案（已改为返回真实 vk_context）；常量保留供
-     * 跨构建比较与历史语义记录。文案**不含** "未注册" 子串且带
-     * `backend_not_implemented` 标记。常量在非 Vulkan 构建分支同样定义。
+     * 跨构建比较与历史语义记录。文案不含 "未注册" 子串且带
+     * backend_not_implemented 标记。常量在非 Vulkan 构建分支同样定义。
      */
     inline constexpr const char* vk_backend_not_implemented_message =
         "backend_not_implemented: Vulkan 后端已注册但尚未实现（T3 骨架期，功能自 T4 起落地）";
 
     // 显式注册入口（inline 版，供头文件场景直接调用；与 register_backend()
-    // 纯函数同源——src/rhi_vulkan/vk_backend_register.cpp 直接转发到本函数）。
+    // 纯函数同源——src/rhi/vulkan/vk_backend_register.cpp 直接转发到本函数）。
     // 不定义静态自动注册实例：静态对象可能被链接器剥离，且与
     // "先调用后可用"语义冲突。统一入口见 rhi::force_register_all()，
     // 未显式调用时由 backend_registry::instance() 首用防御补齐。
@@ -128,6 +142,7 @@ namespace vulkan {
 #else // ── 非 Vulkan 构建：空实现分支（模式同 directx12/dx12_backend.h:60-101）──
 
 #include "../backend_registry.h"
+#include "../../config.hpp"
 #include "../context.h"
 #include <memory>
 
@@ -163,7 +178,7 @@ namespace vulkan {
     inline constexpr const char* vk_backend_not_implemented_message =
         "backend_not_implemented: Vulkan 后端已注册但尚未实现（T3 骨架期，功能自 T4 起落地）";
 
-    // 空构建下无任何注册动作：MYLIB_RHI_HAS_VULKAN 未定义 ⇒
+    // 空构建下无任何注册动作：DSWY_RHI_HAS_VULKAN 未定义 ⇒
     // backend_registry / force_register_all 不会引用 rhi::vulkan 符号
     inline void register_vulkan_backend() {
     }

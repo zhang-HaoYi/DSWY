@@ -24,7 +24,7 @@
 ## 2. 引入方式与依赖
 
 ```cpp
-#include <rhi/vulkan/vk_device.h>   // 仅 MYLIB_RHI_HAS_VULKAN 构建有效
+#include <rhi/vulkan/vk_device.h>   // 仅 DSWY_RHI_HAS_VULKAN 构建有效
 ```
 
 依赖：`../device.h`（抽象面）、`vk_resources.h`（buffer/texture/sampler）、`vk_utils.h`（`vk_gpu_core`/映射/拷贝）、`vk_backend.h`（特性表）、`message/print.hpp`。

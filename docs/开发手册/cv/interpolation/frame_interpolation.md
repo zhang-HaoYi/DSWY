@@ -38,14 +38,14 @@
 frame_interpolation.h
 ├── <opencv2/opencv.hpp> / <vector> / <utility> / <cmath> / <type_traits>
 ├── #include "../../message/print.hpp"
-├── #include "../../mylib/result.hpp"
+├── #include "../../dswy/result.hpp"
 ├── #include "../error.h"
 ├── #include "../concepts/image_concepts.h"
 ├── #include "interpolation_config.h"
 └── #include "scene_change_detect.h"
 ```
 
-命名空间 `CV::interpolation`。链接目标 `mylib_CV`。
+命名空间 `CV::interpolation`。链接目标 `dswy_CV`。
 
 <a id="3"></a>
 ## 3. 类型定义
@@ -58,7 +58,7 @@ frame_interpolation.h
 ### 4.1 `compute_optical_flow`（Mat 层）
 
 ```cpp
-mylib::result<bool, cv_error> compute_optical_flow(
+dswy::result<bool, cv_error> compute_optical_flow(
     const cv::Mat& prev_frame,
     const cv::Mat& curr_frame,
     cv::Mat& flow,
@@ -89,7 +89,7 @@ mylib::result<bool, cv_error> compute_optical_flow(
 ### 4.2 `motion_compensate`（Mat 层）
 
 ```cpp
-mylib::result<cv::Mat, cv_error> motion_compensate(
+dswy::result<cv::Mat, cv_error> motion_compensate(
     const cv::Mat& frame, const cv::Mat& flow, float time_ratio);
 ```
 
@@ -118,7 +118,7 @@ mylib::result<cv::Mat, cv_error> motion_compensate(
 ### 4.3 `blend_frames`（Mat 层）
 
 ```cpp
-mylib::result<cv::Mat, cv_error> blend_frames(
+dswy::result<cv::Mat, cv_error> blend_frames(
     const cv::Mat& frame1, const cv::Mat& frame2, float time_ratio);
 ```
 
@@ -134,7 +134,7 @@ mylib::result<cv::Mat, cv_error> blend_frames(
 ### 4.4 `generate_intermediate`（Mat 层）
 
 ```cpp
-mylib::result<cv::Mat, cv_error> generate_intermediate(
+dswy::result<cv::Mat, cv_error> generate_intermediate(
     const cv::Mat& prev_frame, const cv::Mat& curr_frame,
     float time_ratio, const config& cfg = config());
 ```
@@ -169,7 +169,7 @@ mylib::result<cv::Mat, cv_error> generate_intermediate(
 ### 4.5 `interpolate`（Mat 层）
 
 ```cpp
-mylib::result<std::vector<cv::Mat>, cv_error> interpolate(
+dswy::result<std::vector<cv::Mat>, cv_error> interpolate(
     const cv::Mat& prev_frame, const cv::Mat& curr_frame,
     int factor, const config& cfg = config());
 ```
@@ -188,7 +188,7 @@ mylib::result<std::vector<cv::Mat>, cv_error> interpolate(
 ### 4.6 `interpolate_adaptive`（Mat 层）
 
 ```cpp
-mylib::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error> interpolate_adaptive(
+dswy::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error> interpolate_adaptive(
     const cv::Mat& prev_frame, const cv::Mat& curr_frame,
     int min_factor, int max_factor, const config& cfg = config());
 ```
@@ -225,12 +225,12 @@ template<typename Src> inline cv::Mat interpolation_image_to_mat(const Src& src)
 ```cpp
 template<typename Img, typename Dst = cv::Mat>
     requires ReadableImage<Img, typename Img::value_type>
-inline mylib::result<std::vector<Dst>, cv_error> interpolate(
+inline dswy::result<std::vector<Dst>, cv_error> interpolate(
     const Img& prev, const Img& curr, int factor, const config& cfg = config());
 
 template<typename Img, typename Dst = cv::Mat>
     requires ReadableImage<Img, typename Img::value_type>
-inline mylib::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error> interpolate_adaptive(
+inline dswy::result<std::pair<std::vector<Dst>, std::vector<float>>, cv_error> interpolate_adaptive(
     const Img& prev, const Img& curr, int min_factor, int max_factor, const config& cfg = config());
 ```
 

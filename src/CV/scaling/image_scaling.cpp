@@ -3,7 +3,7 @@
 
 namespace CV::scaling {
 
-mylib::result<cv::Mat, cv_error> scale(
+dswy::result<cv::Mat, cv_error> scale(
     const cv::Mat& src,
     int dst_width,
     int dst_height,
@@ -11,19 +11,19 @@ mylib::result<cv::Mat, cv_error> scale(
 {
     if (src.empty()) {
         print(MES::_err, "<CV_Scaling> scale: 输入图像为空！");
-        return mylib::result<cv::Mat, cv_error>::failure(cv_error::empty_input);
+        return dswy::result<cv::Mat, cv_error>::failure(cv_error::empty_input);
     }
 
     if (dst_width <= 0 || dst_height <= 0) {
         print(MES::_err, "<CV_Scaling> scale: 目标尺寸无效！");
-        return mylib::result<cv::Mat, cv_error>::failure(cv_error::invalid_param);
+        return dswy::result<cv::Mat, cv_error>::failure(cv_error::invalid_param);
     }
 
     if (src.cols == dst_width && src.rows == dst_height) {
         if (cfg.sharpness > 0.0f || cfg.contrast > 0.0f) {
             return cas_sharpen(src, cfg.sharpness, cfg.contrast);
         }
-        return mylib::result<cv::Mat, cv_error>::success(src.clone());
+        return dswy::result<cv::Mat, cv_error>::success(src.clone());
     }
 
     cv::Mat result_mat;
@@ -49,22 +49,22 @@ mylib::result<cv::Mat, cv_error> scale(
 
     auto preserved = preserve_luminance(src, result_mat);
     if (!preserved.ok()) return preserved;
-    return mylib::result<cv::Mat, cv_error>::success(preserved.value());
+    return dswy::result<cv::Mat, cv_error>::success(preserved.value());
 }
 
-mylib::result<cv::Mat, cv_error> scale_by_ratio(
+dswy::result<cv::Mat, cv_error> scale_by_ratio(
     const cv::Mat& src,
     float scale_ratio,
     const config& cfg)
 {
     if (src.empty()) {
         print(MES::_err, "<CV_Scaling> scale_by_ratio: 输入图像为空！");
-        return mylib::result<cv::Mat, cv_error>::failure(cv_error::empty_input);
+        return dswy::result<cv::Mat, cv_error>::failure(cv_error::empty_input);
     }
 
     if (scale_ratio <= 0.0f) {
         print(MES::_err, "<CV_Scaling> scale_by_ratio: 缩放比例必须大于 0！");
-        return mylib::result<cv::Mat, cv_error>::failure(cv_error::invalid_param);
+        return dswy::result<cv::Mat, cv_error>::failure(cv_error::invalid_param);
     }
 
     int dst_width = static_cast<int>(std::round(src.cols * scale_ratio));
@@ -73,17 +73,17 @@ mylib::result<cv::Mat, cv_error> scale_by_ratio(
     return scale(src, dst_width, dst_height, cfg);
 }
 
-mylib::result<cv::Mat, cv_error> downscale(
+dswy::result<cv::Mat, cv_error> downscale(
     const cv::Mat& src, float scale)
 {
     if (src.empty()) {
         print(MES::_err, "<CV_Scaling> downscale: 输入图像为空！");
-        return mylib::result<cv::Mat, cv_error>::failure(cv_error::empty_input);
+        return dswy::result<cv::Mat, cv_error>::failure(cv_error::empty_input);
     }
 
     if (scale <= 0.0f || scale >= 1.0f) {
         print(MES::_err, "<CV_Scaling> downscale: 缩放比例必须在 (0, 1) 范围内！");
-        return mylib::result<cv::Mat, cv_error>::failure(cv_error::invalid_param);
+        return dswy::result<cv::Mat, cv_error>::failure(cv_error::invalid_param);
     }
 
     int dst_width = static_cast<int>(std::round(src.cols * scale));
@@ -95,7 +95,7 @@ mylib::result<cv::Mat, cv_error> downscale(
     // 亮度保持
     auto preserved = preserve_luminance(src, result_mat);
     if (!preserved.ok()) return preserved;
-    return mylib::result<cv::Mat, cv_error>::success(preserved.value());
+    return dswy::result<cv::Mat, cv_error>::success(preserved.value());
 }
 
 } // namespace CV::scaling

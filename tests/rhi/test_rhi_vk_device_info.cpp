@@ -4,13 +4,13 @@
 // 覆盖：
 //   1. get_device_info 全部数值与独立重查的 vkPhysicalDeviceLimits /
 //      vkGetPhysicalDeviceMemoryProperties 逐项一致（真实查询，非占位默认）
-//   2. C14：supports_feature 与 vk_features 表逐项一致；表与**独立重查的**
+//   2. C14：supports_feature 与 vk_features 表逐项一致；表与独立重查的
 //      vkGetPhysicalDeviceFeatures2 / 设备扩展枚举一致；表外字符串一律 false
 //   3. supports_texture_format 与 vkGetPhysicalDeviceFormatProperties 一致
 //      （r8g8b8_unorm 无 VkFormat ⇒ 诚实 false）
 //   4. 原生 fence/semaphore 创建与状态
 //
-// 运行环境：ctest 注册带 MYLIB_RHI_VK_VALIDATION=1。
+// 运行环境：ctest 注册带 DSWY_RHI_VK_VALIDATION=1。
 // ==============================================================================
 
 #include "debug/test.hpp"

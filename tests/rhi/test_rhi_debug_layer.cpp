@@ -11,9 +11,9 @@
 //   ③ debug_context 基本生命周期（仅启用态可用；关闭态整段跳过）
 //   ④ 退出报告快照与直接 I/O（C6：不含 print/MES 路径）
 //
-// 两态兜底（方案 §6 R2 注意项）：Debug 构型下 MYLIB_V3_PROFILE 缺省 1 ⇒
-// RHI_DEBUG_ENABLE 也为 1；Release 构型为 0。本文件全部用例都用
-// #if RHI_DEBUG_ENABLE 分支，保证两种构型都能编过、都能跑。
+// 两态兜底（方案 §6 R2 注意项）：Debug 构型下 DSWY_V3_PROFILE 缺省 1 ⇒
+// DSWY_RHI_DEBUG_ENABLE 也为 1；Release 构型为 0。本文件全部用例都用
+// #if DSWY_RHI_DEBUG_ENABLE 分支，保证两种构型都能编过、都能跑。
 // ==============================================================================
 
 #include "debug/test.hpp"
@@ -25,7 +25,7 @@
 // ── 宏层：两态都存在（rhi_debug_config.h 永远编译）────────────────────────────
 #include "rhi/debug/rhi_debug_config.h"
 
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
 #  include "rhi/debug/debug_layer.h"
 #  include "rhi/debug/debug_exit_report.h"
 #  include "rhi/debug/profiler.h"
@@ -83,7 +83,7 @@ DEBUG_TEST(rhi_debug_layer, level_and_should_log_semantics) {
                     static_cast<int>(rhi::debug::debug_level::verbose));
 
     // is_debug_enabled() 是编译期常量语义（两态分支都断言，值随构型）
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
     DEBUG_EXPECT_TRUE(rhi::debug::is_debug_enabled());
 #else
     DEBUG_EXPECT_FALSE(rhi::debug::is_debug_enabled());
@@ -111,7 +111,7 @@ DEBUG_TEST(rhi_debug_layer, rhi_trace_is_lazy) {
     RHI_TRACE(error, "probe=" + std::to_string(lazy_eval_probe::bump()));
     RHI_DEBUG_VERBOSE("probe=" + std::to_string(lazy_eval_probe::bump()));
     DEBUG_EXPECT_EQ(lazy_eval_probe::counter(), 0);
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
     // 开启态 + 级别 info：verbose 级不通过 ⇒ 该 expr 仍不求值；info 级通过 ⇒ 求值。
     // 这是「懒求值」与「无条件求值」的分界断言（关闭态下宏整体是 ((void)0)，
     // 连 counter 都碰不到，上面的 0 断言已足够）。
@@ -129,7 +129,7 @@ DEBUG_TEST(rhi_debug_layer, rhi_trace_is_lazy) {
 // ==============================================================================
 // ③ debug_context 基本生命周期（仅启用态）
 // ==============================================================================
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
 DEBUG_TEST(rhi_debug_layer, debug_context_lifecycle) {
     // 不依赖任何真实后端：debug_context 只要求 inner 是 context 的实现。
     // 这里用一个最小假 context，验证包装的转发语义（包装只转发、不改语义）。
@@ -199,12 +199,12 @@ DEBUG_TEST(rhi_debug_layer, exit_report_snapshot_fields) {
     // 直接 I/O 路径可被调用（写 stderr；幂等闸门可能已关闭 ⇒ 两种结果都合法）
     (void)rhi::debug::write_exit_report_once();
 }
-#endif // RHI_DEBUG_ENABLE
+#endif // DSWY_RHI_DEBUG_ENABLE
 
 // ==============================================================================
 // 关闭态专属：确认调试层实体在本构型下不可用（编译期门控生效的正面证据）
 // ==============================================================================
-#if !RHI_DEBUG_ENABLE
+#if !DSWY_RHI_DEBUG_ENABLE
 DEBUG_TEST(rhi_debug_layer, closed_state_has_no_debug_layer) {
     // 宏层实体仍在（刻意设计：C3 反证前提 + 跨轮优雅降级），但语义是「关闭」
     DEBUG_EXPECT_FALSE(rhi::debug::is_debug_enabled());
@@ -214,9 +214,9 @@ DEBUG_TEST(rhi_debug_layer, closed_state_has_no_debug_layer) {
                     static_cast<int>(rhi::debug::debug_level::error));
 
     // 重头类型（debug_context / debug_exit_report）在关闭态不存在 —— 这一点由
-    // 本 TU 编过即证明：上面所有 #if RHI_DEBUG_ENABLE 段整体不参与编译。
+    // 本 TU 编过即证明：上面所有 #if DSWY_RHI_DEBUG_ENABLE 段整体不参与编译。
 }
-#endif // !RHI_DEBUG_ENABLE
+#endif // !DSWY_RHI_DEBUG_ENABLE
 
 // ==============================================================================
 // main：debug::test 标准入口（init + run_all_tests，退出码 0/1）
@@ -224,13 +224,13 @@ DEBUG_TEST(rhi_debug_layer, closed_state_has_no_debug_layer) {
 int main(int argc, char** argv) {
     auto config = debug::test::init(&argc, argv);
 
-    std::cout << "[RHI_DEBUG_LAYER] RHI_DEBUG_ENABLE=" << RHI_DEBUG_ENABLE
-              << " MYLIB_V3_PROFILE=" << MYLIB_V3_PROFILE
-              << " MYLIB_DEBUG_PROFILE=" << MYLIB_DEBUG_PROFILE << std::endl;
+    std::cout << "[RHI_DEBUG_LAYER] DSWY_RHI_DEBUG_ENABLE=" << DSWY_RHI_DEBUG_ENABLE
+              << " DSWY_V3_PROFILE=" << DSWY_V3_PROFILE
+              << " DSWY_DEBUG_PROFILE=" << DSWY_DEBUG_PROFILE << std::endl;
 
     const int rc = debug::test::run_all_tests(config);
 
-#if RHI_DEBUG_ENABLE
+#if DSWY_RHI_DEBUG_ENABLE
     // 进程退出前兜底一次报告（幂等）：保证「启用 + 无显式 shutdown」也有报告。
     // 直接 I/O，不走 message（C6）。
     (void)rhi::debug::write_exit_report_once();

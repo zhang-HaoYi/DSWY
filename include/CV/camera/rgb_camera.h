@@ -1,6 +1,23 @@
 // rgb_camera.h
 // RGB 相机实现，基于 OpenCV 的 VideoCapture
 #pragma once
+
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
 #include "camera_base.h"
 #include "camera_backend_utils.h"
 #include <memory>
@@ -14,7 +31,7 @@ namespace CV {
  * 该类继承自 CameraBase，实现了基于 OpenCV 的 RGB 相机操作，
  * 支持从本地摄像头获取彩色图像。
  */
-class RgbCamera : public CameraBase {
+class DSWY_API RgbCamera : public CameraBase {
 public:
     /**
      * @brief 构造函数

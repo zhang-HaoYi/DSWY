@@ -8,6 +8,23 @@
 
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
+
 #include "compute_shaders.h"
 #include "../../rhi/rhi.h"
 #include "../../rhi/compute_shader.h"
@@ -44,7 +61,7 @@ struct GpuDeviceInfo {
 };
 
 // GPU 后端类声明
-class GpuBackend {
+class DSWY_API GpuBackend {
 public:
     GpuBackend() = default;
     ~GpuBackend();
@@ -181,7 +198,7 @@ private:
 };
 
 // GPU 计算管理器声明
-class ComputeManager {
+class DSWY_API ComputeManager {
 public:
     static ComputeManager& instance();
 

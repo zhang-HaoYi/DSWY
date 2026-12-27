@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 #include "../device.h"
 #include "../descriptor_set.h"
 #include "../types.h"
@@ -17,6 +22,14 @@
 #include <vector>
 #include <cstddef>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace directx12 {
 
@@ -286,7 +299,7 @@ namespace directx12 {
         bool matrix_op_queried = false;
     };
 
-#ifdef MYLIB_RHI_AGILITY_SDK
+#ifdef DSWY_RHI_AGILITY_SDK
     inline shader_capability_report query_shader_capability_report(ID3D12Device* device) {
         shader_capability_report report;
         if (!device) {
@@ -1337,8 +1350,9 @@ namespace directx12 {
     };
 
     inline std::unique_ptr<device> dx12_context::get_device() {
+        // 抽象契约（include/rhi/context.h）：未初始化/已 shutdown 时 get_device 返回空指针
         if (!m_initialized) {
-            throw rhi_error("DirectX 12上下文未初始化");
+            return nullptr;
         }
         auto dev = std::make_unique<dx12_device>(this);
         device* raw = dev.release();

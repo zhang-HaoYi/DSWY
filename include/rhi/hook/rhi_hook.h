@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file rhi_hook.h
  * @brief rhi 侧图形 API present 抓帧钩子（原子槽，默认透明、显式安装）
@@ -21,7 +26,7 @@
  * 读写均为原子快照（install/get 与 backend_registry / context_provider_slot
  * 同款纪律：写侧换指针、读侧取快照，与并发换槽无数据竞争）。
  *
- * ── 关闭态（RHI_HOOK_ENABLE == 0）整头为空 ────────────────────────────────
+ * ── 关闭态（DSWY_RHI_HOOK_ENABLE == 0）整头为空 ────────────────────────────────
  * 不产生槽、不产生符号；平台专属头由本头 #if 门控包含。
  *
  * @see rhi::debug::context_wrap_slot / install_context_wrapper（include/rhi/debug/debug_hook.h）
@@ -29,9 +34,10 @@
  * @see rhi::hook::frame_capture（include/rhi/hook/rhi_hook_types.h）
  */
 
+#include "../../config.hpp"
 #include "rhi_hook_config.h"
 
-#if RHI_HOOK_ENABLE // whole-head wrap: closed state => hook API empty
+#if DSWY_RHI_HOOK_ENABLE // whole-head wrap: closed state => hook API empty
 
 #include "rhi_hook_types.h"
 #include "../context.h"       // rhi::context / context_factory（复用现有抽象）
@@ -41,6 +47,14 @@
 #include <functional>
 #include <memory>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace hook {
 
@@ -87,7 +101,7 @@ namespace hook {
      * @param frame_number 调用方给的帧号（钩子可忽略、自维护，也可直接透传）
      * @return 一帧原始像素快照；见 frame_capture.status
      */
-    frame_capture capture_present_frame(context* ctx, uint64_t frame_number);
+    DSWY_API frame_capture capture_present_frame(context* ctx, uint64_t frame_number);
 
     /**
      * @brief 用注册表探测后端可用性后，为指定后端安装默认钩子（DX12/GL）
@@ -99,7 +113,7 @@ namespace hook {
      * @param type 期望后端（backend_type::directx12 / opengl）
      * @return true 已安装；false 该后端无可用抓帧实现（软失败，不改变槽位）
      */
-    bool install_default_hook(backend_type type);
+    DSWY_API bool install_default_hook(backend_type type);
 
 } // namespace hook
 } // namespace rhi
@@ -109,8 +123,8 @@ namespace hook {
 #if defined(_WIN32) || defined(_WIN64)
 #  include "dx12_present_hook.h"   // DX12 present 前 CopyTextureRegion → READBACK → Map
 #endif
-#if defined(MYLIB_RHI_HAS_OPENGL)
+#if defined(DSWY_RHI_HAS_OPENGL)
 #  include "gl_present_hook.h"     // GL glReadPixels 抓帧
 #endif
 
-#endif // RHI_HOOK_ENABLE -- whole-head wrap end
+#endif // DSWY_RHI_HOOK_ENABLE -- whole-head wrap end

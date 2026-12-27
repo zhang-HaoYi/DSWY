@@ -1,6 +1,6 @@
 /**
  * @file screenshot_hook.h
- * @brief CV 与 rhi::hook 联合截图统一入口（聚合链接库 mylib_cv_screenshot_hook）
+ * @brief CV 与 rhi::hook 联合截图统一入口（聚合链接库 dswy_cv_screenshot_hook）
  *
  * 本头只提供两类入口：
  *   ① 与 CV 侧完全同签名的 grab_screenshot 转发入口——同一 API 传不同
@@ -21,6 +21,23 @@
  */
 
 #pragma once
+
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范宏；导出宏 DSWY_API 来自 include/config.hpp）
+// ==============================================================================
+#include "../../../config.hpp"
+
+// ==============================================================================
+// 变量别名向后兼容区（MYLIB_* 旧名映射到 DSWY_* 规范名）
+// ==============================================================================
+#ifndef MYLIB_API
+#  define MYLIB_API DSWY_API
+#endif
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名与 dswy:: 命名空间）
+// ==============================================================================
+
 
 #include "CV/capture/screenshot/screenshot.h"
 #include "CV/capture/screenshot/screenshot_scheme.h"
@@ -48,31 +65,31 @@ inline std::atomic<rhi::context*>& active_context_slot() noexcept {
 }
 
 // 注入当前 rhi 上下文（nullptr 表示清空）。线程安全原子换槽。
-void set_active_context(rhi::context* ctx) noexcept;
+DSWY_API void set_active_context(rhi::context* ctx) noexcept;
 
 // 读取当前注入的 rhi 上下文（快照语义）。
-rhi::context* get_active_context() noexcept;
+DSWY_API rhi::context* get_active_context() noexcept;
 
 // 覆盖工厂是否已安装（幂等标志）。
-bool rhi_overrides_installed() noexcept;
+DSWY_API bool rhi_overrides_installed() noexcept;
 
 // 把 dx12/opengl/vulkan 三键覆盖为「经 rhi present 钩子抓帧转 cv::Mat」的无参
 // 工厂（overwrite=true）。首次调用 grab_screenshot 时自动执行，亦可显式调用。
 // 幂等：重复调用不重复注册。
-mylib::result<void> install_rhi_overrides();
+DSWY_API dswy::result<void> install_rhi_overrides();
 
 // 与 CV 侧同签名的统一转发入口：六 scheme 经同一 TypeRegistry 分派。
-mylib::result<cv::Mat> grab_screenshot(const capture_request& request);
-mylib::result<cv::Mat> grab_screenshot(capture_scheme scheme,
+DSWY_API dswy::result<cv::Mat> grab_screenshot(const capture_request& request);
+DSWY_API dswy::result<cv::Mat> grab_screenshot(capture_scheme scheme,
                                        const capture_scope& scope);
 
 // 带 rhi 上下文的便捷入口：先把 ctx 注入进程槽，再走同一分派入口。
 // 系统三值忽略 ctx（保持 T1 行为）；rhi 三值从槽里取 ctx 抓 present 帧。
-mylib::result<cv::Mat> grab_screenshot_with_context(capture_scheme scheme,
+DSWY_API dswy::result<cv::Mat> grab_screenshot_with_context(capture_scheme scheme,
                                                     const capture_scope& scope,
                                                     rhi::context* ctx);
 
 // 单调递增帧号源（供覆盖工厂与测试核对帧号透传）。
-std::uint64_t next_frame_number() noexcept;
+DSWY_API std::uint64_t next_frame_number() noexcept;
 
 }  // namespace CV::capture::screenshot_hook

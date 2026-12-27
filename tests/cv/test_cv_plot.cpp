@@ -55,7 +55,7 @@ static void check_mat_sanity(const cv::Mat& img, const plot_config& config)
 }
 
 // 错误分支断言：结果失败且错误码与预期一致
-static void expect_failure(const mylib::result<cv::Mat, cv_error>& r, cv_error expected)
+static void expect_failure(const dswy::result<cv::Mat, cv_error>& r, cv_error expected)
 {
     DEBUG_EXPECT_FALSE(r.ok());
     DEBUG_EXPECT_EQ(static_cast<int>(r.error()), static_cast<int>(expected));
@@ -278,7 +278,7 @@ DEBUG_TEST(plot, save_image_roundtrip) {
     std::filesystem::path base = std::filesystem::temp_directory_path(ec);
     DEBUG_ASSERT_TRUE(!ec);
     auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    std::filesystem::path dir = base / ("mylib_plot_test_" + std::to_string(stamp));
+    std::filesystem::path dir = base / ("dswy_plot_test_" + std::to_string(stamp));
     std::filesystem::create_directories(dir, ec);
     DEBUG_ASSERT_TRUE(!ec);
 

@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 #include "../device.h"
 #include "../descriptor_set.h"
 #include "../types.h"
@@ -15,6 +20,14 @@
 #include <memory>
 #include <string>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace opengl {
 
@@ -355,6 +368,7 @@ namespace opengl {
         // ===== 新增：设备信息查询 =====
         device_info get_device_info() const override {
             device_info info;
+            info.backend = backend_type::opengl;
             // 设备信息查询触达 GL：投递执行线程，结果回填调用线程。
             gl_post([&] {
             const GLubyte* renderer = glGetString(GL_RENDERER);
@@ -575,8 +589,9 @@ namespace opengl {
 
     // gl_context::get_device() 实现在此处定义（gl_device完整可见）
     inline std::unique_ptr<device> gl_context::get_device() {
+        // 抽象契约（include/rhi/context.h）：未初始化/已 shutdown 时 get_device 返回空指针
         if (!m_initialized) {
-            throw rhi_error("OpenGL上下文未初始化");
+            return nullptr;
         }
         auto dev = std::make_unique<gl_device>(this);
         device* raw = dev.release();

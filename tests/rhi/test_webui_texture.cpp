@@ -1,75 +1,54 @@
-#include <cassert>
-#include <iostream>
-#include <vector>
-#include <cstdint>
-#include <cstring>
+// ==============================================================================
+// test_webui_texture.cpp
+// WebUI 纹理对象单元测试（debug::test 框架）
+// ==============================================================================
+#include "debug/test.hpp"
 #include "rhi/webui/resources/webui_texture.h"
 
-void test_texture_creation() {
-    rhi::webui::webui_texture tex(1, 256, 256, "RGBA");
-    
-    assert(tex.get_id() == 1);
-    assert(tex.get_width() == 256);
-    assert(tex.get_height() == 256);
-    assert(tex.get_format() == "RGBA");
-    assert(tex.get_data().size() == 256 * 256 * 4);
-    
-    std::cout << "test_texture_creation PASSED" << std::endl;
+#include <cstdint>
+#include <cstring>
+
+DEBUG_TEST(webui_texture, texture_creation) {
+    const rhi::webui::webui_texture tex(1, 256, 256, "RGBA");
+    DEBUG_EXPECT_EQ(tex.get_id(), 1u);
+    DEBUG_EXPECT_EQ(tex.get_width(), 256);
+    DEBUG_EXPECT_EQ(tex.get_height(), 256);
+    DEBUG_EXPECT_TRUE(tex.get_format() == "RGBA");
+    DEBUG_EXPECT_EQ(tex.get_data().size(), static_cast<size_t>(256 * 256 * 4));
 }
 
-void test_texture_upload() {
+DEBUG_TEST(webui_texture, texture_upload_download) {
     rhi::webui::webui_texture tex(1, 2, 2, "RGBA");
-    
-    uint8_t pixels[] = {
-        255, 0, 0, 255,   // red
-        0, 255, 0, 255,   // green
-        0, 0, 255, 255,   // blue
-        255, 255, 0, 255  // yellow
+    const uint8_t pixels[] = {
+        255, 0, 0, 255,
+        0, 255, 0, 255,
+        0, 0, 255, 255,
+        255, 255, 0, 255
     };
-    
-    bool ok = tex.upload_data(pixels, sizeof(pixels));
-    assert(ok);
-    
-    uint8_t downloaded[16];
-    ok = tex.download_data(downloaded, sizeof(downloaded));
-    assert(ok);
-    
-    assert(downloaded[0] == 255);
-    assert(downloaded[1] == 0);
-    assert(downloaded[2] == 0);
-    assert(downloaded[3] == 255);
-    assert(downloaded[4] == 0);
-    assert(downloaded[5] == 255);
-    
-    std::cout << "test_texture_upload PASSED" << std::endl;
+    DEBUG_EXPECT_TRUE(tex.upload_data(pixels, sizeof(pixels)));
+    uint8_t downloaded[16] = {};
+    DEBUG_EXPECT_TRUE(tex.download_data(downloaded, sizeof(downloaded)));
+    DEBUG_EXPECT_EQ(static_cast<int>(downloaded[0]), 255);
+    DEBUG_EXPECT_EQ(static_cast<int>(downloaded[1]), 0);
+    DEBUG_EXPECT_EQ(static_cast<int>(downloaded[2]), 0);
+    DEBUG_EXPECT_EQ(static_cast<int>(downloaded[3]), 255);
+    DEBUG_EXPECT_EQ(static_cast<int>(downloaded[4]), 0);
+    DEBUG_EXPECT_EQ(static_cast<int>(downloaded[5]), 255);
 }
 
-void test_texture_size_mismatch() {
+DEBUG_TEST(webui_texture, size_mismatch_rejected) {
     rhi::webui::webui_texture tex(1, 2, 2, "RGBA");
-    
-    uint8_t pixels[100];
-    bool ok = tex.upload_data(pixels, sizeof(pixels));
-    assert(!ok); // Should fail, texture is only 16 bytes
-    
-    std::cout << "test_texture_size_mismatch PASSED" << std::endl;
+    uint8_t pixels[100] = {};
+    DEBUG_EXPECT_FALSE(tex.upload_data(pixels, sizeof(pixels)));
 }
 
-void test_texture_small_upload() {
+DEBUG_TEST(webui_texture, partial_upload) {
     rhi::webui::webui_texture tex(1, 256, 256, "RGBA");
-    
-    // 上传部分数据
-    uint8_t pixels[64]; // 4x4 像素
-    bool ok = tex.upload_data(pixels, sizeof(pixels));
-    assert(ok);
-    
-    std::cout << "test_texture_small_upload PASSED" << std::endl;
+    uint8_t pixels[64] = {};
+    DEBUG_EXPECT_TRUE(tex.upload_data(pixels, sizeof(pixels)));
 }
 
-int main() {
-    test_texture_creation();
-    test_texture_upload();
-    test_texture_size_mismatch();
-    test_texture_small_upload();
-    std::cout << "All texture tests PASSED" << std::endl;
-    return 0;
+int main(int argc, char** argv) {
+    ::debug::test::init(&argc, argv);
+    return ::debug::test::run_all_tests();
 }

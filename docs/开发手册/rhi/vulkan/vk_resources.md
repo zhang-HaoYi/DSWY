@@ -25,7 +25,7 @@ C3 原生口径：全部直接消费 `VkBuffer`/`VkImage`/`VkSampler`/`VkDeviceM
 ## 2. 引入方式与依赖
 
 ```cpp
-#include <rhi/vulkan/vk_resources.h>   // 仅 MYLIB_RHI_HAS_VULKAN 构建有效
+#include <rhi/vulkan/vk_resources.h>   // 仅 DSWY_RHI_HAS_VULKAN 构建有效
 ```
 
 依赖：`../resources.h`、`vk_utils.h`（`vk_gpu_core`/映射/屏障/拷贝助手）、`message/print.hpp`。

@@ -2,7 +2,7 @@
 
 > 模块文件：声明 `include/CV/error.h`（header-only，全部实现内联在头文件中，无对应 `.cpp`）
 > 职责：定义 CV 分支统一的错误枚举 `cv_error` 与描述函数 `cv_error_message`。
-> 交叉链接：分支总览 [README.md](./README.md) §4 公共约定；返回值包装为 `mylib::result<T, E>`（`include/mylib/result.hpp`）。
+> 交叉链接：分支总览 [README.md](./README.md) §4 公共约定；返回值包装为 `dswy::result<T, E>`（`include/dswy/result.hpp`）。
 
 目录：
 1. [模块定位](#1)
@@ -18,8 +18,8 @@
 
 | 项 | 说明 |
 |---|---|
-| 职责边界 | 只提供错误码与中文描述；不负责日志输出（日志走 `message/print.hpp`），不负责 result 包装本身（在 `mylib/result.hpp`） |
-| 消费者 | 除 `camera/`（返回 `bool`）与 `gpu/`（返回裸 `cv::Mat`/空值判失败）外，CV 全部处理函数都以 `mylib::result<T, cv_error>` 返回 |
+| 职责边界 | 只提供错误码与中文描述；不负责日志输出（日志走 `message/print.hpp`），不负责 result 包装本身（在 `dswy/result.hpp`） |
+| 消费者 | 除 `camera/`（返回 `bool`）与 `gpu/`（返回裸 `cv::Mat`/空值判失败）外，CV 全部处理函数都以 `dswy::result<T, cv_error>` 返回 |
 | 设计要点 1 | `success = 0` 显式赋值，其余按声明顺序自增，故枚举整数值即声明序（1..8），落盘/跨 ABI 时不要把整数当作稳定协议 |
 | 设计要点 2 | `cv_error_message` 用 `switch` 覆盖 8 个错误值 + `default` 分支返回"未知错误"，`success` 走 default（即 `cv_error_message(cv_error::success)` 返回 `"未知错误"`） |
 
@@ -34,10 +34,10 @@
 
 ```text
 error.h
-└── #include "../../mylib/result.hpp"  → include/mylib/result.hpp
+└── #include "../dswy/result.hpp"     → include/dswy/result.hpp
 ```
 
-> 头文件 include 了 `result.hpp`，但自身声明并不使用 `result`（只有枚举与 inline 函数）；这层依赖是为让下游 `#include "CV/error.h"` 后能直接书写 `mylib::result<T, cv_error>`。
+> 头文件 include 了 `result.hpp`，但自身声明并不使用 `result`（只有枚举与 inline 函数）；这层依赖是为让下游 `#include "CV/error.h"` 后能直接书写 `dswy::result<T, cv_error>`。
 
 <a id="3"></a>
 ## 3. 类型定义

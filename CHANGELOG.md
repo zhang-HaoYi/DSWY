@@ -7,6 +7,43 @@
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
 
+## [Unreleased] - 2026-12-27（DSWY专项 中间组件：rhi / cv / audio 变量迁移、调试变量统合与跨后端抽象整改）
+
+> 用户原话：「DSWY专项 中间组件」「背景：库从My_lib改名为DSWY，正在在逐步迁移变量名称。任务范围：rhi模块，cv模块，audio模块」「要求：每个模块一个子代理完成工作，完成后派子代理针对性审查」「rhi模块添加任务：检查并确保rhi的抽象路径能做到同一套代码仅初始化后端的字段不同跑所有后端（就繁原则，dx12有的gl没有的，rhi对应的抽象接口正常接线dx12，gl空桩，其他同理）」「并行吧，cv与audio并行完成。」「更新CHANGELOG.md / CONTEXT.md/readme 然后提交git保存更改，推送」。版本未升号（仍 1.14.35）。
+
+### ➕ Added
+- **RHI**：新增 `tests/rhi/test_rhi_compat.cpp`（新旧环境键优先级与回退）、`test_rhi_compat_perf_legacy.cpp`（两构型）、`test_rhi_backend_consistency.cpp`（同一测试体仅改初始化 backend 字段，实际运行 directx12/opengl/vulkan）；调试/性能开关与诊断键登记入 `include/debug/debug_config.hpp` 与 `cmake/DSWYDebugConfig.cmake`（`DSWY_PERF_TIMELINE` 等集中派生，旧键兼容回退）；141 个公共头落实三段结构与 `DSWY_API`。
+- **CV**：新增聚合目标 `test_cv` 及 `test_cv_config`（宏/类型/环境键兼容）、`test_cv_gpu_header`（`CV/gpu/gpu_backend.h` 真实 include 与断言）；49 个公共头补齐三段结构与 `DSWY_API`；调试诊断键 `DSWY_CENSUS_DIAG`、`DSWY_CENSUS_DIAG_EVERY`、`DSWY_SCREENSHOT_TEST_OUTPUT` 登记进 debug 层并保留旧键显式回退；新增 `docs/开发手册/cv/camera/stereo_depth_filter.md`。
+- **audio**：从纯头文件补齐为可构建模块——新增 `src/audio`（`audio_types.cpp`、`audio_factory.cpp`、`sdl2/sdl2_audio.cpp`）与 `dswy_audio` STATIC 目标（`mylib_audio` ALIAS），注册进 `DSWY_MODULES_ADVANCED`、`InstallRules` 与伞状目标；新增 `tests/audio`（`test_audio_types`/`test_audio_factory`/`test_audio_sdl2` + 聚合 `test_audio`）；新建 `docs/开发手册/audio/`（总览 + 4 分册）；SDL2/SDL2_mixer 条件编入（`DSWY_AUDIO_HAS_SDL2`），缺失时告警降级。
+
+### 🔧 Changed
+- **变量与目标迁移**：rhi/CV/audio 作用域内 `MYLIB_*`/`mylib_*`/`mylib::` 迁为 `DSWY_*`/`dswy_*`/`dswy::` 主名，旧名集中在兼容别名区；根 CMake 的 RHI 存在性宏改为 `DSWY_RHI_HAS_*` 并回写旧名；CMake helper/测试 helper 统一 `dswy_*`；`MYLIB_CV_HAS_OPENCV` → `DSWY_CV_HAS_OPENCV`、`MYLIB_HAS_REALSENSE` → `DSWY_HAS_REALSENSE`（保留旧名别名）。
+- **RHI 目录收敛**：`src/rhi_dx12`、`src/rhi_opengl`、`src/rhi_vulkan` 迁为 `src/rhi/dx12`、`src/rhi/opengl`、`src/rhi/vulkan`，同步 `DSWY_MODULES_ADVANCED` 注册（`rhi/dx12` 等）、根 CMake、测试与手册路径，无残留双份。
+- **RHI 跨后端抽象（就繁原则）**：`get_device()` 关闭/未初始化态统一返回空指针（DX12/GL/VK）；Vulkan 未实现 create 接口改返回空句柄；GL/VK 补齐 `device_info.backend`；抽象 `submitter` 增补三队列路由/计数接口及默认空桩；WebUI 资源相关头补签名与空桩；一致性测试断言本构建全部已构建后端在注册表中并真实初始化，移除永久 SKIP。
+- **测试输出与聚合**：RHI 输出 `build/tests/<cfg>/rhi`（hook 落 `rhi/hook`），CV 输出 `cv` / `cv/capture` / `cv/camera`，audio 输出 `audio`；新增聚合目标 `test_cv`、`test_audio`，`test_rhi` 覆盖 38 个目标；9 个 RHI 空转旧测试改写为 `debug::test`，两个 fallback 测试迁移 `debug::test`。
+- **文档同步**：docs/开发手册/rhi（141 头/138 册计数）、docs/开发手册/cv、docs/开发手册/audio、各模块 README、根 README 与 tests/README 的编译目标/输出路径/测试清单改写为实际存在的 `dswy_*` 目标；修复死链与锚点；docs/开发手册/debug/env.md 同步 CV 键。
+
+### 🐛 Fixed
+- RHI：恢复 `MYLIB_T15_PROF`（精确 `"1"`）与 `RHI_GL_SUBMIT_EXECUTOR`（首字符 `0`）旧键回退；消除 `DSWY_PERF_TIMELINE` 在 `perf_timeline.h` 与 `debug_config.hpp` 的两套派生；补齐 `backend_registry` / `force_register_all` / `vk_backend detail` / hook 等公开符号 `DSWY_API`；恢复 `rhi_debug_config.h` 等关键设计注释并清理 141 头三段分区；修正文档与代码矛盾（派生链、别名区位置、T15 兼容、WebUI/Vulkan 状态、计数与死链）。
+- CV：`include/CV/gpu/gpu_backend.h` 默认分支 `GpuBackend` / `ComputeManager` 补 `DSWY_API` 并补编译覆盖；修正 `screenshot_hook.h` 旧目标名、`screenshot_hook.cpp` 旧宏注释、`include/CV/README.md` 已删 demo 引用与 `screenshot.md` 错锚点。
+
+### 🗑️ Removed
+- RHI：删除 `src/rhi_dx12`、`src/rhi_opengl`、`src/rhi_vulkan` 旧目录；移除 WebUI 一致性测试的永久 SKIP 入口。
+- CV：按 STANDARDS §4.2/§4.6 摘除 3 个交互式相机 demo（`test_cv_camera_interpolation`、`test_cv_camera_upscale`、`test_cv_stereo_camera`）及 `tests/cv/camera_probe.h`；`test_cv_orb` 改写为确定性 `debug::test`。
+
+### 📊 验证
+- 三模块均由独立实现子代理 + 独立针对性审查子代理验收：RHI 两轮（9 阻塞修复+修复审查）、CV 两轮（5 阻塞修复+修复审查）、audio 一次通过。
+- `cmake -S . -B build` exit 0（33 模块）；Release/Debug 的 `test_rhi test_cv test_audio` 构建 exit 0；Release `dswy_engine`、`dswy_ui_rhi`、`dswy_cv_screenshot_hook`、`dswy_ai_neural_network` 构建 exit 0。
+- CTest（Release 与 Debug 一致）：rhi 42 项 41 通过 / 1 失败 / 0 SKIP（唯一失败 `test_rhi_dx12` 的 `vector_add`、`grayscale_conversion`，为既有 X3000 存量红，非本轮引入）；CV 21/21 通过；audio 3/3 通过。audio 额外验证无 SDL2 降级构型（2/2 通过）。
+
+### 📌 挂账 / 注意
+- `test_rhi_dx12` 两项存量失败维持挂账；`DSWY_BUILD_SHARED=ON` 下 RHI/各模块共享导出端到端验证被其他基础模块共享导出问题阻塞；Debug `dswy_engine` 既有 C1128（`/bigobj`）未改。
+- WebUI 仅为保留枚举、旧 network API 未迁移接入注册面（一致性测试不再纳入）；Vulkan 多个接口按“就繁原则”保留空桩（返回 nullptr/软失败）。
+- CV 未验证无 OpenCV / 无 RealSense SDK 的隔离构型；audio 的 `cmake/mylib-config.cmake.in` 组件列表为既有历史缺口。
+- 合并后 `git diff --check` 对部分 rhi 头存在 CRLF 行尾告警（非语义问题）；本轮未升版本号。
+
+---
+
 ## [Unreleased] - 2026-12-27（DSWY专项 基础组件收尾：12 模块对齐复核、中央 CMake 入口翻转、全库构建与审查闭环）
 
 > 用户原话：「DSWY专项 基础组件 收尾」「背景：库从My_lib改名为DSWY，正在逐步迁移变量名称。任务范围：debug、runtime、id、file、message、network、mylib、parser、config、module_loader、thread、communication 模块与散落在 include 目录的 hpp 与 h 文件。注意：上述模块已完成迁移，任务是在做一次检查与后续对齐」「每个模块一个子代理完成工作，完成后派子代理针对性审查」；口径裁定三项：CMake 辅助函数 `dswy_*` 为主名（`mylib_*` 转发兼容）、C++ 命名空间正文迁 `dswy::`（别名区保留 `mylib::` 转发）、根 CMake 选项 `DSWY_*` 为主入口（未给时回退 `MYLIB_*`）。版本未升号（仍 1.14.35）。

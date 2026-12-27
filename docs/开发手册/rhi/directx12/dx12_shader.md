@@ -20,14 +20,14 @@
 | 边界对象 | 本模块负责 | 与相邻模块的关系 |
 |---|---|---|
 | `runtime` | 无链接期硬依赖：缺席 ⇒ 探测 unavailable，fxc 路线 A 编译路径零影响 | 具体后端或调用方按接口使用 |
-| `dx12_shader` | MYLIB_RHI_FP16_HAS_DXC | 具体后端或调用方按接口使用 |
+| `dx12_shader` | DSWY_RHI_FP16_HAS_DXC | 具体后端或调用方按接口使用 |
 | `VSOutput` | 在 void main() 之前插入 cbuffer（HLSL 要求声明在使用前） | 具体后端或调用方按接口使用 |
 | `VSOutput` | 在 void main() 之前插入 cbuffer（HLSL 要求声明在使用前） | 具体后端或调用方按接口使用 |
 
 设计要点：
 
 - `runtime`：无链接期硬依赖：缺席 ⇒ 探测 unavailable，fxc 路线 A 编译路径零影响
-- `dx12_shader`：MYLIB_RHI_FP16_HAS_DXC
+- `dx12_shader`：DSWY_RHI_FP16_HAS_DXC
 - `VSOutput`：在 void main() 之前插入 cbuffer（HLSL 要求声明在使用前）
 - `VSOutput`：在 void main() 之前插入 cbuffer（HLSL 要求声明在使用前）
 
@@ -64,7 +64,7 @@
 | `#include` | `algorithm` | 由源码声明引入 |
 | `#include` | `cstdint` | 由源码声明引入 |
 
-该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
+该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `dswy_rhi` 决定。
 
 ## 3. 类型定义
 
@@ -82,7 +82,7 @@
 
 ### `class dx12_shader`
 
-MYLIB_RHI_FP16_HAS_DXC
+DSWY_RHI_FP16_HAS_DXC
 
 字段：
 
@@ -278,7 +278,7 @@ MYLIB_RHI_FP16_HAS_DXC
 | `print(MES::_log, "<DX12_Shader> 像素着色器编译成功")` | _log: MES::, "<DX12_Shader> 像素着色器编译成功": "<DX12_Shader> 像素着色器编译成功" | `构造` | 未提供说明 |
 | `print(MES::_log, "<DX12_Shader> 几何着色器编译成功")` | _log: MES::, "<DX12_Shader> 几何着色器编译成功": "<DX12_Shader> 几何着色器编译成功" | `构造` | 未提供说明 |
 | `print(MES::_log, "<DX12_Shader> 计算着色器编译成功")` | _log: MES::, "<DX12_Shader> 计算着色器编译成功": "<DX12_Shader> 计算着色器编译成功" | `构造` | 未提供说明 |
-| `void compile_shader_dxc_native(const std::string& source) { #ifndef MYLIB_RHI_FP16_HAS_DXC (void)source; throw rhi_error("着色器 DXC 编译失败（native fp16）: 本构建无 dxcapi.h（MinGW/无 SDK），DXC 不可用"); #else print(MES::_log, "<DX12_Shader> HLSL 源码（DXC native fp16）:\n" + source); std::vector<uint8_t> bytecode; std::string error; if (!rhi::dxc::compile(source, {L"-enable-16bit-types"}, bytecode, error)) { throw rhi_error("着色器 DXC 编译失败（native fp16, cs_6_2）: " + error); } ComPtr<ID3DBlob> blob; HRESULT hr = D3DCreateBlob(bytecode.size(), &blob); if (FAILED(hr) \|\| !blob) { throw rhi_error("DXC native fp16 字节码封装失败（D3DCreateBlob hr=0x" + std::to_string(static_cast<unsigned long>(hr)) + "）"); } std::memcpy(blob->GetBufferPointer(), bytecode.data(), bytecode.size()); blob.CopyTo(&m_compute_shader); print(MES::_log, "<DX12_Shader> 计算着色器 DXC 编译成功（cs_6_2 native fp16, " + std::to_string(bytecode.size()) + " 字节）"); #endif }` | _log: const std::string& source) { #ifndef MYLIB_RHI_FP16_HAS_DXC (void)source; throw rhi_error("着色器 DXC 编译失败（native fp16）: 本构建无 dxcapi.h（MinGW/无 SDK），DXC 不可用"); #else print(MES::, fp16: "<DX12_Shader> HLSL 源码（DXC native fp16）:\n" + source); std::vector<uint8_t> bytecode; std::string error; if (!rhi::dxc::compile(source, {L"-enable-16bit-types"}, bytecode, error)) { throw rhi_error("着色器 DXC 编译失败（native, hr: cs_6_2）: " + error); } ComPtr<ID3DBlob> blob; HRESULT = D3DCreateBlob(bytecode.size(), hr: &blob); if (FAILED(hr) \|\| !blob) { throw rhi_error("DXC native fp16 字节码封装失败（D3DCreateBlob = 0x" + std::to_string(static_cast<unsigned long>(hr)) + "）"); } std::memcpy(blob->GetBufferPointer(), bytecode.data(), bytecode.size()); blob.CopyTo(&m_compute_shader); print(MES::_log, "<DX12_Shader> 计算着色器 DXC 编译成功（cs_6_2 native fp16, " + std::to_string(bytecode.size()) + " 字节）" | `void` | 【P6-B R1】DXC 原生 half 编译（cs_6_2 -enable-16bit-types） |
+| `void compile_shader_dxc_native(const std::string& source) { #ifndef DSWY_RHI_FP16_HAS_DXC (void)source; throw rhi_error("着色器 DXC 编译失败（native fp16）: 本构建无 dxcapi.h（MinGW/无 SDK），DXC 不可用"); #else print(MES::_log, "<DX12_Shader> HLSL 源码（DXC native fp16）:\n" + source); std::vector<uint8_t> bytecode; std::string error; if (!rhi::dxc::compile(source, {L"-enable-16bit-types"}, bytecode, error)) { throw rhi_error("着色器 DXC 编译失败（native fp16, cs_6_2）: " + error); } ComPtr<ID3DBlob> blob; HRESULT hr = D3DCreateBlob(bytecode.size(), &blob); if (FAILED(hr) \|\| !blob) { throw rhi_error("DXC native fp16 字节码封装失败（D3DCreateBlob hr=0x" + std::to_string(static_cast<unsigned long>(hr)) + "）"); } std::memcpy(blob->GetBufferPointer(), bytecode.data(), bytecode.size()); blob.CopyTo(&m_compute_shader); print(MES::_log, "<DX12_Shader> 计算着色器 DXC 编译成功（cs_6_2 native fp16, " + std::to_string(bytecode.size()) + " 字节）"); #endif }` | _log: const std::string& source) { #ifndef DSWY_RHI_FP16_HAS_DXC (void)source; throw rhi_error("着色器 DXC 编译失败（native fp16）: 本构建无 dxcapi.h（MinGW/无 SDK），DXC 不可用"); #else print(MES::, fp16: "<DX12_Shader> HLSL 源码（DXC native fp16）:\n" + source); std::vector<uint8_t> bytecode; std::string error; if (!rhi::dxc::compile(source, {L"-enable-16bit-types"}, bytecode, error)) { throw rhi_error("着色器 DXC 编译失败（native, hr: cs_6_2）: " + error); } ComPtr<ID3DBlob> blob; HRESULT = D3DCreateBlob(bytecode.size(), hr: &blob); if (FAILED(hr) \|\| !blob) { throw rhi_error("DXC native fp16 字节码封装失败（D3DCreateBlob = 0x" + std::to_string(static_cast<unsigned long>(hr)) + "）"); } std::memcpy(blob->GetBufferPointer(), bytecode.data(), bytecode.size()); blob.CopyTo(&m_compute_shader); print(MES::_log, "<DX12_Shader> 计算着色器 DXC 编译成功（cs_6_2 native fp16, " + std::to_string(bytecode.size()) + " 字节）" | `void` | 【P6-B R1】DXC 原生 half 编译（cs_6_2 -enable-16bit-types） |
 | `throw rhi_error("着色器 DXC 编译失败（native fp16）: 本构建无 dxcapi.h（MinGW/无 SDK），DXC 不可用")` | "着色器 DXC 编译失败（native fp16）: 本构建无 dxcapi.h（MinGW/无 SDK），DXC 不可用": "着色器 DXC 编译失败（native fp16）: 本构建无 dxcapi.h（MinGW/无 SDK），DXC 不可用" | `throw` | 未提供说明 |
 | `#else print(MES::_log, "<DX12_Shader> HLSL 源码（DXC native fp16）:\n" + source)` | _log: MES::, source: "<DX12_Shader> HLSL 源码（DXC native fp16）:\n" + | `#else` | 未提供说明 |
 | `throw rhi_error("着色器 DXC 编译失败（native fp16, cs_6_2）: " + error)` | fp16: "着色器 DXC 编译失败（native, error: cs_6_2）: " + | `throw` | 未提供说明 |
@@ -323,7 +323,7 @@ MYLIB_RHI_FP16_HAS_DXC
 
 - 工具链升级、运行时分发与驱动门见 [dx12_toolchain](dx12_toolchain.md)。
 - `rhi::dxc::compile(source, extra_args, out, error)` 保持 cs_6_2；新增 `rhi::dxc::compile_with_profile(source, profile, extra_args, out, error)` 参数化 profile，并在存在 `<exe_dir>/DXC/include` 时附加 `-I` 供 `dx/linalg.h` 解析。
-- cfg.name 含 `_sm610` 且环境开关 `RHI_SM610_LINALG` 开启（缺省关）时，`dx12_shader` 的 compute 阶段走 DXC `cs_6_10` + `-enable-16bit-types`；含 `_fp16_native` 仍走 `cs_6_2`；其余保持 D3DCompile/fxc `cs_5_1`。
+- cfg.name 含 `_sm610` 且环境开关 `DSWY_RHI_SM610_LINALG` 开启（缺省关）时，`dx12_shader` 的 compute 阶段走 DXC `cs_6_10` + `-enable-16bit-types`；含 `_fp16_native` 仍走 `cs_6_2`；其余保持 D3DCompile/fxc `cs_5_1`。
 - 新增 `probe_dx12_sm610_linalg()`：DXC 1.10 静态编译最小 `dx/linalg` 着色器，成功写可用性缓存；动态 LinAlg 运行仍需 NVIDIA 驱动 635.05。
 - 测试：`tests/rhi/test_rhi_dx12_toolchain.cpp`（profile、cs_6_10+dx/linalg、探针、回退开关）。
 

@@ -3,7 +3,7 @@
  * @brief 帧插值模块 - Mat层函数实现
  *
  * 从 CV_frame/frame_interpolation.h 迁移全部非模板实现。
- * 所有函数返回 mylib::result<T, CV::cv_error>，
+ * 所有函数返回 dswy::result<T, CV::cv_error>，
  * 空输入/参数无效返回 error 而不是空 Mat。
  */
 
@@ -11,7 +11,7 @@
 
 namespace CV::interpolation {
 
-mylib::result<bool, cv_error> compute_optical_flow(
+dswy::result<bool, cv_error> compute_optical_flow(
     const cv::Mat& prev_frame,
     const cv::Mat& curr_frame,
     cv::Mat& flow,
@@ -19,13 +19,13 @@ mylib::result<bool, cv_error> compute_optical_flow(
 {
     if (prev_frame.empty() || curr_frame.empty()) {
         print(MES::_err, "<CV_Interpolation> compute_optical_flow: 输入帧为空");
-        return mylib::result<bool, cv_error>::failure(
+        return dswy::result<bool, cv_error>::failure(
             cv_error::empty_input, "输入帧为空");
     }
 
     if (prev_frame.size() != curr_frame.size()) {
         print(MES::_err, "<CV_Interpolation> compute_optical_flow: 输入帧尺寸不匹配");
-        return mylib::result<bool, cv_error>::failure(
+        return dswy::result<bool, cv_error>::failure(
             cv_error::invalid_param, "输入帧尺寸不匹配");
     }
 
@@ -49,17 +49,17 @@ mylib::result<bool, cv_error> compute_optical_flow(
         cv::OPTFLOW_FARNEBACK_GAUSSIAN
     );
 
-    return mylib::result<bool, cv_error>::success(true);
+    return dswy::result<bool, cv_error>::success(true);
 }
 
-mylib::result<cv::Mat, cv_error> motion_compensate(
+dswy::result<cv::Mat, cv_error> motion_compensate(
     const cv::Mat& frame,
     const cv::Mat& flow,
     float time_ratio)
 {
     if (frame.empty() || flow.empty()) {
         print(MES::_err, "<CV_Interpolation> motion_compensate: 输入无效");
-        return mylib::result<cv::Mat, cv_error>::failure(
+        return dswy::result<cv::Mat, cv_error>::failure(
             cv_error::empty_input, "输入帧或光流为空");
     }
 
@@ -86,23 +86,23 @@ mylib::result<cv::Mat, cv_error> motion_compensate(
     cv::remap(frame, result, map_x, map_y,
         cv::INTER_LINEAR, cv::BORDER_REPLICATE);
 
-    return mylib::result<cv::Mat, cv_error>::success(std::move(result));
+    return dswy::result<cv::Mat, cv_error>::success(std::move(result));
 }
 
-mylib::result<cv::Mat, cv_error> blend_frames(
+dswy::result<cv::Mat, cv_error> blend_frames(
     const cv::Mat& frame1,
     const cv::Mat& frame2,
     float time_ratio)
 {
     if (frame1.empty() || frame2.empty()) {
         print(MES::_err, "<CV_Interpolation> blend_frames: 输入帧为空");
-        return mylib::result<cv::Mat, cv_error>::failure(
+        return dswy::result<cv::Mat, cv_error>::failure(
             cv_error::empty_input, "输入帧为空");
     }
 
     if (frame1.size() != frame2.size()) {
         print(MES::_err, "<CV_Interpolation> blend_frames: 输入帧尺寸不匹配");
-        return mylib::result<cv::Mat, cv_error>::failure(
+        return dswy::result<cv::Mat, cv_error>::failure(
             cv_error::invalid_param, "输入帧尺寸不匹配");
     }
 
@@ -112,10 +112,10 @@ mylib::result<cv::Mat, cv_error> blend_frames(
     cv::Mat result;
     cv::addWeighted(frame1, weight1, frame2, weight2, 0.0, result);
 
-    return mylib::result<cv::Mat, cv_error>::success(std::move(result));
+    return dswy::result<cv::Mat, cv_error>::success(std::move(result));
 }
 
-mylib::result<cv::Mat, cv_error> generate_intermediate(
+dswy::result<cv::Mat, cv_error> generate_intermediate(
     const cv::Mat& prev_frame,
     const cv::Mat& curr_frame,
     float time_ratio,
@@ -123,13 +123,13 @@ mylib::result<cv::Mat, cv_error> generate_intermediate(
 {
     if (prev_frame.empty() || curr_frame.empty()) {
         print(MES::_err, "<CV_Interpolation> generate_intermediate: 输入帧为空");
-        return mylib::result<cv::Mat, cv_error>::failure(
+        return dswy::result<cv::Mat, cv_error>::failure(
             cv_error::empty_input, "输入帧为空");
     }
 
     if (time_ratio <= 0.0f || time_ratio >= 1.0f) {
         print(MES::_war, "<CV_Interpolation> generate_intermediate: 时间比率必须在 (0, 1) 范围内");
-        return mylib::result<cv::Mat, cv_error>::success(
+        return dswy::result<cv::Mat, cv_error>::success(
             time_ratio <= 0.5f ? prev_frame.clone() : curr_frame.clone());
     }
 
@@ -137,7 +137,7 @@ mylib::result<cv::Mat, cv_error> generate_intermediate(
     auto flow_result = compute_optical_flow(prev_frame, curr_frame, flow, cfg);
     if (!flow_result) {
         print(MES::_err, "<CV_Interpolation> generate_intermediate: 光流计算失败");
-        return mylib::result<cv::Mat, cv_error>::failure(
+        return dswy::result<cv::Mat, cv_error>::failure(
             cv_error::gpu_failure, "光流计算失败");
     }
 
@@ -159,7 +159,7 @@ mylib::result<cv::Mat, cv_error> generate_intermediate(
     auto warp_result = motion_compensate(prev_frame, flow, -time_ratio);
     if (!warp_result) {
         print(MES::_err, "<CV_Interpolation> generate_intermediate: 运动补偿失败");
-        return mylib::result<cv::Mat, cv_error>::failure(
+        return dswy::result<cv::Mat, cv_error>::failure(
             cv_error::gpu_failure, "运动补偿失败");
     }
     cv::Mat warped_prev = std::move(warp_result.value());
@@ -168,7 +168,7 @@ mylib::result<cv::Mat, cv_error> generate_intermediate(
         cv::Mat linear_result;
         cv::addWeighted(prev_frame, 1.0f - time_ratio, curr_frame, time_ratio, 0.0, linear_result);
         cv::addWeighted(warped_prev, 0.5f, linear_result, 0.5f, 0.0, warped_prev);
-        return mylib::result<cv::Mat, cv_error>::success(std::move(warped_prev));
+        return dswy::result<cv::Mat, cv_error>::success(std::move(warped_prev));
     }
 
     cv::Mat warped_curr;
@@ -192,7 +192,7 @@ mylib::result<cv::Mat, cv_error> generate_intermediate(
         print(MES::_war, "<CV_Interpolation> generate_intermediate: 混合失败，使用线性插值");
         cv::Mat linear_result;
         cv::addWeighted(prev_frame, 1.0f - time_ratio, curr_frame, time_ratio, 0.0, linear_result);
-        return mylib::result<cv::Mat, cv_error>::success(std::move(linear_result));
+        return dswy::result<cv::Mat, cv_error>::success(std::move(linear_result));
     }
     cv::Mat optical_flow_result = std::move(blend_result.value());
 
@@ -203,7 +203,7 @@ mylib::result<cv::Mat, cv_error> generate_intermediate(
                               (fast_motion_mask.rows * fast_motion_mask.cols);
     if (fast_motion_ratio > 0.8) {
         print(MES::_log, "<CV_Interpolation> generate_intermediate: 快速运动区域超过80%，使用线性插值");
-        return mylib::result<cv::Mat, cv_error>::success(std::move(linear_result));
+        return dswy::result<cv::Mat, cv_error>::success(std::move(linear_result));
     }
 
     std::vector<cv::Mat> optical_channels, linear_channels, result_channels;
@@ -226,10 +226,10 @@ mylib::result<cv::Mat, cv_error> generate_intermediate(
     cv::Mat result;
     cv::merge(result_channels, result);
 
-    return mylib::result<cv::Mat, cv_error>::success(std::move(result));
+    return dswy::result<cv::Mat, cv_error>::success(std::move(result));
 }
 
-mylib::result<std::vector<cv::Mat>, cv_error> interpolate(
+dswy::result<std::vector<cv::Mat>, cv_error> interpolate(
     const cv::Mat& prev_frame,
     const cv::Mat& curr_frame,
     int factor,
@@ -237,7 +237,7 @@ mylib::result<std::vector<cv::Mat>, cv_error> interpolate(
 {
     if (factor < 2) {
         print(MES::_err, "<CV_Interpolation> interpolate: 插帧倍率必须 >= 2");
-        return mylib::result<std::vector<cv::Mat>, cv_error>::failure(
+        return dswy::result<std::vector<cv::Mat>, cv_error>::failure(
             cv_error::invalid_param, "插帧倍率必须 >= 2");
     }
 
@@ -263,10 +263,10 @@ mylib::result<std::vector<cv::Mat>, cv_error> interpolate(
     print(MES::_inf, "<CV_Interpolation> 插帧完成，生成 " +
         std::to_string(frames.size()) + " 帧");
 
-    return mylib::result<std::vector<cv::Mat>, cv_error>::success(std::move(frames));
+    return dswy::result<std::vector<cv::Mat>, cv_error>::success(std::move(frames));
 }
 
-mylib::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error> interpolate_adaptive(
+dswy::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error> interpolate_adaptive(
     const cv::Mat& prev_frame,
     const cv::Mat& curr_frame,
     int min_factor,
@@ -275,7 +275,7 @@ mylib::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error> int
 {
     if (min_factor < 2 || max_factor < min_factor) {
         print(MES::_err, "<CV_Interpolation> interpolate_adaptive: 倍率参数无效");
-        return mylib::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error>::failure(
+        return dswy::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error>::failure(
             cv_error::invalid_param, "倍率参数无效");
     }
 
@@ -286,7 +286,7 @@ mylib::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error> int
     auto flow_result = compute_optical_flow(prev_frame, curr_frame, flow, cfg);
     if (!flow_result) {
         print(MES::_err, "<CV_Interpolation> interpolate_adaptive: 光流计算失败");
-        return mylib::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error>::failure(
+        return dswy::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error>::failure(
             cv_error::gpu_failure, "光流计算失败");
     }
 
@@ -325,7 +325,7 @@ mylib::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error> int
     print(MES::_inf, "<CV_Interpolation> 自适应插帧完成，生成 " +
         std::to_string(frames.size()) + " 帧");
 
-    return mylib::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error>::success(
+    return dswy::result<std::pair<std::vector<cv::Mat>, std::vector<float>>, cv_error>::success(
         std::make_pair(std::move(frames), std::move(time_ratios)));
 }
 

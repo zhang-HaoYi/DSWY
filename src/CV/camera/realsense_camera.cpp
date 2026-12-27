@@ -304,7 +304,7 @@ bool find_device_by_serial(const rs2::context& ctx, const std::string& serial,
 // ==================== PIMPL 定义 ====================
 
 // RealSense SDK 的类型只在这里出现：公有头前向声明本结构，消费方 include 公有头
-// 不需要 SDK 的 include 路径，也不需要 MYLIB_HAS_REALSENSE 宏。
+// 不需要 SDK 的 include 路径，也不需要 DSWY_HAS_REALSENSE 宏。
 struct RealSenseCamera::impl {
     rs2::context context_;                                   ///< SDK 上下文（设备枚举与查询）
     rs2::pipeline pipeline_;                                 ///< 采集管线（init 时 start，析构前 stop）

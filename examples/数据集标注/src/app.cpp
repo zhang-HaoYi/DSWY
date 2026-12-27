@@ -213,6 +213,8 @@ bool app::initialize(const char* startup_folder) {
     // 覆盖层
     build_start_overlay();
     build_menu_overlay();
+    build_assist_overlay();
+    build_model_dialog();
     build_label_dialog();
     build_export_dialog();
     build_context_menu();
@@ -223,6 +225,8 @@ bool app::initialize(const char* startup_folder) {
     // 【关键】覆盖层控件创建后默认可见，必须先全部隐藏，
     // 否则启动时开始页/菜单/标签/导出四层叠在一起（初始界面错误）
     hide_overlay(menu_ov_);
+    hide_overlay(assist_ov_);
+    hide_overlay(model_ov_);
     hide_overlay(label_ov_);
     hide_overlay(export_ov_);
     hide_overlay(ctx_ov_);
@@ -280,6 +284,7 @@ void app::run() {
     }
     // 退出序列：字体/纹理的析构依赖 SDL 子系统仍存活，必须先于
     // shutdown_all（其内部会销毁渲染器与 TTF）释放，否则退出段 use-after-free
+    assist_model_.unload();
     ui::font_manager::instance().clear();
     canvas_.release_textures();
     wm.shutdown_all();
@@ -310,6 +315,21 @@ void app::build_menubar() {
         else { hide_all_overlays(); show_overlay(menu_ov_); }
     });
     main_controls_.push_back(menu_btn_);
+
+    // 辅助（模型辅助）：位于「操作」右侧，下拉为 加载模型 / 切换照片后立刻标注
+    assist_btn_ = sc.add_control_model<button>();
+    assist_btn_->set_text("辅助");
+    style_flat_button(assist_btn_, theme::surface, theme::surface_2, theme::text, 13);
+    assist_btn_->on_click([this] {
+        if (assist_ov_.visible) { hide_overlay(assist_ov_); return; }
+        hide_all_overlays();
+        if (assist_auto_item_) {
+            assist_auto_item_->set_text(assist_auto_ ? "切换照片后立刻标注：开"
+                                                     : "切换照片后立刻标注：关");
+        }
+        show_overlay(assist_ov_);
+    });
+    main_controls_.push_back(assist_btn_);
 
     proj_name_input_ = sc.add_control_model<text_input>();
     proj_name_input_->set_text(proj_.name);
@@ -420,8 +440,15 @@ void app::build_right_panel() {
         else open_tool_dropdown(1, point_tool_arrow_->get_bounds().x, point_tool_arrow_->get_bounds().y);
     });
 
+    // 辅助标注：位于关键点（点工具）按钮下方；模型开关为关闭时用按钮或 H 键触发
+    assist_run_btn_ = sc.add_control_model<button>();
+    assist_run_btn_->set_text("辅助标注（H）");
+    style_outline_button(assist_run_btn_, theme::accent, theme::accent, 12);
+    assist_run_btn_->on_click([this] { run_assist_annotation(); });
+    main_controls_.push_back(assist_run_btn_);
+
     tool_hint_lbl_ = sc.add_control_model<label>();
-    tool_hint_lbl_->set_text("快捷键 W=框 P=点；点工具下 Delete 删点");
+    tool_hint_lbl_->set_text("快捷键 W=框 P=点 H=辅助；点工具下 Delete 删点");
     tool_hint_lbl_->set_font_size(11);
     tool_hint_lbl_->set_text_color(color::from_hex(theme::text_3));
     tool_hint_lbl_->set_background_color(color(0, 0, 0, 0));
@@ -632,6 +659,90 @@ void app::build_menu_overlay() {
     }
 
     add_overlay_sink(sc, menu_ov_, [this] { hide_overlay(menu_ov_); });
+}
+
+void app::build_assist_overlay() {
+    auto& sc = ui::window_manager::get().get_window(wid_).get_scene();
+
+    auto* card = sc.add_control_model<panel>();
+    card->set_background_color(color::from_hex(theme::surface_2));
+    card->set_border_color(color::from_hex(theme::border_c));
+    card->set_border_width(1);
+    card->set_border_radius(6);
+    assist_ov_.widgets.push_back(card);
+    assist_card_ = card;
+
+    assist_load_item_ = sc.add_control_model<button>();
+    assist_load_item_->set_text("加载模型…");
+    style_flat_button(assist_load_item_, theme::surface_2, theme::border_c, theme::text, 12);
+    assist_load_item_->on_click([this] {
+        hide_overlay(assist_ov_);
+        open_model_dialog();
+    });
+    assist_ov_.widgets.push_back(assist_load_item_);
+
+    assist_auto_item_ = sc.add_control_model<button>();
+    assist_auto_item_->set_text("切换照片后立刻标注：关");
+    style_flat_button(assist_auto_item_, theme::surface_2, theme::border_c, theme::text, 12);
+    assist_auto_item_->on_click([this] {
+        assist_auto_ = !assist_auto_;
+        assist_auto_item_->set_text(assist_auto_ ? "切换照片后立刻标注：开"
+                                                 : "切换照片后立刻标注：关");
+        hide_overlay(assist_ov_);
+        set_status(assist_auto_ ? "已开启：切换照片后立刻辅助标注"
+                                : "已关闭：使用 辅助标注 按钮或 H 键触发");
+    });
+    assist_ov_.widgets.push_back(assist_auto_item_);
+
+    add_overlay_sink(sc, assist_ov_, [this] { hide_overlay(assist_ov_); });
+}
+
+void app::build_model_dialog() {
+    auto& sc = ui::window_manager::get().get_window(wid_).get_scene();
+    add_overlay_scrim(sc, model_ov_);
+
+    auto* card = sc.add_control_model<panel>();
+    card->set_background_color(color::from_hex(theme::surface));
+    card->set_border_color(color::from_hex(theme::border_c));
+    card->set_border_width(1);
+    card->set_border_radius(8);
+    model_ov_.widgets.push_back(card);
+    model_card_ = card;
+
+    model_dlg_title_ = sc.add_control_model<label>();
+    model_dlg_title_->set_text("加载模型");
+    model_dlg_title_->set_font_size(16);
+    model_dlg_title_->set_text_color(color::from_hex(theme::text));
+    model_ov_.widgets.push_back(model_dlg_title_);
+
+    model_dlg_desc_ = sc.add_control_model<label>();
+    model_dlg_desc_->set_text("模型目录：程序目录/res/models 与 ../model/res/models");
+    model_dlg_desc_->set_font_size(12);
+    model_dlg_desc_->set_text_color(color::from_hex(theme::text_2));
+    model_ov_.widgets.push_back(model_dlg_desc_);
+
+    model_list_ = sc.add_control_model<scroll_list>();
+    model_ov_.widgets.push_back(model_list_);
+
+    model_dlg_hint_ = sc.add_control_model<label>();
+    model_dlg_hint_->set_text("当前模型：未加载");
+    model_dlg_hint_->set_font_size(11);
+    model_dlg_hint_->set_text_color(color::from_hex(theme::text_3));
+    model_ov_.widgets.push_back(model_dlg_hint_);
+
+    model_cancel_btn_ = sc.add_control_model<button>();
+    model_cancel_btn_->set_text("取消");
+    style_outline_button(model_cancel_btn_, theme::border_light, theme::text, 12);
+    model_cancel_btn_->on_click([this] { hide_overlay(model_ov_); });
+    model_ov_.widgets.push_back(model_cancel_btn_);
+
+    model_load_btn_ = sc.add_control_model<button>();
+    model_load_btn_->set_text("加载选中");
+    style_primary_button(model_load_btn_);
+    model_load_btn_->on_click([this] { load_selected_model(); });
+    model_ov_.widgets.push_back(model_load_btn_);
+
+    add_overlay_sink(sc, model_ov_, [this] { hide_overlay(model_ov_); });
 }
 
 void app::build_label_dialog() {
@@ -1153,14 +1264,17 @@ void app::hide_overlay(overlay_ui& ov) {
         if (w) w->set_visible(false);
     if (ov.sink) ov.sink->set_visible(false);
     ov.visible = false;
-    if (!start_ov_.visible && !menu_ov_.visible && !label_ov_.visible &&
-        !export_ov_.visible && !ctx_ov_.visible && !pt_ctx_ov_.visible && !tool_ov_.visible &&
+    if (!start_ov_.visible && !menu_ov_.visible && !assist_ov_.visible &&
+        !model_ov_.visible && !label_ov_.visible && !export_ov_.visible &&
+        !ctx_ov_.visible && !pt_ctx_ov_.visible && !tool_ov_.visible &&
         !split_ov_.visible)
         set_main_enabled(true);
 }
 
 void app::hide_all_overlays() {
     if (menu_ov_.visible) hide_overlay(menu_ov_);
+    if (assist_ov_.visible) hide_overlay(assist_ov_);
+    if (model_ov_.visible) hide_overlay(model_ov_);
     if (label_ov_.visible) hide_overlay(label_ov_);
     if (export_ov_.visible) hide_overlay(export_ov_);
     if (ctx_ov_.visible) hide_overlay(ctx_ov_);
@@ -1557,6 +1671,110 @@ void app::set_current_image(int index) {
         img_list_->set_item_selected(i, (int)i == index);
     refresh_box_list();
     refresh_status();
+    // 切换照片后立刻标注（开关开启且已加载模型时触发）
+    if (assist_auto_ && assist_model_.loaded() && index >= 0 &&
+        index < static_cast<int>(proj_.images.size())) {
+        run_assist_annotation();
+    }
+}
+
+void app::open_model_dialog() {
+    refresh_model_dialog();
+    show_overlay(model_ov_);
+}
+
+void app::refresh_model_dialog() {
+    if (!model_list_) return;
+    model_entries_ = list_assist_models();
+    model_list_->clear_items();
+    int select = -1;
+    for (int i = 0; i < static_cast<int>(model_entries_.size()); ++i) {
+        const auto& e = model_entries_[static_cast<size_t>(i)];
+        list_item it;
+        it.text = e.name + "  [" + e.source_label + "]";
+        it.text_color = color::from_hex(theme::text);
+        const bool is_cur = assist_model_.loaded() && assist_model_.model_name() == e.name;
+        it.selected = is_cur;
+        if (is_cur) select = i;
+        model_list_->add_item(it);
+    }
+    if (model_entries_.empty()) {
+        list_item it;
+        it.text = "未找到模型（请将模型放入 res/models 或 ../model/res/models）";
+        it.text_color = color::from_hex(theme::text_3);
+        it.enabled = false;
+        model_list_->add_item(it);
+    } else if (select >= 0) {
+        model_list_->set_item_selected(static_cast<size_t>(select), true);
+    }
+    if (model_dlg_hint_) {
+        model_dlg_hint_->set_text(assist_model_.loaded()
+                                      ? "当前模型：" + assist_model_.model_name()
+                                      : std::string("当前模型：未加载"));
+    }
+}
+
+void app::load_selected_model() {
+    int idx = model_list_ ? model_list_->get_selected_index() : -1;
+    if (idx < 0 || idx >= static_cast<int>(model_entries_.size())) {
+        set_status("请先在列表中选择一个模型");
+        return;
+    }
+    const assist_model_entry entry = model_entries_[static_cast<size_t>(idx)];
+    std::string err;
+    if (!assist_model_.load(entry, &err)) {
+        set_status("模型加载失败：" + err);
+        return;
+    }
+    hide_overlay(model_ov_);
+    set_status("已加载模型：" + assist_model_.model_name());
+}
+
+void app::run_assist_annotation() {
+    if (!assist_model_.loaded()) {
+        set_status("请先通过 辅助 → 加载模型 选择模型");
+        return;
+    }
+    const int idx = canvas_.current_image();
+    if (idx < 0 || idx >= static_cast<int>(proj_.images.size())) {
+        set_status("请先选择一张图片");
+        return;
+    }
+    const anno::image_record rec = proj_.images[static_cast<size_t>(idx)];
+    std::vector<anno::assist_box> boxes;
+    std::string err;
+    bool ok = false;
+    if (rec.is_frame) {
+        std::string vpath = anno::video::video_path_for(proj_, rec.video_id);
+        std::vector<unsigned char> rgba;
+        int w = 0, h = 0;
+        if (!anno::video::decode_frame_rgba(vpath, rec.frame_index, rgba, w, h, &err)) {
+            ok = false;
+        } else {
+            ok = assist_model_.infer_rgba(rgba.data(), w, h, boxes, &err);
+        }
+    } else {
+        const std::string path = join_path(proj_.image_dir, rec.file);
+        ok = assist_model_.infer_image(path, boxes, &err);
+    }
+    // 推理期间若用户已切换照片，丢弃本次结果（避免把旧图框写到新图）
+    if (canvas_.current_image() != idx) return;
+    if (!ok) {
+        set_status("辅助标注失败：" + err);
+        return;
+    }
+    if (boxes.empty()) {
+        set_status("辅助标注：未检测到目标");
+        return;
+    }
+    auto stats = canvas_.apply_assist_boxes(boxes, anno::kAssistMergeIou);
+    if (stats.labels_created > 0) refresh_label_list();
+    if (current_label_ < 0 && !proj_.labels.empty()) set_current_label(proj_.labels[0].id);
+    std::string msg = "辅助标注完成：调整 " + std::to_string(stats.adjusted) + " 个，新增 " +
+                      std::to_string(stats.added) + " 个";
+    if (stats.labels_created > 0)
+        msg += "，新建标签 " + std::to_string(stats.labels_created) + " 个";
+    set_status(msg);
 }
 
 void app::set_current_label(int label_id) {
@@ -1606,6 +1824,10 @@ bool app::handle_shortcut(ui::ui_event& e) {
     }
     if (k->key_code == (int)ui::ui_key_code::p) {
         activate_point_tool();
+        return true;
+    }
+    if (k->key_code == (int)ui::ui_key_code::h && !ctrl) {
+        run_assist_annotation();
         return true;
     }
     return false;
@@ -1739,6 +1961,7 @@ void app::relayout_all(int w, int h) {
     if (menubar_bg_) menubar_bg_->set_bounds(rect(0, kTitlebarH, w, kMenuH));
     if (app_title_) app_title_->set_bounds(rect(10, kTitlebarH + 8, 130, 18));
     if (menu_btn_) menu_btn_->set_bounds(rect(150, kTitlebarH + 4, 64, 26));
+    if (assist_btn_) assist_btn_->set_bounds(rect(218, kTitlebarH + 4, 64, 26));
     if (proj_name_input_) proj_name_input_->set_bounds(rect(w / 2 - 180, kTitlebarH + 4, 360, 26));
     if (save_btn_) save_btn_->set_bounds(rect(w - 208, kTitlebarH + 4, 88, 26));
     if (export_btn_) export_btn_->set_bounds(rect(w - 112, kTitlebarH + 4, 100, 26));
@@ -1779,14 +2002,15 @@ void app::relayout_all(int w, int h) {
     };
     if (box_tool_arrow_) box_tool_arrow_->set_text(arrow_glyph(y1 + 64, 2));
     if (point_tool_arrow_) point_tool_arrow_->set_text(arrow_glyph(y1 + 96, 4));
-    if (tool_hint_lbl_) tool_hint_lbl_->set_bounds(rect(rx, y1 + 128, rw, 16));
-    if (cur_label_lbl_) cur_label_lbl_->set_bounds(rect(rx, y1 + 150, rw, 18));
-    if (label_list_) label_list_->set_bounds(rect(rx, y1 + 172, rw, 140));
-    if (add_label_btn_) add_label_btn_->set_bounds(rect(rx, y1 + 320, (rw - 8) / 2, 28));
-    if (manage_label_btn_) manage_label_btn_->set_bounds(rect(rx + (rw - 8) / 2 + 8, y1 + 320,
+    if (assist_run_btn_) assist_run_btn_->set_bounds(rect(rx, y1 + 130, rw, 28));
+    if (tool_hint_lbl_) tool_hint_lbl_->set_bounds(rect(rx, y1 + 162, rw, 16));
+    if (cur_label_lbl_) cur_label_lbl_->set_bounds(rect(rx, y1 + 184, rw, 18));
+    if (label_list_) label_list_->set_bounds(rect(rx, y1 + 206, rw, 140));
+    if (add_label_btn_) add_label_btn_->set_bounds(rect(rx, y1 + 354, (rw - 8) / 2, 28));
+    if (manage_label_btn_) manage_label_btn_->set_bounds(rect(rx + (rw - 8) / 2 + 8, y1 + 354,
                                                               (rw - 8) / 2, 28));
-    if (boxes_hdr_) boxes_hdr_->set_bounds(rect(rx, y1 + 360, rw, 18));
-    if (box_list_) box_list_->set_bounds(rect(rx, y1 + 382, rw, y2 - y1 - 430));
+    if (boxes_hdr_) boxes_hdr_->set_bounds(rect(rx, y1 + 394, rw, 18));
+    if (box_list_) box_list_->set_bounds(rect(rx, y1 + 416, rw, y2 - y1 - 464));
     if (del_box_btn_) del_box_btn_->set_bounds(rect(rx, y2 - 40, rw, 28));
 
     // ---- 状态栏 ----
@@ -1800,6 +2024,8 @@ void app::relayout_all(int w, int h) {
     // ---- 覆盖层 ----
     relayout_overlay(start_ov_);
     relayout_overlay(menu_ov_);
+    relayout_overlay(assist_ov_);
+    relayout_overlay(model_ov_);
     relayout_overlay(label_ov_);
     relayout_overlay(export_ov_);
     relayout_overlay(ctx_ov_);    // 右键菜单 sink 兜底需覆盖整窗（scrim 已不创建）
@@ -1828,6 +2054,32 @@ void app::relayout_all(int w, int h) {
         menu_card_->set_bounds(rect(cx, cy, cw, ch));
         for (int i = 0; i < (int)menu_items_.size(); ++i)
             menu_items_[i]->set_bounds(rect(cx + 10, cy + 8 + i * 32, cw - 20, 28));
+    }
+
+    // 辅助下拉（挂在「辅助」按钮下方）
+    if (assist_card_) {
+        int cx = 218, cy = y1 + 2, cw = 236;
+        int ch = 2 * 32 + 16;
+        assist_card_->set_bounds(rect(cx, cy, cw, ch));
+        if (assist_load_item_) assist_load_item_->set_bounds(rect(cx + 10, cy + 8, cw - 20, 28));
+        if (assist_auto_item_)
+            assist_auto_item_->set_bounds(rect(cx + 10, cy + 8 + 32, cw - 20, 28));
+    }
+
+    // 加载模型对话框
+    if (model_card_) {
+        int cw = 600, ch = 470;
+        int cx = (w - cw) / 2, cy = kTitlebarH + (h - kTitlebarH - ch) / 2;
+        if (cy < kTitlebarH + 8) cy = kTitlebarH + 8;
+        model_card_->set_bounds(rect(cx, cy, cw, ch));
+        if (model_dlg_title_) model_dlg_title_->set_bounds(rect(cx + 24, cy + 18, 300, 24));
+        if (model_dlg_desc_) model_dlg_desc_->set_bounds(rect(cx + 24, cy + 50, cw - 48, 18));
+        if (model_list_) model_list_->set_bounds(rect(cx + 24, cy + 84, cw - 48, 272));
+        if (model_dlg_hint_) model_dlg_hint_->set_bounds(rect(cx + 24, cy + 368, cw - 48, 16));
+        if (model_cancel_btn_)
+            model_cancel_btn_->set_bounds(rect(cx + cw - 220, cy + ch - 52, 96, 32));
+        if (model_load_btn_)
+            model_load_btn_->set_bounds(rect(cx + cw - 112, cy + ch - 52, 96, 32));
     }
 
     // 标签管理对话框

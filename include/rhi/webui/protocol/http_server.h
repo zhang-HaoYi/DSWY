@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 /**
  * @file http_server.h
  * @brief HTTP 服务器实现
@@ -7,6 +12,7 @@
  * 基于项目 network::tcp_server 的 HTTP 服务器。
  */
 
+#include "../../../config.hpp"
 #include "../../../network/network.hpp"
 #include <cstdint>
 #include <string>
@@ -16,6 +22,14 @@
 #include <memory>
 #include <thread>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace webui {
 
@@ -61,7 +75,7 @@ struct http_response {
 
 using request_handler = std::function<http_response(const http_request&)>;
 
-class http_server {
+class DSWY_API http_server {
 public:
     http_server(uint16_t port = 8080);
     ~http_server();

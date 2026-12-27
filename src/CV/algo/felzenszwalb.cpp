@@ -11,8 +11,8 @@
 
 namespace CV::algo {
 
-using ResultMat = mylib::result<cv::Mat, cv_error>;
-using ResultMats = mylib::result<std::vector<cv::Mat>, cv_error>;
+using ResultMat = dswy::result<cv::Mat, cv_error>;
+using ResultMats = dswy::result<std::vector<cv::Mat>, cv_error>;
 
 // 内部结构：并查集（Union-Find）
 struct Universe {

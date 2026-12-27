@@ -9,6 +9,8 @@ set(ANNOTATOR_SOURCES
     src/app.cpp
     src/canvas_view.cpp
     src/annotation.cpp
+    src/assist_apply.cpp
+    src/ai_assist.cpp
     src/dataset_io.cpp
     src/import.cpp
     src/export.cpp
@@ -27,7 +29,18 @@ target_link_libraries(dataset_annotator PRIVATE
     dswy_file
     dswy_parser
     dswy_message
+    # 模型辅助：AI 模块 neural_network v3 执行器（ONNX → IR → ExecPlan → Session）
+    dswy_ai_neural_network
+    dswy_ai_neural_network_v3
+    dswy_ai_neural_network_v3_frontend
+    dswy_ai_neural_network_v3_executor
+    dswy_ai_neural_network_v3_processors
+    dswy_runtime
 )
+
+if(MSVC)
+    target_compile_options(dataset_annotator PRIVATE /bigobj)
+endif()
 
 # 视频帧解码底座：cv::VideoCapture（C4，不引 FFmpeg CLI）。
 # OpenCV 可选：未找到时 video_frame.cpp 走无解码降级分支，标注软件其余功能不受影响。

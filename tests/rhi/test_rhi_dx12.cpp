@@ -1198,9 +1198,9 @@ DEBUG_TEST_F(dx12_compute_fixture, descriptor_heap_pool_sharing_and_fallback) {
     };
     rhi::directx12::dx12_descriptor_set_layout layout(raw, layout_info);
 
-    // 默认（MYLIB_RHI_DESC_HEAP_POOL 未设/开）：同 pool 内 set 共享一个 shader-visible 堆，
+    // 默认（DSWY_RHI_DESC_HEAP_POOL 未设/开）：同 pool 内 set 共享一个 shader-visible 堆，
     // 槽位偏移不同（GPU 句柄不同）。
-    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "");
+    _putenv_s("DSWY_RHI_DESC_HEAP_POOL", "");
     auto s1 = pool->allocate(&layout);
     auto s2 = pool->allocate(&layout);
     auto s3 = pool->allocate(&layout);
@@ -1227,7 +1227,7 @@ DEBUG_TEST_F(dx12_compute_fixture, descriptor_heap_pool_sharing_and_fallback) {
     DEBUG_EXPECT_TRUE(d4->get_cbv_srv_uav_heap() == shared_heap);
 
     // 回退开关精确 "0"：每 set 独立堆（堆指针与共享堆不同，句柄位于堆首）。
-    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "0");
+    _putenv_s("DSWY_RHI_DESC_HEAP_POOL", "0");
     auto s5 = pool->allocate(&layout);
     DEBUG_ASSERT_TRUE(s5 != nullptr);
     auto* d5 = dynamic_cast<rhi::directx12::dx12_descriptor_set*>(s5.get());
@@ -1236,7 +1236,7 @@ DEBUG_TEST_F(dx12_compute_fixture, descriptor_heap_pool_sharing_and_fallback) {
     DEBUG_EXPECT_TRUE(d5->get_cbv_srv_uav_heap() != shared_heap);
     DEBUG_EXPECT_TRUE(d5->get_cbv_srv_uav_gpu_handle().ptr ==
                       d5->get_cbv_srv_uav_heap()->GetGPUDescriptorHandleForHeapStart().ptr);
-    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "");
+    _putenv_s("DSWY_RHI_DESC_HEAP_POOL", "");
 
     // 作用域逆序析构：先释放各 set，再销毁 layout 与 pool。
     s1.reset();
@@ -1258,8 +1258,8 @@ DEBUG_TEST_F(dx12_compute_fixture, deferred_batch_descriptor_sets_pinned_until_w
     DEBUG_ASSERT_TRUE(dx12_dev != nullptr);
     if (!dx12_dev) return;
 
-    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "");
-    _putenv_s("MYLIB_RHI_DESC_CACHE_LARGE", "");  // 缺省 4096，只需少量条目
+    _putenv_s("DSWY_RHI_DESC_HEAP_POOL", "");
+    _putenv_s("DSWY_RHI_DESC_CACHE_LARGE", "");  // 缺省 4096，只需少量条目
     auto gen = std::make_shared<uint64_t>(1);
     dispatcher_->set_pool_linkage(
         []() {},
@@ -1374,13 +1374,13 @@ void main(uint3 tid : SV_DispatchThreadID) {
         DEBUG_EXPECT_FLOAT_EQ(out[i], 11.0f, 1e-5f);
     }
 
-    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "");
-    _putenv_s("MYLIB_RHI_DESC_CACHE_LARGE", "");
+    _putenv_s("DSWY_RHI_DESC_HEAP_POOL", "");
+    _putenv_s("DSWY_RHI_DESC_CACHE_LARGE", "");
 }
 
 // ==============================================================================
 // T18 残留修复测试：pending 期间描述符缓存“容量清空”不得复用批内 set 槽位
-// 容量开关 MYLIB_RHI_DESC_CACHE_LARGE=0 ⇒ 256。先以同步批填满 256 个缓存条目，
+// 容量开关 DSWY_RHI_DESC_CACHE_LARGE=0 ⇒ 256。先以同步批填满 256 个缓存条目，
 // 再让 deferred 批命中其中一个 set S_pin。pending 期间用新 key 的单算子 dispatch
 // 触发 capacity 清空（ensure 内 count>=256 ⇒ clear）。随后在 pending 期间多次分配新
 // set：S_pin 的槽位不得出现；wait 之后继续分配，S_pin 槽位应可被回收。
@@ -1390,8 +1390,8 @@ DEBUG_TEST_F(dx12_compute_fixture, deferred_batch_survives_capacity_clear) {
     DEBUG_ASSERT_TRUE(dx12_dev != nullptr);
     if (!dx12_dev) return;
 
-    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "");
-    _putenv_s("MYLIB_RHI_DESC_CACHE_LARGE", "0");  // DX12 容量回退 256
+    _putenv_s("DSWY_RHI_DESC_HEAP_POOL", "");
+    _putenv_s("DSWY_RHI_DESC_CACHE_LARGE", "0");  // DX12 容量回退 256
     auto gen = std::make_shared<uint64_t>(7);
     dispatcher_->set_pool_linkage(
         []() {},
@@ -1511,8 +1511,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
         DEBUG_EXPECT_FLOAT_EQ(out[i], 55.0f, 1e-5f);
     }
 
-    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "");
-    _putenv_s("MYLIB_RHI_DESC_CACHE_LARGE", "");
+    _putenv_s("DSWY_RHI_DESC_HEAP_POOL", "");
+    _putenv_s("DSWY_RHI_DESC_CACHE_LARGE", "");
 }
 
 // ==============================================================================

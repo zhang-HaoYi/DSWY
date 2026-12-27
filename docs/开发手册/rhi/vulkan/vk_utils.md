@@ -33,7 +33,7 @@
 ## 2. 引入方式与依赖
 
 ```cpp
-#include <rhi/vulkan/vk_utils.h>   // 仅 MYLIB_RHI_HAS_VULKAN 构建有效
+#include <rhi/vulkan/vk_utils.h>   // 仅 DSWY_RHI_HAS_VULKAN 构建有效
 ```
 
 | 类型 | 依赖 | 用途 |
@@ -44,7 +44,7 @@
 | `#include` | `<vulkan/vulkan.h>` | Vk 原生类型（T4 起 vk 头可含 SDK 头；`vk_backend.h` 本身仍不含） |
 | `#include` | `<windows.h>`（_WIN32） | 环境变量/模块路径 API（`WIN32_LEAN_AND_MEAN`+`NOMINMAX`） |
 
-头文件整体包在 `#if defined(MYLIB_RHI_HAS_VULKAN)` 内；非 vk 构建不引入任何 Vulkan 符号。
+头文件整体包在 `#if defined(DSWY_RHI_HAS_VULKAN)` 内；非 vk 构建不引入任何 Vulkan 符号。
 
 ## 3. 类型定义
 
@@ -100,7 +100,7 @@ immediate 拷贝的临时 host 缓冲（`buffer/memory/size`），由 `vk_create
 
 | API | 说明 |
 |---|---|
-| `vk_validation_requested()` | 请求判定：`MYLIB_RHI_VK_VALIDATION=1/on/enable/true` 强制开；`0/off/disable/false` 强制关；未设置 → debug 默认开、Release 默认关 |
+| `vk_validation_requested()` | 请求判定：`DSWY_RHI_VK_VALIDATION=1/on/enable/true` 强制开；`0/off/disable/false` 强制关；未设置 → debug 默认开、Release 默认关 |
 | `vk_validation_error_count()/warning_count()/info_count()/reset_counters()` | 进程级计数（门禁断言口径） |
 | `mylib::debug::env_on` / `vk_env_set` | 读统一走 debug/env.hpp 的原始值重载，写保留薄封装（跨平台） |
 | `vk_ensure_layer_search_path()` | VK_LAYER_PATH best-effort 注入（见上「不硬编码」） |

@@ -1,5 +1,11 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
+#include "../../config.hpp"
 #include "../../network/tcp_server.hpp"
 #include "../../message/print.hpp"
 #include "../../file/file.hpp"
@@ -11,6 +17,14 @@
 #include <atomic>
 #include <mutex>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace webui {
 
@@ -63,7 +77,7 @@ struct HttpResponse {
     }
 };
 
-class HttpServer {
+class DSWY_API HttpServer {
 public:
     using RequestCallback = std::function<HttpResponse(const HttpRequest&)>;
 

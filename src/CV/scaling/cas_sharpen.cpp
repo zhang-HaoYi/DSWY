@@ -3,19 +3,19 @@
 
 namespace CV::scaling {
 
-mylib::result<cv::Mat, cv_error> cas_sharpen(
+dswy::result<cv::Mat, cv_error> cas_sharpen(
     const cv::Mat& img, float sharpness, float contrast)
 {
     if (img.empty()) {
         print(MES::_err, "<CV_Scaling> cas_sharpen: 输入图像为空！");
-        return mylib::result<cv::Mat, cv_error>::failure(cv_error::empty_input);
+        return dswy::result<cv::Mat, cv_error>::failure(cv_error::empty_input);
     }
 
     sharpness = std::max(0.0f, std::min(2.0f, sharpness));
     contrast = std::max(0.0f, std::min(1.0f, contrast));
 
     if (sharpness <= 0.0f && contrast <= 0.0f) {
-        return mylib::result<cv::Mat, cv_error>::success(img.clone());
+        return dswy::result<cv::Mat, cv_error>::success(img.clone());
     }
 
     cv::Mat out = img.clone();
@@ -91,7 +91,7 @@ mylib::result<cv::Mat, cv_error> cas_sharpen(
         }
     }
 
-    return mylib::result<cv::Mat, cv_error>::success(out);
+    return dswy::result<cv::Mat, cv_error>::success(out);
 }
 
 } // namespace CV::scaling

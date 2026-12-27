@@ -94,12 +94,12 @@ option(DSWY_RHI_WITH_VULKAN "构建 Vulkan RHI 后端（需 vulkan-loader/vulkan
 # 联合调试层唯一入口（T2，方案 docs/compose/plans/2026-12-17-debug联合调试层与diag融合.md §6 T2）：
 #   ON  ⇒ 全局下发 -DDSWY_V3_PROFILE=1，派生链严格同值：
 #          DSWY_V3_PROFILE → DSWY_DEBUG_PROFILE（include/debug/debug_config.hpp 严格派生）
-#          → RHI_DEBUG_ENABLE（include/rhi/debug/rhi_debug_config.h 无条件派生）
+#          → DSWY_RHI_DEBUG_ENABLE（debug_config.hpp 登记；rhi_debug_config.h 别名区映射 RHI_DEBUG_ENABLE）
 #          ⇒ rhi 追踪层与 NN v3 profile 层一处同开，两层不存在取值分叉。
 #   OFF ⇒ 不下发任何定义，沿用头文件缺省（_DEBUG ? 1 : 0：Debug 开、Release 关）。
 # 纪律（C3，ODR 混态清零）：调试开关禁止目标级 COMPILE_DEFS 私带
 # DSWY_V3_PROFILE / DSWY_DEBUG_PROFILE，一律经本入口全局传播；
-# RHI_DEBUG_ENABLE 的外部 -D 覆盖口已在头内封死（#error 提示走本入口）。
+# DSWY_RHI_DEBUG_ENABLE 的外部覆盖口已在头内封死（#error 提示走本入口）。
 if(NOT DEFINED DSWY_DEBUG_LAYER AND DEFINED MYLIB_DEBUG_LAYER)
     set(DSWY_DEBUG_LAYER "${MYLIB_DEBUG_LAYER}" CACHE BOOL "联合调试层唯一入口：ON 时全局 DSWY_V3_PROFILE=1（rhi/NN 两层同开）" FORCE)
 endif()
@@ -335,14 +335,15 @@ set(DSWY_MODULES_ADVANCED
     ai_network_gpu
     CV
     rhi
-    rhi_dx12
-    rhi_opengl
-    rhi_vulkan
+    rhi/dx12
+    rhi/opengl
+    rhi/vulkan
     engine
     UI
     UI/core
     UI/sdl2
     UI/rhi
+    audio
 )
 
 # 所有模块列表（原 module_loader 层因无人使用于二期删除）

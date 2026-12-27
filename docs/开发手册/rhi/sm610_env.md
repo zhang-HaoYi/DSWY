@@ -1,7 +1,7 @@
 # sm610_env
 
 > 模块文件：`include/rhi/sm610_env.h`（纯头文件）
-> 职责：T16 SM 6.10 LinAlg 独立能力轴的环境开关（`RHI_SM610_LINALG`）、可用性缓存与 `_sm610` 名称标记识别。
+> 职责：T16 SM 6.10 LinAlg 独立能力轴的环境开关（`DSWY_RHI_SM610_LINALG`）、可用性缓存与 `_sm610` 名称标记识别。
 > 交叉链接：[rhi 分支总览](README.md)、[fp16_select](../ai/neural_network/gpu/shaders/fp16_select.md)、[dx12_shader](directx12/dx12_shader.md)、[dx12_toolchain](directx12/dx12_toolchain.md)
 
 ## 目录
@@ -19,7 +19,7 @@
 
 | 项 | 说明 |
 |---|---|
-| 开关 | `RHI_SM610_LINALG`，缺省关闭（未设 / 0 / 非真值均关闭） |
+| 开关 | `DSWY_RHI_SM610_LINALG`，缺省关闭（未设 / 0 / 非真值均关闭） |
 | 缺省极性 | 关闭；关闭时不进入 SM 6.10 选择与编译路径，既有 cs_5_1 / cs_6_2 路径零变化 |
 | 缓存来源 | `rhi::probe_dx12_sm610_linalg()`（dx12_shader.h，DXC 1.10 静态编译 cs_6_10 + dx/linalg 最小着色器） |
 | 覆写 | `g_dx12_sm610_linalg_avail_override`：-1 自动 / 0 强制不可用 / 1 强制可用（测试、诊断） |
@@ -28,7 +28,7 @@
 
 | 符号 | 类型 | 缺省 | 说明 |
 |---|---|---|---|
-| `sm610_linalg_enabled` | `bool` | `env_on("RHI_SM610_LINALG")` | 静态初始化期读取一次，与 `RHI_FP16_LEGACY_FP32` 同口径 |
+| `sm610_linalg_enabled` | `bool` | `env_on("DSWY_RHI_SM610_LINALG")` | 静态初始化期读取一次，与 `DSWY_RHI_FP16_LEGACY_FP32` 同口径 |
 | `g_dx12_sm610_linalg_avail_override` | `std::atomic<int>` | -1 | 覆写优先 |
 | `g_dx12_sm610_linalg_avail_cache` | `std::atomic<int>` | -1 | -1 未探测 / 0 不可用 / 1 可用 |
 | `dx12_sm610_linalg_probe_hook()` | `std::atomic<fn>&` | nullptr | 惰性探测钩子（可选，后端/测试安装） |

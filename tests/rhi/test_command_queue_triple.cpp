@@ -308,7 +308,7 @@ DEBUG_TEST_F(dx12_triple_fixture, queue_routing_and_pending_semantics) {
     DEBUG_EXPECT_EQ(st_after.total_executed, uint64_t{2});
 
     // ⑤ 容量：队列已满返回 false（真失败路径，非「只计数恒真」）
-    // 注：变量名避开 `small`——Windows SDK rpcndr.h 有 `#define small char`
+    // 注：变量名避开 small——Windows SDK rpcndr.h 有 #define small char
     rhi::directx12::dx12_submitter capped(dx12_ctx_, 2);
     rhi::command_recorder r1;
     r1.begin();

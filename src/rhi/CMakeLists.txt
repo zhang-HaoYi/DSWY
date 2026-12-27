@@ -1,7 +1,16 @@
-# rhi 模块构建配置
-# 渲染硬件接口模块（依赖 message, config, file）
+# ==============================================================================
+# rhi 模块构建配置（DSWY 三段结构）
+# 渲染硬件接口模块（依赖 message, config, file, runtime, network）
+# 后端目录收敛：src/rhi/dx12、src/rhi/opengl、src/rhi/vulkan（由 DSWY_MODULES_ADVANCED 注册）
+# 三段结构：CMake 变量声明区 -> 变量别名向后兼容区 -> 正文要求合规区
+# ==============================================================================
 
-add_library(dswy_rhi STATIC
+# ------------------------------------------------------------------------------
+# CMake 变量声明区（DSWY_* 规范名统一入口）
+# ------------------------------------------------------------------------------
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/DSWYDebugConfig.cmake")
+
+set(DSWY_RHI_SOURCES
     active_device.cpp
     event_manager.cpp
     shader_loader.cpp
@@ -9,83 +18,24 @@ add_library(dswy_rhi STATIC
     fence_wait_counter.cpp
     webui/http_server.cpp
 )
-add_library(mylib_rhi ALIAS dswy_rhi)
 
-target_include_directories(dswy_rhi PUBLIC
+set(DSWY_RHI_PUBLIC_INCLUDE_DIRS
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib>
     $<INSTALL_INTERFACE:include>
 )
 
-# 依赖
-target_link_libraries(dswy_rhi PUBLIC
-    dswy_message
-    dswy_config
-    dswy_file
-    dswy_runtime
-    dswy_network
+set(DSWY_RHI_PRIVATE_COMPILE_DEFS DSWY_EXPORTS MYLIB_EXPORTS)
+
+dswy_add_library(
+    NAME rhi
+    SOURCES ${DSWY_RHI_SOURCES}
+    DEPENDS message config file runtime network
 )
 
-# Windows 平台 DirectX 12 依赖
-if(WIN32)
-    target_link_libraries(dswy_rhi PUBLIC d3d12 dxgi dxguid)
-
-    # ---- T16：Agility SDK 1.621 + DXC 1.10 工具链 ----
-    # third_party 头目录作为 PUBLIC include：Agility d3d12.h 覆盖 Windows SDK 旧头
-    # （新增 D3D_SHADER_MODEL_6_10 / D3D12_FEATURE_LINEAR_ALGEBRA_* 枚举与结构），
-    # dxcapi.h 与 dx/linalg.h 由 DXC 1.10.2611.19 提供。目录存在才启用，缺失时
-    # 回退系统 SDK 头（只是 SM 6.10 查询/编译路径不可用，旧路径不受影响）。
-    set(_mylib_agility_dir "${PROJECT_SOURCE_DIR}/third_party/agility-1.621")
-    set(_mylib_dxc_dir "${PROJECT_SOURCE_DIR}/third_party/dxc-1.10.2611.19")
-    if(EXISTS "${_mylib_agility_dir}/include/d3d12.h" AND
-       EXISTS "${_mylib_dxc_dir}/include/dxcapi.h")
-        target_include_directories(dswy_rhi PUBLIC
-            $<BUILD_INTERFACE:${_mylib_agility_dir}/include>
-            $<BUILD_INTERFACE:${_mylib_dxc_dir}/include>)
-        # BUILD_INTERFACE：两个宏与上面的 third_party include 目录同为构建树限定。
-        # 安装树不携带 Agility/DXC 头，若把宏导出给安装消费者会导致头文件按“有
-        # Agility 头”分支编译却找不到头；改为仅构建树生效，安装树消费者走 #else 回退。
-        target_compile_definitions(dswy_rhi PUBLIC
-            $<BUILD_INTERFACE:MYLIB_RHI_AGILITY_SDK=1>
-            $<BUILD_INTERFACE:MYLIB_RHI_DXC_1_10=1>)
-
-        # D3D12SDKVersion / D3D12SDKPath 导出：对象必须进入最终 exe。
-        # dswy_rhi_agility_exports 静态库 + INTERFACE /INCLUDE 强制拉入。
-        add_library(dswy_rhi_agility_exports STATIC dx12_agility_exports.cpp)
-add_library(mylib_rhi_agility_exports ALIAS dswy_rhi_agility_exports)
-        target_include_directories(dswy_rhi_agility_exports PRIVATE
-            $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
-        # BUILD_INTERFACE：导出符号库与 /INCLUDE 仅构建树生效（安装树导出集未收录
-        # dswy_rhi_agility_exports，且安装消费者不带 D3D12SDKPath 部署文件）。
-        target_link_libraries(dswy_rhi PUBLIC
-            $<BUILD_INTERFACE:dswy_rhi_agility_exports>)
-        if(MSVC)
-            target_link_options(dswy_rhi INTERFACE
-                "$<BUILD_INTERFACE:/INCLUDE:D3D12SDKVersion>"
-                "$<BUILD_INTERFACE:/INCLUDE:D3D12SDKPath>")
-        endif()
-        message(STATUS "[RHI] Agility SDK 1.621 + DXC 1.10 工具链已启用: ${_mylib_agility_dir}")
-    else()
-        message(STATUS "[RHI] third_party Agility/DXC 不完整——回退系统 SDK 头（SM 6.10 路径禁用）")
-    endif()
-    unset(_mylib_agility_dir)
-    unset(_mylib_dxc_dir)
-endif()
-
-# ------------------------------------------------------------------------------
-# T2：rhi 图形 API present 钩子（独立子库，显式 mylib_ 前缀，C1/C16）
-# ------------------------------------------------------------------------------
-# 见 include/rhi/hook/ 与 src/rhi/hook/；CMake 依赖只指向 runtime 三库与 rhi，
-# 绝不出现 CV / OpenCV 字样（C6 依赖单向）。本目标由 src/rhi/CMakeLists.txt
-# 的 add_subdirectory(hook) 创建，配置阶段即存在，供上层聚合库链接。
-add_subdirectory(hook)
-
-# WebUI 模块
-option(BUILD_WEBUI "Build WebUI module" ON)
-
+# WebUI 构建开关（选项在根 CMakeLists 声明，此处只消费）
 if(BUILD_WEBUI)
-    # WebUI 头文件
-    set(WEBUI_HEADERS
+    set(DSWY_RHI_WEBUI_HEADERS
         ${PROJECT_SOURCE_DIR}/include/rhi/webui/core/webui_types.h
         ${PROJECT_SOURCE_DIR}/include/rhi/webui/core/resource_manager.h
         ${PROJECT_SOURCE_DIR}/include/rhi/webui/core/webui_device.h
@@ -98,18 +48,97 @@ if(BUILD_WEBUI)
         ${PROJECT_SOURCE_DIR}/include/rhi/webui/resources/webui_buffer.h
         ${PROJECT_SOURCE_DIR}/include/rhi/webui/resources/webui_texture.h
     )
-    
-    # 添加 WebUI 头文件到源文件列表
-    target_sources(dswy_rhi PRIVATE ${WEBUI_HEADERS})
-    
-    # 查找 nlohmann_json
+    target_sources(dswy_rhi PRIVATE ${DSWY_RHI_WEBUI_HEADERS})
     find_package(nlohmann_json QUIET)
     if(nlohmann_json_FOUND)
-        target_link_libraries(dswy_rhi PUBLIC nlohmann_json::nlohmann_json)
-        message(STATUS "[WebUI] nlohmann_json found")
+        set(DSWY_RHI_HAS_NLOHMANN_JSON ON)
     else()
-        message(STATUS "[WebUI] nlohmann_json not found, some features may be disabled")
+        set(DSWY_RHI_HAS_NLOHMANN_JSON OFF)
     endif()
-    
-    message(STATUS "[WebUI] Module enabled")
+else()
+    set(DSWY_RHI_HAS_NLOHMANN_JSON OFF)
 endif()
+
+# T16：Agility SDK 1.621 + DXC 1.10 工具链（仅 Windows；third_party 目录存在才启用）
+set(DSWY_RHI_AGILITY_SDK_ENABLED OFF)
+if(WIN32)
+    set(DSWY_RHI_AGILITY_DIR "${PROJECT_SOURCE_DIR}/third_party/agility-1.621")
+    set(DSWY_RHI_DXC_DIR "${PROJECT_SOURCE_DIR}/third_party/dxc-1.10.2611.19")
+    if(EXISTS "${DSWY_RHI_AGILITY_DIR}/include/d3d12.h" AND
+       EXISTS "${DSWY_RHI_DXC_DIR}/include/dxcapi.h")
+        set(DSWY_RHI_AGILITY_SDK_ENABLED ON)
+    endif()
+endif()
+
+# ------------------------------------------------------------------------------
+# 变量别名向后兼容区（保留 MYLIB_* 回写与 dswy_rhi_agility_exports 别名）
+# ------------------------------------------------------------------------------
+set(MYLIB_RHI_SOURCES "${DSWY_RHI_SOURCES}")
+set(MYLIB_RHI_PUBLIC_INCLUDE_DIRS "${DSWY_RHI_PUBLIC_INCLUDE_DIRS}")
+set(MYLIB_RHI_AGILITY_DIR "${DSWY_RHI_AGILITY_DIR}")
+set(MYLIB_RHI_DXC_DIR "${DSWY_RHI_DXC_DIR}")
+
+# ------------------------------------------------------------------------------
+# 正文要求合规区（仅使用 DSWY_* 变量与 dswy_* 目标名）
+# ------------------------------------------------------------------------------
+set(_DSWY_RHI_REAL_TARGET dswy_rhi)
+
+target_include_directories(${_DSWY_RHI_REAL_TARGET}
+    PUBLIC ${DSWY_RHI_PUBLIC_INCLUDE_DIRS}
+)
+
+if(DSWY_RHI_HAS_NLOHMANN_JSON)
+    target_link_libraries(${_DSWY_RHI_REAL_TARGET} PUBLIC nlohmann_json::nlohmann_json)
+    message(STATUS "[WebUI] nlohmann_json found")
+else()
+    message(STATUS "[WebUI] nlohmann_json not found, some features may be disabled")
+endif()
+
+# Windows 平台 DirectX 12 依赖
+if(WIN32)
+    target_link_libraries(${_DSWY_RHI_REAL_TARGET} PUBLIC d3d12 dxgi dxguid)
+
+    if(DSWY_RHI_AGILITY_SDK_ENABLED)
+        # third_party 头目录作为 PUBLIC include：Agility d3d12.h 覆盖 Windows SDK 旧头，
+        # dxcapi.h 与 dx/linalg.h 由 DXC 1.10 提供；目录存在才启用，缺失时回退系统 SDK 头。
+        target_include_directories(${_DSWY_RHI_REAL_TARGET} PUBLIC
+            $<BUILD_INTERFACE:${DSWY_RHI_AGILITY_DIR}/include>
+            $<BUILD_INTERFACE:${DSWY_RHI_DXC_DIR}/include>)
+        # BUILD_INTERFACE：两个宏与 third_party include 目录同为构建树限定，
+        # 安装树不携带 Agility/DXC 头，避免消费者按有头分支编译却找不到头。
+        target_compile_definitions(${_DSWY_RHI_REAL_TARGET} PUBLIC
+            $<BUILD_INTERFACE:DSWY_RHI_AGILITY_SDK=1>
+            $<BUILD_INTERFACE:DSWY_RHI_DXC_1_10=1>
+            $<BUILD_INTERFACE:MYLIB_RHI_AGILITY_SDK=1>
+            $<BUILD_INTERFACE:MYLIB_RHI_DXC_1_10=1>)
+
+        # D3D12SDKVersion / D3D12SDKPath 导出：对象必须进入最终 exe。
+        # dswy_rhi_agility_exports 静态库 + INTERFACE /INCLUDE 强制拉入。
+        add_library(dswy_rhi_agility_exports STATIC dx12_agility_exports.cpp)
+        target_include_directories(dswy_rhi_agility_exports PRIVATE
+            $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
+        target_link_libraries(${_DSWY_RHI_REAL_TARGET} PUBLIC
+            $<BUILD_INTERFACE:dswy_rhi_agility_exports>)
+        if(MSVC)
+            target_link_options(${_DSWY_RHI_REAL_TARGET} INTERFACE
+                "$<BUILD_INTERFACE:/INCLUDE:D3D12SDKVersion>"
+                "$<BUILD_INTERFACE:/INCLUDE:D3D12SDKPath>")
+        endif()
+        message(STATUS "[RHI] Agility SDK 1.621 + DXC 1.10 工具链已启用: ${DSWY_RHI_AGILITY_DIR}")
+    else()
+        message(STATUS "[RHI] third_party Agility/DXC 不完整，回退系统 SDK 头（SM 6.10 路径禁用）")
+    endif()
+endif()
+
+# 变量别名向后兼容区：导出符号库目标别名
+if(TARGET dswy_rhi_agility_exports)
+    add_library(mylib_rhi_agility_exports ALIAS dswy_rhi_agility_exports)
+endif()
+
+# ------------------------------------------------------------------------------
+# T2：rhi 图形 API present 钩子（独立子库，源目录 src/rhi/hook）
+# ------------------------------------------------------------------------------
+# 见 include/rhi/hook/ 与 src/rhi/hook/；CMake 依赖只指向 runtime 三库与 rhi，
+# 绝不出现 CV / OpenCV 字样（C6 依赖单向）。本目标由本文件 add_subdirectory(hook)
+# 创建，配置阶段即存在，供上层聚合库链接。
+add_subdirectory(hook)

@@ -1,5 +1,10 @@
 #pragma once
 
+// ==============================================================================
+// 头文件声明区（DSWY_* 规范名）
+// ==============================================================================
+
+
 // ============================================================================
 // include/rhi/vulkan/vk_resources.h — Vulkan 原生资源实现（T4b）
 //
@@ -8,7 +13,7 @@
 //
 //   vk_buffer   —— VkBuffer + VkDeviceMemory；map/unmap（vkMapMemory，非
 //                  coherent 内存按规范 flush/invalidate）、host-visible 直读写
-//                  与 device-local 内部 staging 拷贝双路径、**C4 溢出三接口**
+//                  与 device-local 内部 staging 拷贝双路径、C4 溢出三接口
 //                  （set_overflow/is_overflow/ensure_storage/release_storage/
 //                  is_storage_released：释放 VRAM 保留 C++ 对象身份，ensure 时
 //                  重建 VkBuffer/VkDeviceMemory——池化「对象句柄」语义）。
@@ -20,7 +25,7 @@
 // 手册：docs/开发手册/rhi/vulkan/vk_resources.md（C12 同批产出）
 // ============================================================================
 
-#if defined(MYLIB_RHI_HAS_VULKAN)
+#if defined(DSWY_RHI_HAS_VULKAN)
 
 #include "../resources.h"
 #include "../types.h"
@@ -31,6 +36,14 @@
 #include <memory>
 #include <string>
 
+// ==============================================================================
+// 变量别名向后兼容区（旧名由 include/debug/debug_config.hpp 与 include/config.hpp
+// 的别名区集中映射；本头无本地别名时此区为空）
+// ==============================================================================
+
+// ==============================================================================
+// 正文要求合规区（仅使用 DSWY_* 规范名）
+// ==============================================================================
 namespace rhi {
 namespace vulkan {
 
@@ -161,7 +174,7 @@ namespace vulkan {
         // ── C4：显存溢出模式接口（覆写 resources.h:44-51 默认空实现） ──
         // 语义对齐 GL gl_resources.h:167-225：溢出缓冲数据驻留主机内存
         // （gpu_tensor.host_data），VRAM 仅在使用期分配；回池确认后释放。
-        // vk 落地：release = 销毁 VkBuffer+VkDeviceMemory（**保留 C++ 对象身份**
+        // vk 落地：release = 销毁 VkBuffer+VkDeviceMemory（保留 C++ 对象身份
         // ——池的 free/pending 表指针不变），ensure = 按原创建参数重建。
 
         void set_overflow(bool v) override { m_overflow = v; }
@@ -254,7 +267,7 @@ namespace vulkan {
 
             m_memory = memory;
             m_allocated_size = allocated;
-            // 可见性/一致性：按**实际选中类型**的 flags 判定（与分配同口径）
+            // 可见性/一致性：按实际选中类型的 flags 判定（与分配同口径）
             {
                 VkPhysicalDeviceMemoryProperties mem_props{};
                 vkGetPhysicalDeviceMemoryProperties(m_core->physical, &mem_props);
@@ -673,4 +686,4 @@ namespace vulkan {
 } // namespace vulkan
 } // namespace rhi
 
-#endif // MYLIB_RHI_HAS_VULKAN
+#endif // DSWY_RHI_HAS_VULKAN

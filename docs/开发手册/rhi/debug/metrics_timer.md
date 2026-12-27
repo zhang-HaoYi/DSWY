@@ -26,7 +26,7 @@
 | 类型 | 依赖 | 用途 |
 |---|---|---|
 | `#include` | `<chrono>` `<cstdint>` `<cstddef>` `<deque>` | 标准库 |
-| `#include` | `rhi_debug_config.h` | 宏层（`RHI_DEBUG_ENABLE` 的唯一定义点，须在 `#if` 之前） |
+| `#include` | `rhi_debug_config.h` | 宏层（`DSWY_RHI_DEBUG_ENABLE` 的唯一定义点，须在 `#if` 之前） |
 
 **不含** `GL/glew.h`、不含 `../opengl/*`、不含 `message/print.hpp`。
 
@@ -45,7 +45,7 @@
 
 ## 4. 行为详解
 
-- 本头受**整头 `#if RHI_DEBUG_ENABLE` 包裹**：关闭态（`RHI_DEBUG_ENABLE=0`）不产生任何类型/符号。
+- 本头受**整头 `#if DSWY_RHI_DEBUG_ENABLE` 包裹**：关闭态（`DSWY_RHI_DEBUG_ENABLE=0`）不产生任何类型/符号。
 - **ODR 硬约束**：这两个类只能有一个定义点。`gpu_timer.h` 里已删除副本并改为
   `#include "metrics_timer.h"` —— 两处各留一份会在合并 TU 里炸 C2011（R0 实测）。
 

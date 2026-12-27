@@ -189,22 +189,25 @@ dswy_link_platform_libs(dswy_runtime_hwinfo)
 # 拓扑理由：宏对全部 TU 一致 ⇒ 同一 inline 函数定义处处相同（无 ODR 分裂）；
 #       符号「声明在头、实现随库、最终 exe 解析」，单后端目标只需链接它
 #       实际触达的后端（未构建的后端宏不存在 ⇒ 不产生符号引用）。
-# 一致性：条件与 src/rhi_opengl / src/rhi_dx12 / src/rhi_vulkan 的目标存在条件严格一致
+# 一致性：条件与 src/rhi/opengl / src/rhi/dx12 / src/rhi/vulkan 的目标存在条件严格一致
 #       （OpenGL+GLEW 找到才建 GL 后端；WIN32 才建 DX12 后端；
-#        MYLIB_RHI_WITH_VULKAN 开关 + find_package(Vulkan) 成功才建 Vulkan 后端）。
+#        DSWY_RHI_WITH_VULKAN 开关 + find_package(Vulkan) 成功才建 Vulkan 后端）。
+# 变量别名向后兼容区（旧名 MYLIB_RHI_HAS_* 与 DSWY_RHI_HAS_* 同值全局定义）
+# WebUI 构建开关（rhi 专属；WebUI 完整后端尚未接入统一注册面，见 rhi 手册待确认清单）
+option(BUILD_WEBUI "Build WebUI module" ON)
 find_package(OpenGL QUIET)
 find_package(GLEW QUIET)
 if(OpenGL_FOUND AND GLEW_FOUND)
-    add_compile_definitions(MYLIB_RHI_HAS_OPENGL=1)
+    add_compile_definitions(DSWY_RHI_HAS_OPENGL=1 MYLIB_RHI_HAS_OPENGL=1)
 endif()
 if(WIN32)
-    add_compile_definitions(MYLIB_RHI_HAS_DX12=1)
+    add_compile_definitions(DSWY_RHI_HAS_DX12=1 MYLIB_RHI_HAS_DX12=1)
 endif()
 
 # ── Vulkan 后端（T3）：开关 + 依赖门禁，非平台门禁 ──
-# MYLIB_RHI_VULKAN_ENABLED 是宏与目标的**唯一事实源**：本处计算一次，
-# src/rhi_vulkan/CMakeLists.txt 用同一变量决定是否建目标（return() 跳过），
-# 因此「MYLIB_RHI_HAS_VULKAN 宏定义条件」与「dswy_rhi_vulkan 目标存在条件」
+# DSWY_RHI_VULKAN_ENABLED 是宏与目标的唯一事实源：本处计算一次，
+# src/rhi/vulkan/CMakeLists.txt 用同一变量决定是否建目标（return() 跳过），
+# 因此「DSWY_RHI_HAS_VULKAN 宏定义条件」与「dswy_rhi_vulkan 目标存在条件」
 # 严格一致（同源同值，不靠两处表达式各自求值）。
 # 开关 OFF 时不 find_package(Vulkan)、不定义宏 ⇒ 不带 vk 配置完全不需要 Vulkan。
 set(DSWY_RHI_VULKAN_ENABLED OFF)
@@ -216,10 +219,10 @@ if(DSWY_RHI_WITH_VULKAN)
         message(STATUS "[RHI] Vulkan 未找到（vulkan-loader/vulkan-headers），本构建跳过 Vulkan 后端")
     endif()
 endif()
-# 变量别名向后兼容区（rhi_vulkan 等未迁移模块仍读取 MYLIB_RHI_VULKAN_ENABLED）
+# 变量别名向后兼容区（旧名与 DSWY_* 同值全局定义）
 set(MYLIB_RHI_VULKAN_ENABLED "${DSWY_RHI_VULKAN_ENABLED}")
 if(DSWY_RHI_VULKAN_ENABLED)
-    add_compile_definitions(MYLIB_RHI_HAS_VULKAN=1)
+    add_compile_definitions(DSWY_RHI_HAS_VULKAN=1 MYLIB_RHI_HAS_VULKAN=1)
 endif()
 
 # ==============================================================================
@@ -233,6 +236,7 @@ add_subdirectory(src)
 set(_DSWY_UMBRELLA_SUBTARGETS
     dswy_debug     dswy_message   dswy_id        dswy_config    dswy_file      dswy_argparse
     dswy_parser    dswy_network   dswy_communication
+    dswy_audio
     dswy_communication_adb
     dswy_ai_client     dswy_ai_neural_network
     dswy_ai_network    dswy_ai_network_gpu
@@ -260,7 +264,7 @@ file(WRITE "${_DSWY_ANCHOR_CPP}"
 )
 add_library(dswy STATIC "${_DSWY_ANCHOR_CPP}")
 target_link_libraries(dswy PUBLIC ${_DSWY_UMBRELLA_LIBS})
-# T3 Vulkan 后端：伞状目标**仅以 BUILD_INTERFACE 挂入**。
+# T3 Vulkan 后端：伞状目标仅以 BUILD_INTERFACE 挂入。
 # 原因：cmake/InstallRules.cmake 的导出集 MYLIB_ALL_TARGETS 尚未收录
 # dswy_rhi_vulkan（该文件不在 T3 允许修改清单内），若直接放进上面的
 # INTERFACE 链接列表，install(EXPORT) 生成阶段会报
